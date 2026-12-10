@@ -103,8 +103,14 @@ def test_abstain_exits_3_unless_abstain_ok(tmp_path, capsys):
 
 
 def test_verdict_prints_ci(tmp_path, capsys):
+    # the dev look prices at wealth/2 without an item source, so alpha .05
+    # means a 95% interval; a synthesis look prices at a quarter, so the
+    # same default run prints 97.5% there
     main(["admit", str(EX / "mutations/always_answer.yaml"), *_toy()])
     assert "95% CI: [" in capsys.readouterr().out
+    main(["admit", str(EX / "mutations/refusal_contract.yaml"), *_toy(),
+          "--reserve", str(EX / "tasks_reserve.jsonl")])
+    assert "97.5% CI: [" in capsys.readouterr().out
 
 
 def test_sequence_keeps_given_order(tmp_path, capsys):

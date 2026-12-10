@@ -63,3 +63,110 @@ def test_fisher_p_combines():
     assert fisher_p(0.05, 0.05) < 0.05
     assert fisher_p(0.5, 0.5) > 0.3
     assert 0 < fisher_p(0.0, 1.0) < 1
+
+
+def _panel(outcomes):
+    """A PairedResult over synthetic items. `outcomes` is a list of
+    (base, mut) score pairs."""
+    items = [Task(id=str(i)) for i in range(len(outcomes))]
+    return eval_pair(items, lambda it: outcomes[int(it.id)])
+
+
+def _agrees(res, alpha):
+    """The interval at level 1 - alpha excludes 0 exactly when the deciding
+    test rejects at alpha."""
+    lo, hi = res.ci(level=1 - alpha)
+    excludes = lo > 0 or hi < 0
+    return excludes == (res.p < alpha)
+
+
+def test_ci_agrees_with_sign_test_binary_sweep():
+    """Every win/loss/tie split of a binary panel at three look alphas.
+    Binary panels always decide by exact McNemar; the interval inverts it."""
+    alphas = (0.05, 0.025, 0.01)
+    checked = 0
+    for n in (10, 24, 48):
+        for wins in range(n + 1):
+            for losses in range(n - wins + 1):
+                ties = n - wins - losses
+                outcomes = [(0.0, 1.0)] * wins + [(1.0, 0.0)] * losses + [(0.0, 0.0)] * ties
+                res = _panel(outcomes)
+                assert res.binary
+                for alpha in alphas:
+                    assert _agrees(res, alpha), (n, wins, losses, ties, alpha)
+                    checked += 1
+    assert checked > 3000
+
+
+def test_ci_agrees_on_continuous_sign_fallback():
+    """Continuous panels below 8 discordant pairs decide by the sign test
+    too; the reviewer's case was 6 wins of +0.1 among 42 ties committing at
+    p=0.031 while the normal interval straddled 0."""
+    alphas = (0.05, 0.025, 0.01)
+    for wins in range(8):
+        for losses in range(8 - wins):
+            for mag in (0.1, 0.5):
+                outcomes = (
+                    [(0.0, mag)] * wins
+                    + [(mag, 0.0)] * losses
+                    + [(0.3, 0.3)] * (48 - wins - losses)
+                )
+                res = _panel(outcomes)
+                assert not res.binary and res.decides_by_sign_test
+                for alpha in alphas:
+                    assert _agrees(res, alpha), (wins, losses, mag, alpha)
+
+
+def test_ci_agrees_on_divergent_continuous_panel():
+    """1 win of +0.9 against 6 losses of -0.05: the mean diff is positive
+    but the win/loss majority is negative. Divergence needs both sides
+    present, whose best possible sign p below 8 discordant pairs is 0.125
+    (1-6), so a divergent fallback panel can never reject at alpha <= 0.05;
+    agreement here means the interval keeps 0 even though the mean is
+    positive. The inversion faces the majority regardless, the direction
+    the sign test itself reads."""
+    outcomes = [(0.0, 0.9)] + [(0.5, 0.45)] * 6 + [(0.5, 0.5)] * 41
+    res = _panel(outcomes)
+    assert res.decides_by_sign_test and res.diff > 0 and res.losses > res.wins
+    assert res.p == 0.125  # the best a divergent fallback panel can do
+    lo, hi = res.ci(level=0.95)
+    assert lo <= 0 <= hi
+
+
+def test_ci_agrees_with_ztest_random_panels():
+    """Continuous panels with 8+ discordant pairs decide by z; the interval
+    is the plain normal inversion on the same se, so agreement is by
+    construction — pinned here against refactors."""
+    import random
+
+    rng = random.Random(7)
+    checked = 0
+    for _ in range(300):
+        outcomes = []
+        for _i in range(rng.choice((20, 48, 100))):
+            base = rng.random()
+            mut = min(1.0, max(0.0, base + rng.uniform(-0.4, 0.4)))
+            outcomes.append((base, mut))
+        res = _panel(outcomes)
+        if res.decides_by_sign_test or res.diff_se <= 0:
+            continue
+        for alpha in (0.05, 0.025, 0.01):
+            assert _agrees(res, alpha)
+            checked += 1
+    assert checked > 100
+
+
+def test_reviewer_cases():
+    """The two printed examples from the review, verbatim."""
+    # continuous: 6 pairs of +0.1 and 42 ties commits at alpha .05
+    # (p = .03125); at level .95 the interval must now exclude 0
+    res = _panel([(0.4, 0.5)] * 6 + [(0.4, 0.4)] * 42)
+    assert res.p == 0.03125 and res.p < 0.05
+    lo, hi = res.ci(level=0.95)
+    assert lo > 0, (lo, hi)
+    # binary: 6 wins and 42 ties at the .025 look abstains
+    # (p = .03125 > .025); at level .975 the interval must include 0
+    res = _panel([(0.0, 1.0)] * 6 + [(1.0, 1.0)] * 42)
+    assert res.p == 0.03125 and res.p > 0.025
+    lo, hi = res.ci(level=0.975)
+    assert lo <= 0 <= hi, (lo, hi)

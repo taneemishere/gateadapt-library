@@ -146,5 +146,5 @@ def test_generator_duplicate_ids_dropped():
 def test_verdict_carries_ci():
     g = Gate(run=world(0.3), dev=tasks("ci", 100), draws=1)
     d = g.admit({}, M)
-    lo, hi = d.detail["ci95"]
+    lo, hi = d.detail["ci"]
     assert lo <= d.detail["diff"] <= hi and lo > 0

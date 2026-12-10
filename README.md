@@ -75,9 +75,11 @@ verdict: abstain_with_record
 The effect is real but the evidence is thin. Five wins and zero losses is
 too few discordant pairs to certify at this alpha, so the gate asks for
 more evidence instead of trusting a lucky z tail. The interval still
-includes 0, and it always agrees with the exact test that decided. The
-exit code is 3, which means unknown, not passed. Feed it a reserve deck
-and the synthesis loop supplies the missing items.
+includes 0. That is not a coincidence: the interval is the inversion of
+the exact test that decided, taken at the look's own level, so the two
+can never tell different stories. The exit code is 3, which means unknown,
+not passed. Feed it a reserve deck and the synthesis loop supplies the
+missing items.
 
 ```bash
 gateadapt admit examples/mutations/refusal_contract.yaml \
@@ -91,7 +93,7 @@ gateadapt admit examples/mutations/refusal_contract.yaml \
 ```
 verdict: commit
   fresh test pool: 24 items · paired diff +0.292 (se 0.095, p 0.0156) · wins 7 losses 0
-  95% CI: [+0.053, +0.493]
+  97.5% CI: [+0.020, +0.522]
   synthesis round 1: drew 24 fresh · test pool 12 · diff +0.250 (p 0.2500 @ α 0.025) · inconclusive
   synthesis round 2: drew 24 fresh · test pool 24 · diff +0.292 (p 0.0156 @ α 0.025) · commit
 ```
@@ -124,7 +126,7 @@ gateadapt admit examples/mutations/answer_lift.yaml \
 ```
 verdict: commit
   fresh test pool: 48 items · paired diff +0.146 (se 0.051, p 0.0156) · wins 7 losses 0
-  95% CI: [+0.026, +0.257]
+  97.5% CI: [+0.010, +0.273]
   synthesis round 1: drew 96 fresh · test pool 48 · diff +0.146 (p 0.0156 @ α 0.025) · commit
 ```
 
@@ -520,7 +522,13 @@ tags.difficulty in ["easy", "medium"]
   decide by exact McNemar (the sign test on discordant pairs), which
   holds its nominal size at any panel size. Continuous scores use the
   paired z-test, falling back to the sign test below 8 discordant pairs.
-  Every verdict carries a 95% CI that agrees with the deciding test.
+  Every measured verdict carries a confidence interval at the level of
+  the look that decided (95% at the nominal .05 dev look, 97.5% at a
+  quarter-share synthesis look), built from the statistic that decided:
+  the exact Clopper-Pearson inversion for sign-test decisions, the normal
+  inversion on the same standard error for z-test decisions. It excludes
+  zero exactly when the test rejects. A verdict that measured nothing,
+  like an exhausted family budget, carries no interval.
   The pre-COMMIT **transfer probe** on fresh items rejects on significant
   harm, or when the probe keeps significantly less than half of the dev
   gain (`no_transfer`). The heterogeneity scan narrows a commit to a

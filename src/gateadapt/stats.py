@@ -53,34 +53,47 @@ class PairedResult:
 
     def ci(self, level: float = 0.95) -> tuple[float, float]:
         """Two-sided interval on the paired diff at `level`, clipped to the
-        [-1, 1] range a [0, 1] score allows.
+        [-1, 1] range a [0, 1] score allows. At level = 1 - alpha the
+        interval excludes 0 exactly when the deciding test rejects at
+        alpha, because it is built from the statistic that decides:
 
-        Binary panels take the endpoint facing 0 from the exact
-        Clopper-Pearson interval on the discordant split (the interval the
-        sign test inverts), so the CI excludes 0 exactly when the exact test
-        rejects at 1 - level. That interval is conditional on the discordant
-        count, which pins its far endpoint to the observed diff, so the far
-        side takes the wider of it and the normal interval. With no
-        discordant pairs the rule of three bounds the discordance rate.
-        Continuous scores use a normal interval on robust_se."""
+        - sign-test decisions (binary panels always, anything below
+          _MIN_DISCORDANT discordant pairs): the endpoint facing 0 comes
+          from the exact Clopper-Pearson interval on the discordant split,
+          the interval the sign test inverts. That inversion is conditional
+          on the discordant count, which pins its far endpoint to the
+          observed diff, so the far side takes the wider of it and the
+          normal interval on robust_se. With no discordant pairs the rule
+          of three bounds the discordance rate.
+        - z-test decisions: the plain normal interval on diff_se, the same
+          standard error the test consumes, so it is the test's inversion
+          by construction.
+        """
         if self.n == 0:
             return (-1.0, 1.0)
         z = NormalDist().inv_cdf(0.5 + level / 2)
+        if not self.decides_by_sign_test:
+            half = z * self.diff_se
+            return (max(-1.0, self.diff - half), min(1.0, self.diff + half))
         half = z * self.robust_se
         n_lo, n_hi = self.diff - half, self.diff + half
-        if self.binary:
-            d = self.wins + self.losses
-            if d == 0:
-                b = min(1.0, 3.0 / self.n)
-                return (max(-b, n_lo, -1.0), min(b, n_hi, 1.0))
-            cp_lo, cp_hi = clopper_pearson(self.wins, d, level)
-            e_lo, e_hi = d / self.n * (2 * cp_lo - 1), d / self.n * (2 * cp_hi - 1)
-            if self.diff > 0:
-                n_lo, n_hi = e_lo, max(e_hi, n_hi)
-            elif self.diff < 0:
-                n_lo, n_hi = min(e_lo, n_lo), e_hi
-            else:
-                n_lo, n_hi = min(e_lo, n_lo), max(e_hi, n_hi)
+        d = self.wins + self.losses
+        if d == 0:
+            b = min(1.0, 3.0 / self.n)
+            return (max(-b, n_lo, -1.0), min(b, n_hi, 1.0))
+        cp_lo, cp_hi = clopper_pearson(self.wins, d, level)
+        e_lo, e_hi = d / self.n * (2 * cp_lo - 1), d / self.n * (2 * cp_hi - 1)
+        # the inversion faces the win/loss majority, the direction the sign
+        # test itself reads. On binary panels that is always the sign of the
+        # mean diff too; on continuous ones they can diverge (a few big wins
+        # against many small losses), and the test's direction is the honest
+        # one because the sign statistic is what decided
+        if self.wins > self.losses:
+            n_lo, n_hi = e_lo, max(e_hi, n_hi)
+        elif self.losses > self.wins:
+            n_lo, n_hi = min(e_lo, n_lo), e_hi
+        else:
+            n_lo, n_hi = min(e_lo, n_lo), max(e_hi, n_hi)
         return (max(-1.0, n_lo), min(1.0, n_hi))
 
     @property

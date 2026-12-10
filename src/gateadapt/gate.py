@@ -894,7 +894,11 @@ class Gate:
             "diff": m.diff,
             "diff_se": m.diff_se,
             "p": m.p,
-            "ci95": list(m.ci()),
+            # look shares are uniform (wealth / looks), so alpha1 is the
+            # level every test in this admission runs at; the interval at
+            # 1 - alpha is the inversion of the deciding test
+            "ci": list(m.ci(level=1 - alpha1)),
+            "ci_level": 1 - alpha1,
             "wins": m.wins,
             "losses": m.losses,
             "base_mean": m.base_mean,
@@ -970,7 +974,8 @@ class Gate:
                         "diff": m2.diff,
                         "diff_se": m2.diff_se,
                         "p": m2.p,
-                        "ci95": list(m2.ci()),
+                        "ci": list(m2.ci(level=1 - alpha1)),
+                        "ci_level": 1 - alpha1,
                         "wins": m2.wins,
                         "losses": m2.losses,
                         "base_mean": m2.base_mean,

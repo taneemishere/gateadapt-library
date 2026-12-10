@@ -155,9 +155,9 @@ def _print_verdict(d) -> None:
             f"paired diff {det['diff']:+.3f} (se {det['diff_se']:.3f}, p {det['p']:.4f}) · "
             f"wins {det['wins']} losses {det['losses']}"
         )
-        if "ci95" in det:
-            lo, hi = det["ci95"]
-            print(f"  95% CI: [{lo:+.3f}, {hi:+.3f}]")
+        if "ci" in det:
+            lo, hi = det["ci"]
+            print(f"  {det['ci_level'] * 100:g}% CI: [{lo:+.3f}, {hi:+.3f}]")
     if "heterogeneity" in det:
         h = det["heterogeneity"]
         print(
