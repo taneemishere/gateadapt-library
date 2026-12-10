@@ -593,7 +593,7 @@ tags.difficulty in ["easy", "medium"]
 | `1` | reject |
 | `2` | bad input: a missing or unparseable file, a bad scope, duplicate or shared task ids, a corrupt cache or ledger, or a ledger path that doesn't exist for `status` / `audit` |
 | `3` | abstain, not enough evidence |
-| `4` | your agent failed: `run()` raised, returned a score outside [0, 1], or its module failed to import |
+| `4` | your agent failed: `run()` raised, returned a score outside [0, 1], its module failed to import, or `generate()` raised |
 
 Errors print one line, `gateadapt: error: ...`, with no traceback; set
 `GATEADAPT_DEBUG=1` to see it. `sequence` reports where each artifact

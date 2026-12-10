@@ -27,6 +27,7 @@ from typing import Any
 
 from .cache import EpisodeCache
 from .decks import Deck, DeckRole, check_disjoint, check_unique_ids
+from .errors import AgentError
 from .ledger import (
     _append,
     append_event,
@@ -550,7 +551,14 @@ class Gate:
             if key is not None and key in store:
                 minted = [Task(id=d["id"], tags=d["tags"], data=d["data"]) for d in store[key]]
             else:
-                minted = list(self._generate(region_fn, n, rng))
+                try:
+                    minted = list(self._generate(region_fn, n, rng))
+                except Exception as e:  # noqa: BLE001, the user's generator failed
+                    # what was measured so far is real work, keep it
+                    self.surface.flush()
+                    raise AgentError(
+                        f"generate() raised {type(e).__name__}: {e}"
+                    ) from e
                 if key is not None:
                     store[key] = [{"id": t.id, "tags": t.tags, "data": t.data} for t in minted]
                     self.surface.flush()

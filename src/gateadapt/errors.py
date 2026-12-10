@@ -13,4 +13,5 @@ class InputError(ValueError):
 
 
 class AgentError(RuntimeError):
-    """The user's run(task, config) failed on a task."""
+    """The user's code failed: run() raised or returned a bad score, the
+    agent module crashed on import, or the generator raised."""

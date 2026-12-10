@@ -318,6 +318,67 @@ def test_cp1252_console_does_not_crash(tmp_path):
         [sys.executable, "-m", "gateadapt", "admit", str(EX / "mutations/refusal_contract.yaml"),
          *_toy("--reserve", str(EX / "tasks_reserve.jsonl"))],
         capture_output=True,
+        env=env,
     )
     assert p.returncode == 0, p.stderr.decode("cp1252", "replace")
     assert b"synthesis round 2" in p.stdout
+    # the cp1252 pipe really was in effect: α and · cannot encode, so they
+    # must appear degraded, never as their UTF-8 bytes
+    assert "α".encode() not in p.stdout
+
+
+def test_module_import_crash_exits_4(tmp_path, capsys, monkeypatch):
+    """A module-style --run that raises at import time is the agent failing,
+    exactly like the same crash in a file path: exit 4, never a traceback
+    masquerading as REJECT (exit 1)."""
+    monkeypatch.delenv("GATEADAPT_DEBUG", raising=False)
+    (tmp_path / "crashmod_cli.py").write_text(
+        "raise RuntimeError('module import exploded')\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    rc = main(["admit", str(EX / "mutations/refusal_contract.yaml"), *_toy(),
+               "--run", "crashmod_cli:run"])
+    assert rc == 4
+    err = capsys.readouterr().err
+    assert err.startswith("gateadapt: error: ") and "raised RuntimeError" in err
+    assert "Traceback" not in err and err.count("\n") == 1
+
+
+def test_module_import_inner_missing_exits_4(tmp_path, capsys, monkeypatch):
+    """The target module exists but its own import chain is broken: the
+    agent's failure, not bad input."""
+    monkeypatch.delenv("GATEADAPT_DEBUG", raising=False)
+    (tmp_path / "innermod_cli.py").write_text(
+        "import not_a_real_module_xyz\n\ndef run(task, config):\n    return 0.0\n",
+        encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    rc = main(["admit", str(EX / "mutations/refusal_contract.yaml"), *_toy(),
+               "--run", "innermod_cli:run"])
+    assert rc == 4
+    err = capsys.readouterr().err
+    assert "ModuleNotFoundError" in err and "not_a_real_module_xyz" in err
+    assert "Traceback" not in err
+
+
+def test_module_import_nonexistent_exits_2(tmp_path, capsys, monkeypatch):
+    """The target module itself not existing stays bad input (exit 2)."""
+    monkeypatch.delenv("GATEADAPT_DEBUG", raising=False)
+    rc = main(["admit", str(EX / "mutations/refusal_contract.yaml"), *_toy(),
+               "--run", "no_such_module_xyz:run"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "cannot import" in err and "Traceback" not in err
+
+
+def test_generator_crash_exits_4(tmp_path, capsys, monkeypatch):
+    """A crashing --generate is user code failing: exit 4, not a traceback
+    reading as REJECT."""
+    monkeypatch.delenv("GATEADAPT_DEBUG", raising=False)
+    gen = tmp_path / "gen_crash.py"
+    gen.write_text("def generate(region_fn, n, rng):\n    raise RuntimeError('mint exploded')\n",
+                   encoding="utf-8")
+    rc = main(["admit", str(EX / "mutations/answer_lift.yaml"), *_toy(),
+               "--generate", str(gen) + ":generate"])
+    assert rc == 4
+    err = capsys.readouterr().err
+    assert err.startswith("gateadapt: error: ") and "generate() raised RuntimeError" in err
+    assert "Traceback" not in err and err.count("\n") == 1

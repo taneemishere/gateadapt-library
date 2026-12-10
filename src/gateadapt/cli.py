@@ -81,8 +81,16 @@ def _load_run(spec: str):
     else:
         try:
             module = importlib.import_module(target)
-        except ImportError as e:
-            raise InputError(f"cannot import {target!r}: {e}") from e
+        except ModuleNotFoundError as e:
+            # the target (or its parent package) not existing is bad input;
+            # a missing module deeper in the user's own import chain is the
+            # agent failing to import, same as a file that raises
+            missing = getattr(e, "name", "") or ""
+            if target == missing or target.startswith(missing + "."):
+                raise InputError(f"cannot import {target!r}: {e}") from e
+            raise AgentError(f"importing {target!r} raised {type(e).__name__}: {e}") from e
+        except Exception as e:  # noqa: BLE001, the user's module failed to import
+            raise AgentError(f"importing {target!r} raised {type(e).__name__}: {e}") from e
     fn = module
     for part in attr.split("."):
         if not hasattr(fn, part):
