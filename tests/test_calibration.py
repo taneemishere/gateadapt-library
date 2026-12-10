@@ -57,6 +57,25 @@ def verdicts(effect: float, seeds: int, n: int = 100, probe: bool = False) -> Co
     return c
 
 
+def reserve_verdicts(effect: float, seeds: int) -> Counter:
+    """The default deployment scale, matched to external review: 48 tagged
+    dev and probe items, a 144-item reserve drawn 24 per round, wealth .10
+    over 4 looks. Paired independent Bernoulli arms, one draw per item."""
+    c: Counter = Counter()
+    for s in range(seeds):
+        g = Gate(
+            run=world(effect),
+            dev=tasks(f"d{s}", 48, tagged=True),
+            probe=tasks(f"p{s}", 48, tagged=True),
+            reserve=tasks(f"r{s}", 144, tagged=True),
+            items_per_round=24,
+            draws=1,
+            seed=s,
+        )
+        c[g.admit({}, M).verdict] += 1
+    return c
+
+
 def test_null_admits_decide_at_or_under_nominal():
     """Exact McNemar holds ~4% here; the paired z-test it replaced on binary
     scores drifted to ~6.5% at the same nominal 5%."""
@@ -73,9 +92,13 @@ def test_real_gain_has_power():
 
 def test_uniform_gain_is_rarely_narrowed():
     """A +0.2 gain on every item must not come back scope_correct just
-    because noise made one tag split look flat outside (was 22%)."""
+    because noise made one tag split look flat outside (was 22%). The
+    admission floor keeps the test honest: without it, an all-abstain
+    regression would satisfy the narrowing ceiling."""
     c = verdicts(0.2, seeds=300, n=48, probe=True)
     assert c[Verdict.SCOPE_CORRECT] / 300 <= 0.06, c
+    admitted = (c[Verdict.COMMIT] + c[Verdict.SCOPE_CORRECT]) / 300
+    assert admitted >= 0.35, c
 
 
 @pytest.mark.parametrize("effect,ceiling", [(0.0, 0.03), (0.05, 0.02)])
@@ -148,3 +171,30 @@ def test_verdict_carries_ci():
     d = g.admit({}, M)
     lo, hi = d.detail["ci"]
     assert lo <= d.detail["diff"] <= hi and lo > 0
+
+
+@pytest.mark.parametrize(
+    "effect,floor,ceiling",
+    [(0.05, 0.015, 0.08), (0.10, 0.05, 0.16), (0.20, 0.40, 0.60)],
+)
+def test_power_at_reserve_scale(effect, floor, ceiling):
+    """The precision-power tradeoff, pinned so movement is deliberate in
+    both directions. Measured at this exact contract: 3%, 9% and 48.5%
+    admissions (the pre-exact-test library admitted 8/20/65% here, at a
+    false-commit rate above nominal). A change that lifts power past the
+    ceiling has loosened something; one that drops it under the floor has
+    broken power. Either must update this test on purpose."""
+    seeds = 200
+    c = reserve_verdicts(effect, seeds)
+    admitted = (c[Verdict.COMMIT] + c[Verdict.SCOPE_CORRECT]) / seeds
+    assert floor <= admitted <= ceiling, (effect, c)
+    assert c[Verdict.REJECT] / seeds <= 0.03, c
+
+
+def test_null_reserve_scan_decisions_capped():
+    """A/A at the reserve scale: decisions of any sign must stay rare.
+    Measured 1.5% here at 200 seeds, 3.45% over 2000 seeds externally."""
+    seeds = 200
+    c = reserve_verdicts(0.0, seeds)
+    decided = sum(v for k, v in c.items() if k != Verdict.ABSTAIN_WITH_RECORD) / seeds
+    assert decided <= 0.05, c

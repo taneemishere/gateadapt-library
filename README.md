@@ -640,6 +640,13 @@ failed. `gateadapt --version` prints the installed version.
 - **`gateadapt power` is conservative.** It uses independent-arm
   variance, while the gate's paired design usually needs fewer items than
   the estimate prints.
+- **Small decks have honest but limited power.** The exact test does not
+  borrow certainty, so certification is hard at small scales. In seeded
+  simulations at the default scale (48 dev, 48 probe, a 144-item
+  reserve), a uniform +0.20 gain is admitted about half the time, +0.10
+  about one time in ten, +0.05 about one time in thirty. These rates are
+  pinned in the test suite in both directions. Small effects need big
+  decks, and the abstain hint tells you how big.
 - **The pool's error bound.** Each look is priced at α = wealth/looks and
   refunded on decision, so spent wealth equals α times the number of
   unresolved looks, capped at `looks`. A null look decides with
