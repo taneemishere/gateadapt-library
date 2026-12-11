@@ -388,3 +388,18 @@ def test_generator_crash_exits_4(tmp_path, capsys, monkeypatch):
     err = capsys.readouterr().err
     assert err.startswith("gateadapt: error: ") and "generate() raised RuntimeError" in err
     assert "Traceback" not in err and err.count("\n") == 1
+
+
+def test_deck_tags_must_be_object(tmp_path, capsys, monkeypatch):
+    """The same malformed-shape hole in deck loading: dict('x') crashed
+    with a bare ValueError, exit 1. Bad input file, so exit 2."""
+    monkeypatch.delenv("GATEADAPT_DEBUG", raising=False)
+    deck = tmp_path / "bad.jsonl"
+    deck.write_text('{"id": "t1", "tags": "x"}\n', encoding="utf-8")
+    mut = tmp_path / "m.yaml"
+    mut.write_text("id: x\npatch: {a: 1}\n", encoding="utf-8")
+    rc = main(["admit", str(mut), "--config", str(EX / "config.yaml"),
+               "--tasks", str(deck), "--run", str(EX / "toy_agent.py") + ":run"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "'tags' must be a JSON object" in err and "Traceback" not in err

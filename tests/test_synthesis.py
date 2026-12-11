@@ -269,3 +269,37 @@ def test_generator_bad_item_type_is_clean_agent_error(tmp_path):
 
     with pytest.raises(AgentError, match="must"):
         g._draw_fresh(lambda t: True, 4, g._rng("x"))
+
+
+def test_generator_mapping_field_types_validated():
+    """A mapping with an 'id' but string tags or list data used to crash
+    downstream in scope evaluation, outside any guard, exit 1. Bad field
+    types are the user's generator failing: AgentError, exit 4."""
+    from gateadapt import Gate, Task
+    from gateadapt.errors import AgentError
+
+    dev = [Task(id=f"d{i}", tags={}, data={}) for i in range(16)]
+    for bad in ({"id": "x", "tags": "x"}, {"id": "x", "data": [1]}, {"id": "x", "tags": [1]}):
+        def gen(region, n, rng, bad=bad):
+            return [bad]
+
+        g = Gate(run=lambda t, c: 0.5, dev=dev, generate=gen, draws=1)
+        import pytest
+
+        with pytest.raises(AgentError, match="must be a mapping"):
+            g._draw_fresh(lambda t: True, 4, g._rng("x"))
+
+
+def test_generator_mapping_falsy_id_rejected():
+    from gateadapt import Gate, Task
+    from gateadapt.errors import AgentError
+
+    def gen(region, n, rng):
+        return [{"id": "", "tags": {}}]
+
+    dev = [Task(id=f"d{i}", tags={}, data={}) for i in range(16)]
+    g = Gate(run=lambda t, c: 0.5, dev=dev, generate=gen, draws=1)
+    import pytest
+
+    with pytest.raises(AgentError, match="id"):
+        g._draw_fresh(lambda t: True, 4, g._rng("x"))

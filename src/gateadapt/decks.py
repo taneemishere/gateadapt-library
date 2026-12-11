@@ -92,7 +92,10 @@ def load_tasks(path: str | Path, role: DeckRole | None = None) -> list[Task] | D
             tid = obj.get("id") or obj.get("task_id")
             if not tid:
                 raise InputError(f"{path}:{ln}: task has no 'id'")
-            tags = dict(obj.get("tags") or obj.get("features") or {})
+            raw_tags = obj.get("tags") or obj.get("features")
+            if raw_tags is not None and not isinstance(raw_tags, dict):
+                raise InputError(f"{path}:{ln}: 'tags' must be a JSON object")
+            tags = dict(raw_tags or {})
             data = {k: v for k, v in obj.items() if k not in ("id", "task_id", "tags", "features")}
             tasks.append(Task(id=str(tid), tags=tags, data=data))
     check_unique_ids(tasks, str(path))

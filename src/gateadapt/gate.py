@@ -563,22 +563,34 @@ class Gate:
                 for item in raw:
                     if isinstance(item, Task):
                         minted.append(item)
-                    elif isinstance(item, Mapping) and "id" in item:
-                        # same shape the batch cache rehydrates; JSON-minded
-                        # generators are natural enough to accept
-                        minted.append(
-                            Task(
-                                id=item["id"],
-                                tags=item.get("tags") or {},
-                                data=item.get("data") or {},
-                            )
-                        )
-                    else:
+                        continue
+                    if not isinstance(item, Mapping) or not item.get("id"):
                         self.surface.flush()
                         raise AgentError(
                             f"generate() returned a {type(item).__name__}; it must "
                             "return Task objects or mappings with an 'id' key"
                         )
+                    # same shape the batch cache rehydrates; JSON-minded
+                    # generators are natural enough to accept, but tags and
+                    # data must really be mappings or downstream scope
+                    # evaluation crashes outside any guard
+                    bad = next(
+                        (k for k in ("tags", "data") if item.get(k) is not None and not isinstance(item.get(k), Mapping)),
+                        None,
+                    )
+                    if bad is not None:
+                        self.surface.flush()
+                        raise AgentError(
+                            f"generate() returned task {item['id']!r} with {bad!r} "
+                            f"of type {type(item[bad]).__name__}; it must be a mapping"
+                        )
+                    minted.append(
+                        Task(
+                            id=str(item["id"]),
+                            tags=dict(item.get("tags") or {}),
+                            data=dict(item.get("data") or {}),
+                        )
+                    )
                 if key is not None:
                     store[key] = [{"id": t.id, "tags": t.tags, "data": t.data} for t in minted]
                     self.surface.flush()
