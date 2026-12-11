@@ -74,8 +74,13 @@ def _panel(outcomes):
 
 def _agrees(res, alpha):
     """The interval at level 1 - alpha excludes 0 exactly when the deciding
-    test rejects at alpha."""
+    test rejects at alpha. It must also contain its own point estimate:
+    a confidence interval that excludes the observed diff is nonsense
+    under any reading (the binary-scale inversion did exactly that on
+    continuous panels, caught in review)."""
     lo, hi = res.ci(level=1 - alpha)
+    if not lo <= res.diff <= hi:
+        return False
     excludes = lo > 0 or hi < 0
     return excludes == (res.p < alpha)
 
@@ -164,6 +169,11 @@ def test_reviewer_cases():
     assert res.p == 0.03125 and res.p < 0.05
     lo, hi = res.ci(level=0.95)
     assert lo > 0, (lo, hi)
+    # and the second-round review case: small-magnitude continuous wins
+    # must keep the interval on the measured scale, containing the diff
+    res = _panel([(0.4, 0.45)] * 6 + [(0.4, 0.4)] * 42)
+    lo, hi = res.ci(level=0.95)
+    assert lo <= res.diff <= hi and lo > 0, (res.diff, lo, hi)
     # binary: 6 wins and 42 ties at the .025 look abstains
     # (p = .03125 > .025); at level .975 the interval must include 0
     res = _panel([(0.0, 1.0)] * 6 + [(1.0, 1.0)] * 42)

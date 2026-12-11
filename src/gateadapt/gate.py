@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .cache import EpisodeCache
@@ -552,13 +552,33 @@ class Gate:
                 minted = [Task(id=d["id"], tags=d["tags"], data=d["data"]) for d in store[key]]
             else:
                 try:
-                    minted = list(self._generate(region_fn, n, rng))
+                    raw = list(self._generate(region_fn, n, rng))
                 except Exception as e:  # noqa: BLE001, the user's generator failed
                     # what was measured so far is real work, keep it
                     self.surface.flush()
                     raise AgentError(
                         f"generate() raised {type(e).__name__}: {e}"
                     ) from e
+                minted = []
+                for item in raw:
+                    if isinstance(item, Task):
+                        minted.append(item)
+                    elif isinstance(item, Mapping) and "id" in item:
+                        # same shape the batch cache rehydrates; JSON-minded
+                        # generators are natural enough to accept
+                        minted.append(
+                            Task(
+                                id=item["id"],
+                                tags=item.get("tags") or {},
+                                data=item.get("data") or {},
+                            )
+                        )
+                    else:
+                        self.surface.flush()
+                        raise AgentError(
+                            f"generate() returned a {type(item).__name__}; it must "
+                            "return Task objects or mappings with an 'id' key"
+                        )
                 if key is not None:
                     store[key] = [{"id": t.id, "tags": t.tags, "data": t.data} for t in minted]
                     self.surface.flush()
@@ -896,7 +916,9 @@ class Gate:
             "p": m.p,
             # look shares are uniform (wealth / looks), so alpha1 is the
             # level every test in this admission runs at; the interval at
-            # 1 - alpha is the inversion of the deciding test
+            # 1 - alpha is the inversion of the deciding test. "ci95" is the
+            # pre-0.6.1 key, kept for API compatibility; it carries the
+            # level-matched interval too, whatever its name says
             "ci": list(m.ci(level=1 - alpha1)),
             "ci_level": 1 - alpha1,
             "wins": m.wins,
@@ -905,6 +927,7 @@ class Gate:
             "alpha": alpha1,
             "looks": looks_trace,
         }
+        base_detail["ci95"] = base_detail["ci"]  # deprecated alias, same interval
         significant = m.n >= self.min_n and m.p < alpha1
 
         if significant and m.diff > 0:
@@ -982,6 +1005,7 @@ class Gate:
                         "decided_by": "synthesis_pool",
                     }
                 )
+                base_detail["ci95"] = base_detail["ci"]
             if v2 == Verdict.COMMIT:
                 ok, probe_m, why = self._transfer_probe(
                     base_config, self.committed, resolved, resolved.fires, rng, m2.diff

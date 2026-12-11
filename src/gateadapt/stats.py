@@ -82,7 +82,18 @@ class PairedResult:
             b = min(1.0, 3.0 / self.n)
             return (max(-b, n_lo, -1.0), min(b, n_hi, 1.0))
         cp_lo, cp_hi = clopper_pearson(self.wins, d, level)
-        e_lo, e_hi = d / self.n * (2 * cp_lo - 1), d / self.n * (2 * cp_hi - 1)
+        # the inversion is on the +-1 sign scale, so rescale it by the mean
+        # magnitude of the discordant diffs. Binary panels measure exactly
+        # +-1 and are unaffected; continuous ones put the endpoints on the
+        # scale the panel actually measured, otherwise the interval can sit
+        # further from 0 than the observed diff itself. Scaling by a
+        # positive constant never moves an endpoint across 0, so the
+        # inversion agreement is exact either way.
+        mags = [abs(r["diff"]) for r in self.per_item if r["diff"] != 0]
+        # a hand-built result may carry no rows; the +-1 scale is the fallback
+        mag = sum(mags) / len(mags) if mags else 1.0
+        e_lo = d / self.n * mag * (2 * cp_lo - 1)
+        e_hi = d / self.n * mag * (2 * cp_hi - 1)
         # the inversion faces the win/loss majority, the direction the sign
         # test itself reads. On binary panels that is always the sign of the
         # mean diff too; on continuous ones they can diverge (a few big wins
@@ -94,7 +105,13 @@ class PairedResult:
             n_lo, n_hi = min(e_lo, n_lo), e_hi
         else:
             n_lo, n_hi = min(e_lo, n_lo), max(e_hi, n_hi)
-        return (max(-1.0, n_lo), min(1.0, n_hi))
+        lo, hi = max(-1.0, n_lo), min(1.0, n_hi)
+        # a confidence interval that excludes its own point estimate is
+        # nonsense under any reading, so the observed diff is always inside.
+        # This never weakens the inversion agreement: every rejecting panel
+        # is binary or all-same-sign, where the diff is inside already, so
+        # the clamp only widens non-rejecting intervals
+        return min(lo, self.diff), max(hi, self.diff)
 
     @property
     def decides_by_sign_test(self) -> bool:

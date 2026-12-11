@@ -198,3 +198,26 @@ def test_null_reserve_scan_decisions_capped():
     c = reserve_verdicts(0.0, seeds)
     decided = sum(v for k, v in c.items() if k != Verdict.ABSTAIN_WITH_RECORD) / seeds
     assert decided <= 0.05, c
+
+
+def test_detail_keeps_ci95_compat_key():
+    """The pre-0.6.1 detail key still reads, carrying the same
+    level-matched interval whatever its name says."""
+    g = Gate(run=world(0.3), dev=tasks("compat", 100), draws=1)
+    d = g.admit({}, M)
+    assert d.detail["ci95"] == d.detail["ci"]
+    assert d.detail["ci_level"] == 0.95
+
+
+def test_detail_ci95_compat_key_in_synthesis():
+    g = Gate(
+        run=world(0.3),
+        dev=tasks("compat", 48, tagged=True),
+        probe=tasks("compatp", 48, tagged=True),
+        reserve=tasks("compatr", 144, tagged=True),
+        items_per_round=24,
+        draws=1,
+    )
+    d = g.admit({}, M)
+    assert d.detail["ci95"] == d.detail["ci"]
+    assert abs(d.detail["ci_level"] - 0.975) < 1e-9

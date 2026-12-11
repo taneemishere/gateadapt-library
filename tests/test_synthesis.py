@@ -237,3 +237,35 @@ def test_round_with_no_fresh_items_refunds_and_stops():
     assert d.detail["synthesis_rounds"] == [{"k": 1, "reason": "no_fresh_items"}]
     pool = g._pools["f"]
     assert abs(pool._spent - pool.wealth / pool.looks) < 1e-12  # only the dev look stays spent
+
+
+def test_generator_may_return_mappings(tmp_path):
+    """JSON-minded generators can return {'id': ...} mappings; they coerce
+    to Tasks under the same shape the batch cache rehydrates."""
+    from gateadapt import Gate, Task
+
+    def gen(region, n, rng):
+        return [{"id": f"m{i}", "tags": {}, "data": {"x": i}} for i in range(n)]
+
+    dev = [Task(id=f"d{i}", tags={}, data={}) for i in range(16)]
+    g = Gate(run=lambda t, c: 0.5, dev=dev, generate=gen, draws=1)
+    fresh = g._draw_fresh(lambda t: True, 4, g._rng("x"))
+    assert len(fresh) == 4 and all(isinstance(t, Task) for t in fresh)
+    assert fresh[0].data == {"x": 0}
+
+
+def test_generator_bad_item_type_is_clean_agent_error(tmp_path):
+    """A generator returning anything else is the user's code failing:
+    AgentError (CLI exit 4), never a traceback masquerading as reject."""
+    from gateadapt import Gate, Task
+    from gateadapt.errors import AgentError
+
+    def gen(region, n, rng):
+        return [{"no_id_here": 1}]
+
+    dev = [Task(id=f"d{i}", tags={}, data={}) for i in range(16)]
+    g = Gate(run=lambda t, c: 0.5, dev=dev, generate=gen, draws=1)
+    import pytest
+
+    with pytest.raises(AgentError, match="must"):
+        g._draw_fresh(lambda t: True, 4, g._rng("x"))
