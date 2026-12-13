@@ -23,11 +23,12 @@ import json
 import random
 import re
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from .cache import EpisodeCache
 from .decks import Deck, DeckRole, check_disjoint, check_unique_ids
-from .errors import AgentError
+from .errors import AgentError, InputError
 from .ledger import (
     _append,
     append_event,
@@ -113,6 +114,24 @@ def g0_check(mutation: Mutation, spec: FeatureSpec, dev_ids: set[str]) -> list[s
     return violations
 
 
+def _flipped_summary(measure: PairedResult, limit: int = 10) -> dict[str, list[str]]:
+    """Up to `limit` largest-magnitude winning and losing task ids for CI reports."""
+    wins = sorted(
+        (r for r in measure.per_item if r["diff"] > 0),
+        key=lambda r: (-r["diff"], r["id"]),
+    )
+    losses = sorted(
+        (r for r in measure.per_item if r["diff"] < 0),
+        key=lambda r: (r["diff"], r["id"]),
+    )
+    out: dict[str, list[str]] = {}
+    if wins:
+        out["wins"] = [str(r["id"]) for r in wins[:limit]]
+    if losses:
+        out["losses"] = [str(r["id"]) for r in losses[:limit]]
+    return out
+
+
 def _harm(measure: PairedResult, alpha: float) -> bool:
     """Harm rule shared by the transfer probe and re-audit: a mean loss past
     _HARM_FLOOR that is also significant at `alpha` (the same p the gate
@@ -144,7 +163,11 @@ class Gate:
         ledger_path: str | None = None,
         name: str | None = None,
         spec: FeatureSpec | None = None,
+        workers: int = 1,
     ):
+        if int(workers) < 1:
+            raise InputError(f"workers must be >= 1, got {workers}")
+        self.workers = int(workers)
         self.dev = dev if isinstance(dev, Deck) else Deck(DeckRole.DEV, list(dev))
         self.probe = (
             probe if isinstance(probe, Deck) or probe is None else Deck(DeckRole.PROBE, list(probe))
@@ -323,7 +346,25 @@ class Gate:
         cfg_b: Callable[[Task], dict],
         rng: random.Random,
     ) -> PairedResult:
-        return eval_pair(items, lambda it: self.surface.pair(it, cfg_a(it), cfg_b(it), rng))
+        # Draw slots synchronously in item order so --workers N gives the
+        # exact same slot assignments and verdict as --workers 1.
+        slots = [rng.randrange(self.surface.draws) for _ in items]
+        if self.workers > 1 and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
+                pairs = list(
+                    pool.map(
+                        lambda item_slot: self.surface.pair_at(
+                            item_slot[0], cfg_a(item_slot[0]), cfg_b(item_slot[0]), item_slot[1]
+                        ),
+                        zip(items, slots, strict=True),
+                    )
+                )
+            it_pairs = iter(pairs)
+            return eval_pair(items, lambda _it: next(it_pairs))
+        it_slots = iter(slots)
+        return eval_pair(
+            items, lambda it: self.surface.pair_at(it, cfg_a(it), cfg_b(it), next(it_slots))
+        )
 
     def _region_measure(
         self,
@@ -681,9 +722,9 @@ class Gate:
         without, minus y's own marginal. One slot drives all four configs,
         base (committed minus the pair), y alone, x alone, joint."""
         others = [c for c in self.committed if c is not x and c.id != y.id]
+        slots = [rng.randrange(self.surface.draws) for _ in items]
 
-        def quad(t: Task) -> tuple[float, float, float, float]:
-            idx = rng.randrange(self.surface.draws)
+        def quad_at(t: Task, idx: int) -> tuple[float, float, float, float]:
             cfg_base = effective_config(base_config, others, t)
             cfg_y = effective_config(base_config, others + [y], t)
             cfg_x = apply_mutation(cfg_base, x, t)
@@ -695,7 +736,13 @@ class Gate:
                 self.surface.draw(t, cfg_xy, idx),
             )
 
-        return eval_conditional(items, quad)
+        if self.workers > 1 and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
+                quads = list(pool.map(lambda item_slot: quad_at(item_slot[0], item_slot[1]), zip(items, slots, strict=True)))
+            it_quads = iter(quads)
+            return eval_conditional(items, lambda _it: next(it_quads))
+        it_slots = iter(slots)
+        return eval_conditional(items, lambda it: quad_at(it, next(it_slots)))
 
     def _revoke(
         self, mutation: Mutation, reason: str, detail: dict | None = None
@@ -939,6 +986,9 @@ class Gate:
             "alpha": alpha1,
             "looks": looks_trace,
         }
+        flipped = _flipped_summary(m)
+        if flipped:
+            base_detail["flipped"] = flipped
         base_detail["ci95"] = base_detail["ci"]  # deprecated alias, same interval
         significant = m.n >= self.min_n and m.p < alpha1
 
@@ -1017,6 +1067,11 @@ class Gate:
                         "decided_by": "synthesis_pool",
                     }
                 )
+                flipped2 = _flipped_summary(m2)
+                if flipped2:
+                    base_detail["flipped"] = flipped2
+                else:
+                    base_detail.pop("flipped", None)
                 base_detail["ci95"] = base_detail["ci"]
             if v2 == Verdict.COMMIT:
                 ok, probe_m, why = self._transfer_probe(

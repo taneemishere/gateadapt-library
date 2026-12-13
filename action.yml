@@ -1,0 +1,388 @@
+name: "GateAdapt CI Gate"
+description: "Statistical admission gate for AI agent changes (COMMIT / REJECT / ABSTAIN / SCOPE_CORRECT) with sticky PR comments and job summaries."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Gate mode: 'compare' (offline eval logs) or 'admit' (live runner)"
+    required: false
+    default: "compare"
+  version:
+    description: "GateAdapt version to install from PyPI (empty = latest, 'skip' = use pre-installed)"
+    required: false
+    default: ""
+  # --- compare mode inputs ---
+  baseline:
+    description: "Baseline eval file or Harbor job directory (compare mode)"
+    required: false
+    default: ""
+  candidate:
+    description: "Candidate eval file or Harbor job directory (compare mode)"
+    required: false
+    default: ""
+  format:
+    description: "Eval log format: auto, jsonl, csv, inspect, promptfoo, harbor, ctrf"
+    required: false
+    default: "auto"
+  scorer:
+    description: "Scorer / metric name when a log carries more than one"
+    required: false
+    default: ""
+  scope:
+    description: "Scope DSL expression (compare mode, default: all)"
+    required: false
+    default: "all"
+  probe-base:
+    description: "Fresh probe baseline run for pre-commit transfer check (compare mode)"
+    required: false
+    default: ""
+  probe-cand:
+    description: "Fresh probe candidate run for pre-commit transfer check (compare mode)"
+    required: false
+    default: ""
+  reserve-base:
+    description: "Reserve baseline run for G2 synthesis (compare mode)"
+    required: false
+    default: ""
+  reserve-cand:
+    description: "Reserve candidate run for G2 synthesis (compare mode)"
+    required: false
+    default: ""
+  intersect:
+    description: "Pair on shared task ids instead of failing on mismatched sets ('true' or 'false')"
+    required: false
+    default: "false"
+  id:
+    description: "Artifact / PR id recorded in reports and ledger (compare mode)"
+    required: false
+    default: ""
+  family:
+    description: "Shared alpha-budget family name (compare mode)"
+    required: false
+    default: ""
+  # --- admit mode inputs ---
+  mutation:
+    description: "Mutation YAML/JSON file (admit mode)"
+    required: false
+    default: ""
+  config:
+    description: "Base config YAML/JSON file (admit mode)"
+    required: false
+    default: ""
+  run:
+    description: "Python agent 'file.py:func' or 'module:func' (admit mode)"
+    required: false
+    default: ""
+  cmd:
+    description: "External command runner reading JSON on stdin (admit mode)"
+    required: false
+    default: ""
+  probe:
+    description: "Probe tasks JSONL file (admit mode)"
+    required: false
+    default: ""
+  reserve:
+    description: "Reserve tasks JSONL file (admit mode)"
+    required: false
+    default: ""
+  cache:
+    description: "Episode cache JSON path (admit mode)"
+    required: false
+    default: ""
+  code:
+    description: "Extra agent file or directory to hash into cache key (admit mode)"
+    required: false
+    default: ""
+  draws:
+    description: "Draw slots per item (admit mode)"
+    required: false
+    default: "3"
+  workers:
+    description: "Parallel worker threads for task execution (admit mode)"
+    required: false
+    default: "1"
+  # --- shared inputs ---
+  tasks:
+    description: "Tasks JSONL file (required in admit mode; optional tag source in compare mode)"
+    required: false
+    default: ""
+  ledger:
+    description: "Ledger JSONL path"
+    required: false
+    default: ""
+  alpha:
+    description: "Nominal significance level"
+    required: false
+    default: "0.05"
+  min-n:
+    description: "Minimum in-scope tasks required to decide"
+    required: false
+    default: "8"
+  seed:
+    description: "Deterministic RNG seed"
+    required: false
+    default: "0"
+  # --- CI integration inputs ---
+  fail-on-abstain:
+    description: "Fail the workflow step on ABSTAIN (exit 3) instead of warning ('true' or 'false')"
+    required: false
+    default: "false"
+  comment:
+    description: "Post or update a sticky PR comment with the Markdown report ('true' or 'false')"
+    required: false
+    default: "true"
+  comment-id:
+    description: "Identifier for the sticky PR comment marker (change if running multiple gates per PR)"
+    required: false
+    default: "default"
+  junit-path:
+    description: "Optional path to write a JUnit XML report"
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token for posting PR comments (defaults to github.token)"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: "GateAdapt verdict (commit, scope_correct, reject, abstain_with_record, or error)"
+    value: ${{ steps.gate.outputs.verdict }}
+  exit-code:
+    description: "Raw GateAdapt CLI exit code (0, 1, 2, 3, or 4)"
+    value: ${{ steps.gate.outputs.exit_code }}
+  diff:
+    description: "Paired mean score difference"
+    value: ${{ steps.gate.outputs.diff }}
+  p-value:
+    description: "Deciding p-value"
+    value: ${{ steps.gate.outputs.p_value }}
+  markdown-path:
+    description: "Path to the generated Markdown report file"
+    value: ${{ steps.gate.outputs.markdown_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install GateAdapt
+      if: ${{ inputs.version != 'skip' }}
+      shell: bash
+      env:
+        GA_VERSION: ${{ inputs.version }}
+      run: |
+        if [ -n "$GA_VERSION" ]; then
+          python3 -m pip install --quiet "gateadapt==$GA_VERSION"
+        else
+          python3 -m pip install --quiet gateadapt
+        fi
+
+    - name: Run GateAdapt
+      id: gate
+      shell: bash
+      env:
+        GA_MODE: ${{ inputs.mode }}
+        GA_BASELINE: ${{ inputs.baseline }}
+        GA_CANDIDATE: ${{ inputs.candidate }}
+        GA_FORMAT: ${{ inputs.format }}
+        GA_SCORER: ${{ inputs.scorer }}
+        GA_SCOPE: ${{ inputs.scope }}
+        GA_PROBE_BASE: ${{ inputs.probe-base }}
+        GA_PROBE_CAND: ${{ inputs.probe-cand }}
+        GA_RESERVE_BASE: ${{ inputs.reserve-base }}
+        GA_RESERVE_CAND: ${{ inputs.reserve-cand }}
+        GA_INTERSECT: ${{ inputs.intersect }}
+        GA_ID: ${{ inputs.id }}
+        GA_FAMILY: ${{ inputs.family }}
+        GA_MUTATION: ${{ inputs.mutation }}
+        GA_CONFIG: ${{ inputs.config }}
+        GA_RUN: ${{ inputs.run }}
+        GA_CMD: ${{ inputs.cmd }}
+        GA_PROBE: ${{ inputs.probe }}
+        GA_RESERVE: ${{ inputs.reserve }}
+        GA_CACHE: ${{ inputs.cache }}
+        GA_CODE: ${{ inputs.code }}
+        GA_DRAWS: ${{ inputs.draws }}
+        GA_WORKERS: ${{ inputs.workers }}
+        GA_TASKS: ${{ inputs.tasks }}
+        GA_LEDGER: ${{ inputs.ledger }}
+        GA_ALPHA: ${{ inputs.alpha }}
+        GA_MIN_N: ${{ inputs.min-n }}
+        GA_SEED: ${{ inputs.seed }}
+        GA_JUNIT_PATH: ${{ inputs.junit-path }}
+        GA_COMMENT_ID: ${{ inputs.comment-id }}
+      run: |
+        python3 - <<'PY'
+        import json, os, subprocess, sys, tempfile
+        from pathlib import Path
+
+        def env(name: str) -> str:
+            return os.environ.get(name, "").strip()
+
+        mode = env("GA_MODE") or "compare"
+        md_path = Path(tempfile.gettempdir()) / f"gateadapt-report-{env('GA_COMMENT_ID') or 'default'}.md"
+        argv = [sys.executable, "-m", "gateadapt", mode]
+
+        if mode == "compare":
+            argv += [env("GA_BASELINE"), env("GA_CANDIDATE")]
+            for flag, key in (
+                ("--format", "GA_FORMAT"),
+                ("--scorer", "GA_SCORER"),
+                ("--tasks", "GA_TASKS"),
+                ("--scope", "GA_SCOPE"),
+                ("--probe-base", "GA_PROBE_BASE"),
+                ("--probe-cand", "GA_PROBE_CAND"),
+                ("--reserve-base", "GA_RESERVE_BASE"),
+                ("--reserve-cand", "GA_RESERVE_CAND"),
+                ("--id", "GA_ID"),
+                ("--family", "GA_FAMILY"),
+                ("--ledger", "GA_LEDGER"),
+                ("--alpha", "GA_ALPHA"),
+                ("--min-n", "GA_MIN_N"),
+                ("--seed", "GA_SEED"),
+            ):
+                val = env(key)
+                if val:
+                    argv += [flag, val]
+            if env("GA_INTERSECT").lower() == "true":
+                argv.append("--intersect")
+        elif mode == "admit":
+            argv.append(env("GA_MUTATION"))
+            for flag, key in (
+                ("--config", "GA_CONFIG"),
+                ("--tasks", "GA_TASKS"),
+                ("--probe", "GA_PROBE"),
+                ("--reserve", "GA_RESERVE"),
+                ("--run", "GA_RUN"),
+                ("--cmd", "GA_CMD"),
+                ("--cache", "GA_CACHE"),
+                ("--code", "GA_CODE"),
+                ("--ledger", "GA_LEDGER"),
+                ("--draws", "GA_DRAWS"),
+                ("--workers", "GA_WORKERS"),
+                ("--alpha", "GA_ALPHA"),
+                ("--min-n", "GA_MIN_N"),
+                ("--seed", "GA_SEED"),
+            ):
+                val = env(key)
+                if val:
+                    argv += [flag, val]
+        else:
+            print(f"::error::unsupported GateAdapt action mode: {mode!r}", file=sys.stderr)
+            sys.exit(2)
+
+        argv += ["--json", "--summary-file", str(md_path)]
+        if env("GA_JUNIT_PATH"):
+            argv += ["--junit", env("GA_JUNIT_PATH")]
+
+        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+
+        verdict = "error"
+        diff = ""
+        p_val = ""
+        if proc.stdout.strip():
+            try:
+                data = json.loads(proc.stdout)
+                verdict = str(data.get("verdict", "error"))
+                det = data.get("detail") or {}
+                if "diff" in det:
+                    diff = f"{det['diff']:+.4f}"
+                if "p" in det:
+                    p_val = f"{det['p']:.4f}"
+            except ValueError:
+                pass
+
+        if md_path.is_file():
+            md = md_path.read_text(encoding="utf-8")
+            print(md)
+            summary = env("GITHUB_STEP_SUMMARY")
+            if summary:
+                with open(summary, "a", encoding="utf-8") as fh:
+                    fh.write(md + "\n")
+        else:
+            md_path.write_text(
+                f"### GateAdapt Error (exit {proc.returncode})\n\n```\n{proc.stderr.strip()}\n```\n",
+                encoding="utf-8",
+            )
+
+        out_file = env("GITHUB_OUTPUT")
+        if out_file:
+            with open(out_file, "a", encoding="utf-8") as fh:
+                fh.write(f"verdict={verdict}\n")
+                fh.write(f"exit_code={proc.returncode}\n")
+                fh.write(f"diff={diff}\n")
+                fh.write(f"p_value={p_val}\n")
+                fh.write(f"markdown_path={md_path}\n")
+        PY
+
+    - name: Post or update sticky PR comment
+      if: ${{ inputs.comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') }}
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require("fs");
+          const mdPath = process.env.GA_MD_PATH;
+          const marker = `<!-- gateadapt-comment:${process.env.GA_COMMENT_ID} -->`;
+          if (!mdPath || !fs.existsSync(mdPath)) return;
+          const body = `${marker}\n\n${fs.readFileSync(mdPath, "utf8")}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.payload.pull_request.number;
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+          } catch (err) {
+            core.warning(`GateAdapt could not post PR comment (check pull-requests: write permission): ${err.message}`);
+          }
+      env:
+        GA_MD_PATH: ${{ steps.gate.outputs.markdown_path }}
+        GA_COMMENT_ID: ${{ inputs.comment-id }}
+
+    - name: Enforce GateAdapt exit code
+      shell: bash
+      env:
+        GA_RC: ${{ steps.gate.outputs.exit_code }}
+        GA_FAIL_ON_ABSTAIN: ${{ inputs.fail-on-abstain }}
+      run: |
+        rc="${GA_RC:-2}"
+        if [ "$rc" -eq 0 ]; then
+          exit 0
+        elif [ "$rc" -eq 3 ]; then
+          if [ "$GA_FAIL_ON_ABSTAIN" = "true" ]; then
+            echo "::error::GateAdapt abstained (not enough evidence) and fail-on-abstain is enabled."
+            exit 3
+          fi
+          echo "::warning::GateAdapt abstained (not enough evidence to certify or reject)."
+          exit 0
+        elif [ "$rc" -eq 1 ]; then
+          echo "::error::GateAdapt rejected this change."
+          exit 1
+        elif [ "$rc" -eq 4 ]; then
+          echo "::error::Agent runner failed during GateAdapt measurement (exit 4)."
+          exit 4
+        else
+          echo "::error::GateAdapt failed due to invalid input or configuration (exit $rc)."
+          exit "$rc"
+        fi

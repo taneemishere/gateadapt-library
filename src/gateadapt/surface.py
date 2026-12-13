@@ -15,6 +15,7 @@ import hashlib
 import inspect
 import json
 import random
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -72,18 +73,22 @@ class RunSurface:
         self.name = name or default_run_name(run)
         self.cache = cache if cache is not None else EpisodeCache()
         self.episodes = 0  # fresh run() calls this session
+        self._lock = threading.Lock()
 
     def _config_fp(self, config: dict) -> str:
         blob = json.dumps(config, sort_keys=True, default=str)
         return hashlib.sha1(blob.encode()).hexdigest()[:16]
 
     def draw(self, task: Task, config: dict, idx: int) -> float:
-        """Score for (task, config) at draw slot idx, cached."""
+        """Score for (task, config) at draw slot idx, cached and thread-safe."""
         key = self.cache.key(self.name, task.fingerprint, config)
         slot = min(idx, self.draws - 1)
-        scores = self.cache._data.setdefault(key, [])
-        while len(scores) <= slot:
-            self.episodes += 1
+        while True:
+            with self._lock:
+                scores = self.cache._data.setdefault(key, [])
+                if len(scores) > slot:
+                    return scores[slot]
+                self.episodes += 1
             try:
                 score = float(self.run(task, config))
             except AgentError:
@@ -99,16 +104,21 @@ class RunSurface:
                 raise AgentError(
                     f"run() returned {score} on task {task.id!r}; scores must be in [0, 1]"
                 )
-            self.cache.append(key, score)
-        return scores[slot]
+            with self._lock:
+                self.cache.append(key, score)
 
-    def pair(
-        self, task: Task, base_cfg: dict, mut_cfg: dict, rng: random.Random
+    def pair_at(
+        self, task: Task, base_cfg: dict, mut_cfg: dict, idx: int
     ) -> tuple[float, float]:
-        idx = rng.randrange(self.draws)
         base = self.draw(task, base_cfg, idx)
         mut = self.draw(task, mut_cfg, idx)
         return base, mut
 
+    def pair(
+        self, task: Task, base_cfg: dict, mut_cfg: dict, rng: random.Random
+    ) -> tuple[float, float]:
+        return self.pair_at(task, base_cfg, mut_cfg, rng.randrange(self.draws))
+
     def flush(self) -> None:
-        self.cache.save()
+        with self._lock:
+            self.cache.save()

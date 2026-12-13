@@ -1,0 +1,294 @@
+"""Machine-readable and CI-ready verdict formatters: JSON, Markdown, JUnit XML.
+
+Designed for PR comments, ``$GITHUB_STEP_SUMMARY``, and CI test dashboards
+(GitHub Actions, GitLab CI, Jenkins, CircleCI) with zero third-party deps.
+"""
+
+from __future__ import annotations
+
+import json
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from typing import Any
+
+from .models import Decision, Verdict
+
+_VERDICT_LABELS = {
+    Verdict.COMMIT: "COMMIT",
+    Verdict.SCOPE_CORRECT: "SCOPE_CORRECT",
+    Verdict.REJECT: "REJECT",
+    Verdict.ABSTAIN_WITH_RECORD: "ABSTAIN",
+}
+
+
+def _as_list(decisions: Decision | Sequence[Decision]) -> list[Decision]:
+    return [decisions] if isinstance(decisions, Decision) else list(decisions)
+
+
+def _escape_md_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _verdict_label(d: Decision) -> str:
+    status = d.detail.get("status")
+    if status in ("kept", "revoked", "starved"):
+        return str(status).upper()
+    return _VERDICT_LABELS.get(d.verdict, d.verdict.value.upper())
+
+
+def _summary_line(d: Decision) -> str:
+    det = d.detail
+    if "region_n" in det:
+        parts = [f"diff {det['diff']:+.3f}", f"p={det['p']:.4f}"]
+        if "ci" in det:
+            lo, hi = det["ci"]
+            lvl = det.get("ci_level", 0.95) * 100
+            parts.append(f"{lvl:g}% CI [{lo:+.3f}, {hi:+.3f}]")
+        parts.append(f"wins {det['wins']} / losses {det['losses']}")
+        return ", ".join(parts)
+    if "status" in det and "diff" in det:
+        return f"{det['status']} (diff {det['diff']:+.3f}, n={det.get('n', 0)})"
+    if det.get("reason") == "family_budget_exhausted":
+        return f"family {det.get('family', '?')!r} exhausted its alpha budget"
+    if "g0_violations" in det:
+        return "; ".join(det["g0_violations"])
+    return d.verdict.value
+
+
+def format_json(
+    decisions: Decision | Sequence[Decision],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Serialize one Decision (flat dict) or a sequence of Decisions as JSON."""
+    if isinstance(decisions, Decision):
+        blob = decisions.to_dict()
+        if extra:
+            blob = {**blob, **extra}
+        return json.dumps(blob, sort_keys=True)
+    blob = {"decisions": [d.to_dict() for d in decisions]}
+    if extra:
+        blob.update(extra)
+    return json.dumps(blob, sort_keys=True)
+
+
+def format_markdown(
+    decisions: Decision | Sequence[Decision],
+    *,
+    title: str | None = None,
+    marker: str | None = None,
+    extra_lines: Sequence[str] | None = None,
+) -> str:
+    """Render a compact Markdown report for PR comments and CI job summaries."""
+    items = _as_list(decisions)
+    lines: list[str] = []
+    if marker:
+        lines.append(f"<!-- {marker} -->")
+        lines.append("")
+    lines.append(f"### {title or 'GateAdapt Report'}")
+    lines.append("")
+
+    if not items:
+        lines.append("_No decisions recorded._")
+        if extra_lines:
+            lines.append("")
+            lines.extend(extra_lines)
+        return "\n".join(lines) + "\n"
+
+    lines.append(
+        "| Artifact | Verdict | Region | Paired Diff | CI | p-value | W / L | Probe |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|")
+
+    for d in items:
+        det = d.detail
+        verdict = f"**{_verdict_label(d)}**"
+        if "region_n" in det:
+            region = (
+                f"fresh pool ({det['region_n']})"
+                if det.get("decided_by") == "synthesis_pool"
+                else f"{det['region_n']}/{det['dev_n']}"
+            )
+            diff_s = f"`{det['diff']:+.3f}`"
+            if "ci" in det:
+                lo, hi = det["ci"]
+                lvl = det.get("ci_level", 0.95) * 100
+                ci_s = f"{lvl:g}% `[{lo:+.3f}, {hi:+.3f}]`"
+            else:
+                ci_s = "-"
+            p_s = f"`{det['p']:.4f}`"
+            wl_s = f"{det['wins']} / {det['losses']}"
+            if "caught_by" in det:
+                pr = det.get("probe") or {}
+                why = pr.get("reason") or det["caught_by"]
+                probe_s = f"failed (`{why}`)"
+            elif "transfer_probe" in det:
+                probe_s = str(det["transfer_probe"])
+            else:
+                probe_s = "-"
+        elif "status" in det:
+            region = f"n={det.get('n', 0)}"
+            diff_s = f"`{det.get('diff', 0.0):+.3f}`"
+            ci_s = "-"
+            p_s = "-"
+            wl_s = "-"
+            probe_s = "re-audit"
+        else:
+            region = "-"
+            diff_s = "-"
+            ci_s = "-"
+            p_s = "-"
+            wl_s = "-"
+            probe_s = "-"
+
+        lines.append(
+            "| "
+            + " | ".join(
+                _escape_md_cell(c)
+                for c in (f"`{d.artifact_id}`", verdict, region, diff_s, ci_s, p_s, wl_s, probe_s)
+            )
+            + " |"
+        )
+
+    # Per-artifact actionable details (narrowing, hints, flipped tasks, lifecycle)
+    details: list[str] = []
+    for d in items:
+        det = d.detail
+        prefix = f"- **`{d.artifact_id}`:** "
+        if "heterogeneity" in det:
+            h = det["heterogeneity"]
+            details.append(
+                f"{prefix}narrowed scope to `{det['narrowed_scope']}` "
+                f"(in `{h['diff_in']:+.3f}` on n={h['n_in']}, out `{h['diff_out']:+.3f}` on n={h['n_out']})"
+            )
+        if "synthesis_rounds" in det:
+            r_parts = []
+            for r in det["synthesis_rounds"]:
+                if "reason" in r:
+                    r_parts.append(f"r{r['k']}: {r['reason']}")
+                else:
+                    r_parts.append(
+                        f"r{r['k']}: pool {r['test_n']}, diff `{r['diff']:+.3f}`, p={r['p']:.4f} ({r['verdict']})"
+                    )
+            details.append(f"{prefix}synthesis rounds: " + "; ".join(r_parts))
+        n = det.get("needed") or {}
+        if n.get("need") or n.get("min_items"):
+            parts = []
+            if n.get("min_items"):
+                parts.append(f"at least {n['min_items']} more items (min_n)")
+            if n.get("need"):
+                plural = "" if n["need"] == 1 else "s"
+                what = (
+                    f"decisive pair{plural}, best case"
+                    if n.get("unit") == "decisive_pairs"
+                    else f"item{plural}"
+                )
+                parts.append(f"~{n['need']} more {what} at +/-{n['at_effect']:.2f}")
+            details.append(
+                f"{prefix}underpowered (have {n['have']} in-scope; need " + "; ".join(parts) + ")"
+            )
+        if det.get("reason") == "family_budget_exhausted":
+            details.append(
+                f"{prefix}family `{det.get('family', '?')}` spent its alpha budget on unresolved looks; "
+                "raise `--wealth` or start a new family"
+            )
+        for v in det.get("g0_violations", []):
+            details.append(f"{prefix}G0 violation: {v}")
+        if "caught_by" in det:
+            pr = det.get("probe") or {}
+            if pr.get("reason"):
+                details.append(
+                    f"{prefix}transfer probe failed (`{pr['reason']}`: probe diff "
+                    f"`{pr['diff']:+.3f}` on {pr['n']} items)"
+                )
+        if "pairing" in det:
+            pr = det["pairing"]
+            details.append(
+                f"{prefix}paired {pr['paired']} shared tasks "
+                f"(dropped {pr['only_base']} baseline-only, {pr['only_cand']} candidate-only)"
+            )
+        flipped = det.get("flipped") or {}
+        if flipped.get("wins") or flipped.get("losses"):
+            fparts = []
+            if flipped.get("wins"):
+                shown = ", ".join(f"`{tid}`" for tid in flipped["wins"])
+                more = f" (+{det.get('wins', len(flipped['wins'])) - len(flipped['wins'])} more)" if det.get("wins", 0) > len(flipped["wins"]) else ""
+                fparts.append(f"wins: {shown}{more}")
+            if flipped.get("losses"):
+                shown = ", ".join(f"`{tid}`" for tid in flipped["losses"])
+                more = f" (+{det.get('losses', len(flipped['losses'])) - len(flipped['losses'])} more)" if det.get("losses", 0) > len(flipped["losses"]) else ""
+                fparts.append(f"losses: {shown}{more}")
+            details.append(f"{prefix}flipped tasks: " + "; ".join(fparts))
+        for ev in det.get("lifecycle", []):
+            if ev["event"] == "promote":
+                details.append(
+                    f"{prefix}promoted deferred `{ev['artifact_id']}` "
+                    f"(conditional gain `+{ev['gain']:.3f}` with `{ev['partner']}`)"
+                )
+            elif ev["event"] == "interaction":
+                details.append(
+                    f"{prefix}interaction detected `{ev['pair']}` (gain `{ev['gain']:+.3f}`)"
+                )
+            elif ev["event"] == "revoke":
+                details.append(
+                    f"{prefix}revoked `{ev['artifact_id']}` (`{ev['reason']}`)"
+                )
+
+    if details:
+        lines.append("")
+        lines.extend(details)
+    if extra_lines:
+        lines.append("")
+        lines.extend(extra_lines)
+    return "\n".join(lines) + "\n"
+
+
+def format_junit(
+    decisions: Decision | Sequence[Decision],
+    *,
+    suite_name: str = "gateadapt",
+) -> str:
+    """Render decisions as standard JUnit XML for CI test dashboards.
+
+    COMMIT / SCOPE_CORRECT / kept -> passed testcase
+    REJECT / revoked              -> <failure>
+    ABSTAIN / starved             -> <skipped> (inconclusive, not a pass)
+    """
+    items = _as_list(decisions)
+    root = ET.Element("testsuites")
+    failures = 0
+    skipped = 0
+    suite = ET.SubElement(
+        root,
+        "testsuite",
+        {"name": suite_name, "tests": str(len(items)), "failures": "0", "errors": "0", "skipped": "0"},
+    )
+
+    for d in items:
+        det = d.detail
+        status = det.get("status")
+        tc = ET.SubElement(suite, "testcase", {"classname": suite_name, "name": d.artifact_id})
+        summary = _summary_line(d)
+
+        is_fail = status == "revoked" or (status is None and d.verdict == Verdict.REJECT)
+        is_skip = status == "starved" or (
+            status is None and d.verdict == Verdict.ABSTAIN_WITH_RECORD
+        )
+
+        if is_fail:
+            failures += 1
+            ftype = "revoked" if status == "revoked" else "reject"
+            el = ET.SubElement(tc, "failure", {"type": ftype, "message": summary})
+            el.text = summary
+        elif is_skip:
+            skipped += 1
+            stype = "starved" if status == "starved" else "abstain"
+            ET.SubElement(tc, "skipped", {"type": stype, "message": summary})
+
+        sysout = ET.SubElement(tc, "system-out")
+        sysout.text = f"verdict={_verdict_label(d)} | {summary}"
+
+    suite.set("failures", str(failures))
+    suite.set("skipped", str(skipped))
+    ET.indent(root, space="  ")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"

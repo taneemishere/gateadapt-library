@@ -86,13 +86,16 @@ class RateLimiter:
         self.max_rpm = max(1, max_rpm)
         self._interval = 60.0 / self.max_rpm
         self._next_ok = 0.0
+        self._lock = threading.Lock()
 
     def wait(self) -> None:
-        now = time.monotonic()
-        if now < self._next_ok:
-            time.sleep(self._next_ok - now)
+        with self._lock:
             now = time.monotonic()
-        self._next_ok = max(now, self._next_ok) + self._interval
+            target = max(now, self._next_ok)
+            self._next_ok = target + self._interval
+        delay = target - now
+        if delay > 0:
+            time.sleep(delay)
 
 
 class ChatClient:

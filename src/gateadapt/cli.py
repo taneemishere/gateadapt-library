@@ -24,6 +24,7 @@ from .errors import AgentError, InputError
 from .gate import Gate
 from .models import LifecycleState, Mutation, Verdict
 from .replay import format_replay, replay
+from .report import format_json, format_junit, format_markdown
 from .stats import tasks_needed
 from .surface import code_fingerprint
 
@@ -142,6 +143,7 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         cache_path=getattr(args, "cache", None),
         ledger_path=getattr(args, "ledger", None),
         name=name,
+        workers=getattr(args, "workers", 1),
     )
 
 
@@ -226,12 +228,43 @@ def _print_verdict(d) -> None:
             print(f"  lifecycle: revoked {ev['artifact_id']} ({ev['reason']})")
 
 
+def _write_report_files(
+    args,
+    decisions,
+    *,
+    suite_name: str,
+    title: str,
+    extra_lines: list[str] | None = None,
+) -> None:
+    if getattr(args, "junit", None):
+        p = Path(args.junit)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(format_junit(decisions, suite_name=suite_name), encoding="utf-8")
+    if getattr(args, "summary_file", None):
+        p = Path(args.summary_file)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            format_markdown(decisions, title=title, extra_lines=extra_lines),
+            encoding="utf-8",
+        )
+
+
+def _emit_single(args, d, *, suite_name: str, title: str) -> None:
+    if args.json:
+        print(format_json(d))
+    elif args.markdown:
+        print(format_markdown(d, title=title), end="")
+    else:
+        _print_verdict(d)
+    _write_report_files(args, d, suite_name=suite_name, title=title)
+
+
 def cmd_admit(args) -> int:
     cfg = _load_mapping(args.config)
     mut = _load_mutation(args.mutation)
     gate = _build_gate(args)
     d = gate.admit(cfg, mut)
-    _print_verdict(d)
+    _emit_single(args, d, suite_name="gateadapt.admit", title=f"GateAdapt: {d.artifact_id}")
     return _exit_code([d.verdict], args.abstain_ok)
 
 
@@ -259,10 +292,7 @@ def cmd_compare(args) -> int:
         ledger_path=args.ledger,
         intersect=args.intersect,
     )
-    if args.json:
-        print(json.dumps(d.to_dict(), sort_keys=True))
-    else:
-        _print_verdict(d)
+    _emit_single(args, d, suite_name="gateadapt.compare", title=f"GateAdapt: {d.artifact_id}")
     return _exit_code([d.verdict], args.abstain_ok)
 
 
@@ -288,21 +318,39 @@ def cmd_audit(args) -> int:
     gate = _build_gate(args)
     committed = gate.committed
     if not committed:
-        print("nothing committed in the ledger")
+        if args.json:
+            print(format_json([], extra={"audit_report": {}}))
+        elif args.markdown:
+            print(format_markdown([], title="GateAdapt Audit"), end="")
+        else:
+            print("nothing committed in the ledger")
+        _write_report_files(args, [], suite_name="gateadapt.audit", title="GateAdapt Audit")
         return 0
-    print(f"re-auditing {len(committed)} committed mutation(s)")
-    exit_code = 0
-    for d in gate.audit(cfg):
-        status = d.detail.get("status", "")
-        print(
-            f"  {d.artifact_id}: {status} · diff {d.detail.get('diff', 0.0):+.3f} "
-            f"(n {d.detail.get('n', 0)})"
-        )
-        if status == "revoked":
-            exit_code = 1
+    decisions = gate.audit(cfg)
+    exit_code = 1 if any(d.detail.get("status") == "revoked" for d in decisions) else 0
     rep = gate.audit_report(cfg)
+    extra_lines: list[str] = []
     if rep.get("n"):
-        print(f"  audit-deck read: diff {rep['diff']:+.3f} on {rep['n']} items (p {rep['p']:.4f})")
+        extra_lines.append(
+            f"_Audit-deck read: diff `{rep['diff']:+.3f}` on {rep['n']} items (p={rep['p']:.4f})_"
+        )
+    if args.json:
+        print(format_json(decisions, extra={"audit_report": rep}))
+    elif args.markdown:
+        print(format_markdown(decisions, title="GateAdapt Audit", extra_lines=extra_lines), end="")
+    else:
+        print(f"re-auditing {len(committed)} committed mutation(s)")
+        for d in decisions:
+            status = d.detail.get("status", "")
+            print(
+                f"  {d.artifact_id}: {status} · diff {d.detail.get('diff', 0.0):+.3f} "
+                f"(n {d.detail.get('n', 0)})"
+            )
+        if rep.get("n"):
+            print(f"  audit-deck read: diff {rep['diff']:+.3f} on {rep['n']} items (p {rep['p']:.4f})")
+    _write_report_files(
+        args, decisions, suite_name="gateadapt.audit", title="GateAdapt Audit", extra_lines=extra_lines
+    )
     return exit_code
 
 
@@ -333,16 +381,39 @@ def cmd_sequence(args) -> int:
     cfg = _load_mapping(args.config)
     gate = _build_gate(args)
     ids: list[str] = []
+    decisions = []
     # order is the experiment: a deferred artifact can only promote when its
     # partner arrives later, so the paths run exactly as given
     for path in args.mutations:
         mut = _load_mutation(path)
         d = gate.admit(cfg, mut)
-        print(f"{mut.id}:")
-        _print_verdict(d)
+        decisions.append(d)
         ids.append(mut.id)
+        if not args.json and not args.markdown:
+            print(f"{mut.id}:")
+            _print_verdict(d)
+    deferred_list = [{"id": m.id, "retries": r} for m, r in gate.deferred]
+    extra_lines: list[str] = []
     if gate.deferred:
+        extra_lines.append(
+            "Deferred: " + ", ".join(f"`{m.id}` (retries {r})" for m, r in gate.deferred)
+        )
+    if args.json:
+        print(format_json(decisions, extra={"deferred": deferred_list}))
+    elif args.markdown:
+        print(
+            format_markdown(decisions, title="GateAdapt Sequence", extra_lines=extra_lines),
+            end="",
+        )
+    elif gate.deferred:
         print("deferred:", ", ".join(f"{m.id} (retries {r})" for m, r in gate.deferred))
+    _write_report_files(
+        args,
+        decisions,
+        suite_name="gateadapt.sequence",
+        title="GateAdapt Sequence",
+        extra_lines=extra_lines,
+    )
     # the exit code reports where each artifact ended, not its first verdict:
     # a promoted abstain passed, a commit revoked later in the stream failed
     final = {
@@ -446,6 +517,14 @@ def _safe_stdio() -> None:
                 reconfigure(errors="replace")
 
 
+def _add_report_flags(p: argparse.ArgumentParser) -> None:
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="machine-readable JSON verdict")
+    fmt.add_argument("--markdown", action="store_true", help="Markdown report for PR comments/summaries")
+    p.add_argument("--junit", metavar="PATH", help="write JUnit XML report to PATH")
+    p.add_argument("--summary-file", metavar="PATH", help="write Markdown summary to PATH")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="gateadapt", description="CI for agent changes")
     from . import __version__
@@ -477,7 +556,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name", help="fixed cache run-name (default: run's name + a hash of its code)")
     p.add_argument("--code", action="append", metavar="PATH",
                    help="extra agent file or dir to hash into the cache key (repeatable)")
+    p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_report_flags(p)
     p.set_defaults(fn=cmd_admit)
 
     p = sub.add_parser(
@@ -508,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--intersect", action="store_true",
                    help="pair on shared task ids instead of refusing mismatched sets")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
-    p.add_argument("--json", action="store_true", help="machine-readable JSON verdict")
+    _add_report_flags(p)
     p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("sequence", help="admit a stream of mutations through one gate (G3 lifecycle)")
@@ -533,7 +614,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ledger")
     p.add_argument("--name")
     p.add_argument("--code", action="append", metavar="PATH")
+    p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_report_flags(p)
     p.set_defaults(fn=cmd_sequence)
 
     p = sub.add_parser("audit", help="re-measure committed mutations; revoke harm")
@@ -551,6 +634,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cache")
     p.add_argument("--name")
     p.add_argument("--code", action="append", metavar="PATH")
+    p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
+    _add_report_flags(p)
     p.set_defaults(fn=cmd_audit)
 
     p = sub.add_parser("power", help="how many in-scope tasks a verdict needs")

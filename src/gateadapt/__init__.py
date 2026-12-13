@@ -33,6 +33,7 @@ from .models import (
     Verdict,
 )
 from .multiplicity import AlphaPool
+from .report import format_json, format_junit, format_markdown
 from .scope import evaluate, infer_spec, parse, validate
 from .stats import (
     ConditionalResult,
@@ -87,6 +88,9 @@ __all__ = [
     "load_eval_run",
     "compare_runs",
     "command_run",
+    "format_json",
+    "format_markdown",
+    "format_junit",
 ]
 
 

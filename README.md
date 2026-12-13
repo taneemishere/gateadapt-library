@@ -379,6 +379,46 @@ In Python, `compare_runs(base, cand, ...)`, `load_eval_run(path)`, and
 
 ## In your CI
 
+### Drop-in GitHub Action
+
+The repo ships a composite GitHub Action (`action.yml`) that runs either
+`compare` (on pre-recorded eval outputs) or `admit` (live runner), writes
+the Markdown verdict table to `$GITHUB_STEP_SUMMARY`, posts and updates a
+single sticky PR comment with the verdict, confidence interval, and
+flipped tasks, optionally writes JUnit XML, and maps `ABSTAIN` (exit 3)
+to a warning unless `fail-on-abstain: "true"` is set:
+
+```yaml
+permissions:
+  pull-requests: write
+
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run your evals
+        run: ./run_evals.sh   # writes base.eval and cand.eval (or jsonl/csv/promptfoo/harbor)
+      - uses: taneemishere/gateadapt-library@main
+        with:
+          mode: compare
+          baseline: base.eval
+          candidate: cand.eval
+          junit-path: gateadapt-junit.xml
+          fail-on-abstain: "false"
+```
+
+### Machine outputs and parallel execution
+
+`admit`, `compare`, `sequence`, and `audit` all support `--json`,
+`--markdown`, `--junit PATH`, and `--summary-file PATH` (for example
+`--summary-file "$GITHUB_STEP_SUMMARY"`). On live runs (`admit`,
+`sequence`, `audit`), pass `--workers N` to evaluate tasks concurrently
+across threads while keeping deterministic slot assignment and
+thread-safe caching and rate limiting.
+
+### Manual workflow recipe
+
 `admit` exits 0 on commit or scope-correct, 1 on reject, and 3 on
 abstain. The exit code is the gate. The recipe for a harness repo is to have your
 PR workflow render the proposed harness edit as a mutation YAML (`patch:`
@@ -636,6 +676,11 @@ tags.difficulty in ["easy", "medium"]
   pre-recorded eval outputs (JSONL, CSV, Inspect AI `.eval`/`.json`,
   promptfoo JSON/JSONL, Harbor job directories/`result.json`, and CTRF)
   plus an external-command runner (`--cmd`) for non-Python agents.
+- **CI product layer.** `--json`, `--markdown`, `--junit PATH`, and
+  `--summary-file PATH` outputs across `admit`, `compare`, `sequence`,
+  and `audit`; deterministic thread-safe `--workers N` execution; and a
+  reusable GitHub Action (`action.yml`) with sticky PR comments and job
+  summaries.
 - **`gateadapt power`.** In-scope task-count estimate for a given effect.
 - **`gateadapt replay`.** Zero-compute AutoHarness history replay on
   bundled panels.
