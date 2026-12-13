@@ -1,0 +1,1058 @@
+"""Offline eval adapters and external-command runner.
+
+Two ways to put GateAdapt in front of an existing agent stack without
+rewriting the agent into a Python ``run(task, config) -> float`` function:
+
+1. **Offline comparison** (``load_eval_run`` / ``compare_runs`` / ``gateadapt compare``):
+   read paired per-task scores from another runner's output files — generic
+   JSONL/CSV, Inspect AI (``.eval`` zip or ``.json``), promptfoo (JSON/JSONL),
+   Harbor (job directory or ``result.json``), or CTRF (``ctrf.json``) — and
+   feed them through the exact same ``Gate`` pipeline (paired exact McNemar
+   / z-test, level-matched CI, scope filtering, heterogeneity narrowing,
+   transfer probe, reserve synthesis, family alpha budgets, ledger).
+
+2. **External command runner** (``command_run`` / ``--cmd``):
+   wrap any executable (TypeScript, Go, Rust, shell script, container wrapper)
+   that reads ``{"task": ..., "config": ...}`` JSON on stdin and prints
+   ``{"score": 0.0..1.0}`` (or ``{"passed": true|false}`` or a bare number)
+   on stdout.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+import shlex
+import shutil
+import subprocess
+import zipfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .decks import load_tasks
+from .errors import AgentError, InputError
+from .gate import Gate
+from .models import Decision, Mutation, Task
+
+SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf")
+
+_INSPECT_GRADES = {
+    "c": 1.0,
+    "correct": 1.0,
+    "p": 0.5,
+    "partial": 0.5,
+    "i": 0.0,
+    "incorrect": 0.0,
+    "n": 0.0,
+    "noanswer": 0.0,
+    "e": 0.0,
+}
+
+_BOOL_STRINGS = {
+    "true": 1.0,
+    "pass": 1.0,
+    "passed": 1.0,
+    "yes": 1.0,
+    "false": 0.0,
+    "fail": 0.0,
+    "failed": 0.0,
+    "no": 0.0,
+}
+
+
+@dataclass(frozen=True)
+class EvalScore:
+    """One recorded task outcome from an eval log."""
+
+    id: str
+    score: float
+    tags: dict[str, Any] = field(default_factory=dict)
+
+
+# ------------------------------------------------------------ value helpers
+
+
+def _coerce_score(
+    value: Any,
+    where: str,
+    *,
+    allow_grades: bool = False,
+    allow_bool_strings: bool = False,
+    err_cls: type[Exception] = InputError,
+) -> float:
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        f = float(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        low = s.lower()
+        if allow_grades and low in _INSPECT_GRADES:
+            return _INSPECT_GRADES[low]
+        if allow_bool_strings and low in _BOOL_STRINGS:
+            return _BOOL_STRINGS[low]
+        try:
+            f = float(s)
+        except ValueError as e:
+            raise err_cls(f"{where}: non-numeric score {value!r}") from e
+    else:
+        raise err_cls(f"{where}: expected numeric or boolean score, got {type(value).__name__}")
+    if not math.isfinite(f) or not 0.0 <= f <= 1.0:
+        raise err_cls(f"{where}: score {f} is outside [0, 1]")
+    return f
+
+
+def _scalar_tags(obj: Any) -> dict[str, Any]:
+    """Keep scalar (and nested scalar-dict) fields safe for scope evaluation."""
+    if not isinstance(obj, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if not isinstance(k, str):
+            continue
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+        elif isinstance(v, Mapping):
+            sub = _scalar_tags(v)
+            if sub:
+                out[k] = sub
+    return out
+
+
+def _coerce_csv_tag(raw: str) -> Any:
+    s = raw.strip()
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if s and not (len(s) > 1 and s[0] == "0" and s[1].isdigit()):
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        try:
+            f = float(s)
+            if math.isfinite(f):
+                return f
+        except ValueError:
+            pass
+    return s
+
+
+def _strip_harbor_trial_suffix(name: str) -> str:
+    """Harbor trial dirs are `<task_name>__<short_hash>`; strip the suffix so
+    baseline and candidate runs pair on the task name."""
+    head, sep, tail = name.rpartition("__")
+    return head if sep and head and tail else name
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise InputError(f"{path}: not valid JSON ({e})") from e
+
+
+# -------------------------------------------------------- format detection
+
+
+def detect_format(path: str | Path) -> str:
+    """Infer an eval output format from its path and structure."""
+    p = Path(path)
+    if not p.exists():
+        raise InputError(f"{path}: no such file or directory")
+    if p.is_dir():
+        return "harbor"
+    suf = p.suffix.lower()
+    if suf == ".eval":
+        return "inspect"
+    if suf == ".csv":
+        return "csv"
+    with open(p, "rb") as fh:
+        head = fh.read(4)
+    if head == b"PK\x03\x04":
+        return "inspect"
+    if suf in (".jsonl", ".ndjson"):
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                return "jsonl"
+            if isinstance(obj, dict) and "testIdx" in obj and (
+                "gradingResult" in obj or "promptIdx" in obj
+            ):
+                return "promptfoo"
+            return "jsonl"
+        return "jsonl"
+    if suf == ".json":
+        raw = _read_json(p)
+        if isinstance(raw, list):
+            return "jsonl"
+        if isinstance(raw, dict):
+            res = raw.get("results")
+            if isinstance(res, dict) and isinstance(res.get("tests"), list):
+                return "ctrf"
+            if isinstance(raw.get("samples"), list) and ("eval" in raw or "version" in raw):
+                return "inspect"
+            if (isinstance(res, dict) and isinstance(res.get("results"), list)) or "evalId" in raw:
+                return "promptfoo"
+            if isinstance(raw.get("stats"), dict) and isinstance(raw["stats"].get("evals"), dict):
+                return "harbor"
+        raise InputError(f"{path}: cannot detect eval format; pass --format explicitly")
+    raise InputError(f"{path}: unrecognized extension {suf!r}; pass --format explicitly")
+
+
+# ----------------------------------------------------------- format loaders
+
+
+def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return {}
+    rows: list[tuple[str, Any]] = []
+    if path.suffix.lower() == ".json":
+        raw = _read_json(path)
+        if not isinstance(raw, list):
+            raise InputError(f"{path}: expected a JSON array of task score objects")
+        rows = [(f"{path}[{i}]", r) for i, r in enumerate(raw)]
+    else:
+        for ln, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError as e:
+                raise InputError(f"{path}:{ln} is not valid JSON ({e})") from e
+            rows.append((f"{path}:{ln}", obj))
+
+    out: dict[str, EvalScore] = {}
+    for where, obj in rows:
+        if not isinstance(obj, dict):
+            raise InputError(f"{where}: expected a JSON object")
+        tid = obj.get("id")
+        if tid is None or tid == "":
+            tid = obj.get("task_id") or obj.get("case_id")
+        if tid is None or tid == "":
+            raise InputError(f"{where}: record has no 'id'")
+        tid = str(tid)
+        if tid in out:
+            raise InputError(f"{path}: duplicate task id {tid!r}")
+
+        raw_score: Any = None
+        found = False
+        if scorer is not None:
+            for bag_key in ("scores", "metrics", "namedScores"):
+                bag = obj.get(bag_key)
+                if isinstance(bag, Mapping) and scorer in bag:
+                    raw_score = bag[scorer]
+                    found = True
+                    break
+            if not found and scorer in obj:
+                raw_score = obj[scorer]
+                found = True
+            if not found:
+                avail = sorted(
+                    {
+                        k
+                        for bk in ("scores", "metrics", "namedScores")
+                        if isinstance(obj.get(bk), Mapping)
+                        for k in obj[bk]
+                    }
+                )
+                hint = f" (available: {', '.join(avail)})" if avail else ""
+                raise InputError(f"{where}: task {tid!r} has no scorer {scorer!r}{hint}")
+        else:
+            for key in ("score", "reward", "passed", "pass", "success"):
+                if key in obj and obj[key] is not None:
+                    raw_score = obj[key]
+                    found = True
+                    break
+            if not found and isinstance(obj.get("scores"), Mapping):
+                bag = obj["scores"]
+                if len(bag) == 1:
+                    raw_score = next(iter(bag.values()))
+                    found = True
+                elif len(bag) > 1:
+                    raise InputError(
+                        f"{where}: multiple scorers ({', '.join(sorted(bag))}); pass --scorer"
+                    )
+            if not found:
+                raise InputError(f"{where}: task {tid!r} has no 'score' or 'passed' field")
+
+        if isinstance(raw_score, Mapping) and "value" in raw_score:
+            raw_score = raw_score["value"]
+        score = _coerce_score(raw_score, f"{where} (task {tid!r})", allow_bool_strings=True)
+
+        tags: dict[str, Any] = {}
+        for tkey in ("tags", "features"):
+            if tkey in obj and obj[tkey] is not None:
+                if not isinstance(obj[tkey], Mapping):
+                    raise InputError(f"{where}: {tkey!r} must be a JSON object")
+                tags.update(_scalar_tags(obj[tkey]))
+        if not tags and isinstance(obj.get("metadata"), Mapping):
+            tags.update(_scalar_tags(obj["metadata"]))
+        out[tid] = EvalScore(id=tid, score=score, tags=tags)
+    return out
+
+
+def _load_csv(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            return {}
+        fields = list(reader.fieldnames)
+        id_col = next((c for c in ("id", "task_id", "case_id") if c in fields), None)
+        if id_col is None:
+            raise InputError(f"{path}: CSV must have an 'id', 'task_id', or 'case_id' column")
+        if scorer is not None:
+            if scorer not in fields:
+                raise InputError(f"{path}: CSV has no column {scorer!r} (columns: {', '.join(fields)})")
+            score_col = scorer
+        else:
+            score_col = next((c for c in ("score", "reward", "passed", "pass", "success") if c in fields), None)
+            if score_col is None:
+                raise InputError(f"{path}: CSV has no 'score' or 'passed' column; pass --scorer")
+
+        out: dict[str, EvalScore] = {}
+        for ln, row in enumerate(reader, 2):
+            tid = (row.get(id_col) or "").strip()
+            if not tid:
+                raise InputError(f"{path}:{ln}: empty {id_col!r}")
+            if tid in out:
+                raise InputError(f"{path}: duplicate task id {tid!r}")
+            val = row.get(score_col)
+            if val is None or val.strip() == "":
+                raise InputError(f"{path}:{ln}: task {tid!r} has empty {score_col!r}")
+            score = _coerce_score(val, f"{path}:{ln} (task {tid!r})", allow_bool_strings=True)
+            tags: dict[str, Any] = {}
+            for col in fields:
+                if col in (id_col, score_col):
+                    continue
+                cell = row.get(col)
+                if cell is None or cell.strip() == "":
+                    continue
+                tname = col[5:] if col.startswith("tags.") else (col[4:] if col.startswith("tag.") else col)
+                if tname:
+                    tags[tname] = _coerce_csv_tag(cell)
+            out[tid] = EvalScore(id=tid, score=score, tags=tags)
+    return out
+
+
+def _extract_inspect_score(sample: Mapping[str, Any], scorer: str | None, where: str) -> float:
+    scores = sample.get("scores")
+    if not isinstance(scores, Mapping) or not scores:
+        single = sample.get("score")
+        if single is not None and scorer is None:
+            val = single.get("value") if isinstance(single, Mapping) else single
+            return _coerce_score(val, where, allow_grades=True, allow_bool_strings=True)
+        if sample.get("error"):
+            raise InputError(f"{where}: sample errored and has no score")
+        raise InputError(f"{where}: sample has no scores")
+
+    subkey = None
+    if scorer is not None:
+        if scorer in scores:
+            entry = scores[scorer]
+        elif "." in scorer and scorer.split(".", 1)[0] in scores:
+            head, subkey = scorer.split(".", 1)
+            entry = scores[head]
+        else:
+            raise InputError(
+                f"{where}: scorer {scorer!r} not found (available: {', '.join(sorted(scores))})"
+            )
+    elif len(scores) == 1:
+        entry = next(iter(scores.values()))
+    else:
+        raise InputError(
+            f"{where}: multiple scorers ({', '.join(sorted(scores))}); pass --scorer"
+        )
+
+    val = entry.get("value") if isinstance(entry, Mapping) else entry
+    if isinstance(val, Mapping):
+        if subkey is not None:
+            if subkey not in val:
+                raise InputError(
+                    f"{where}: score subkey {subkey!r} not found (available: {', '.join(sorted(val))})"
+                )
+            val = val[subkey]
+        elif len(val) == 1:
+            val = next(iter(val.values()))
+        else:
+            raise InputError(
+                f"{where}: composite score has keys {', '.join(sorted(val))}; pass --scorer <name>.<key>"
+            )
+    return _coerce_score(val, where, allow_grades=True, allow_bool_strings=True)
+
+
+def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    samples: list[dict[str, Any]] = []
+    status: str | None = None
+
+    with open(path, "rb") as fh:
+        is_zip = fh.read(4) == b"PK\x03\x04"
+
+    if is_zip:
+        try:
+            zf = zipfile.ZipFile(path, "r")
+        except zipfile.BadZipFile as e:
+            raise InputError(f"{path}: corrupt Inspect .eval archive ({e})") from e
+        with zf:
+            # Inspect appends re-logged samples to the zip; last entry per filename wins
+            unique = {info.filename: info for info in zf.infolist()}
+            if "header.json" in unique:
+                try:
+                    header = json.loads(zf.read(unique["header.json"]).decode("utf-8"))
+                    status = header.get("status")
+                except ValueError as e:
+                    raise InputError(f"{path}: corrupt header.json ({e})") from e
+            for fname, info in sorted(unique.items()):
+                if fname.startswith("samples/") and fname.endswith(".json"):
+                    try:
+                        samples.append(json.loads(zf.read(info).decode("utf-8")))
+                    except ValueError as e:
+                        raise InputError(f"{path}:{fname}: corrupt sample JSON ({e})") from e
+    else:
+        raw = _read_json(path)
+        if not isinstance(raw, dict) or not isinstance(raw.get("samples"), list):
+            raise InputError(f"{path}: not an Inspect AI log (missing 'samples' list)")
+        status = raw.get("status")
+        samples = raw["samples"]
+
+    if status in ("error", "cancelled", "started"):
+        raise InputError(
+            f"{path}: Inspect log status is {status!r}; refusing to gate an incomplete run"
+        )
+
+    # Track (id, epoch) to refuse duplicate entries while averaging multi-epoch
+    # repetitions into one per-case score so cases remain the sampling unit.
+    seen_epochs: set[tuple[str, Any]] = set()
+    by_id: dict[str, list[float]] = {}
+    tags_by_id: dict[str, dict[str, Any]] = {}
+    for i, s in enumerate(samples):
+        if not isinstance(s, Mapping):
+            raise InputError(f"{path}: sample {i} is not a JSON object")
+        sid = s.get("id")
+        if sid is None or sid == "":
+            raise InputError(f"{path}: sample {i} has no 'id'")
+        tid = str(sid)
+        epoch = s.get("epoch", 1)
+        key = (tid, epoch)
+        if key in seen_epochs:
+            raise InputError(f"{path}: duplicate sample id {tid!r} at epoch {epoch!r}")
+        seen_epochs.add(key)
+        score = _extract_inspect_score(s, scorer, f"{path} (sample {tid!r})")
+        by_id.setdefault(tid, []).append(score)
+        if tid not in tags_by_id:
+            tags_by_id[tid] = _scalar_tags(s.get("metadata"))
+
+    return {
+        tid: EvalScore(id=tid, score=sum(vals) / len(vals), tags=tags_by_id[tid])
+        for tid, vals in by_id.items()
+    }
+
+
+def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    rows: list[tuple[str, Any]] = []
+    if path.suffix.lower() in (".jsonl", ".ndjson"):
+        for ln, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append((f"{path}:{ln}", json.loads(line)))
+            except ValueError as e:
+                raise InputError(f"{path}:{ln}: not valid JSON ({e})") from e
+    else:
+        raw = _read_json(path)
+        if isinstance(raw, dict):
+            inner = raw.get("results")
+            if isinstance(inner, dict) and isinstance(inner.get("results"), list):
+                items = inner["results"]
+            elif isinstance(inner, list):
+                items = inner
+            else:
+                raise InputError(f"{path}: not a promptfoo JSON output (missing results.results)")
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            raise InputError(f"{path}: not a promptfoo JSON output")
+        rows = [(f"{path}[{i}]", r) for i, r in enumerate(items)]
+
+    out: dict[str, EvalScore] = {}
+    for where, row in rows:
+        if not isinstance(row, Mapping):
+            raise InputError(f"{where}: expected a JSON object")
+        tc = row.get("testCase") if isinstance(row.get("testCase"), Mapping) else {}
+        tc_meta = tc.get("metadata") if isinstance(tc.get("metadata"), Mapping) else {}
+        # Prefer explicit stable user IDs or testIdx; promptfoo's top-level
+        # row.id is a per-eval UUID that changes across runs.
+        tid: Any = tc_meta.get("id")
+        if tid is None or tid == "":
+            tid = tc.get("id")
+        if tid is None or tid == "":
+            if row.get("testIdx") is not None:
+                tid = f"test-{row['testIdx']}"
+            else:
+                tid = tc.get("description") or row.get("description") or row.get("id")
+        if tid is None or tid == "":
+            raise InputError(f"{where}: promptfoo row has no identifiable task id")
+        tid = str(tid)
+        if tid in out:
+            raise InputError(
+                f"{path}: duplicate task id {tid!r} "
+                "(export one prompt/provider per file so runs pair cleanly)"
+            )
+
+        gr = row.get("gradingResult") if isinstance(row.get("gradingResult"), Mapping) else {}
+        gr_meta = gr.get("metadata") if isinstance(gr.get("metadata"), Mapping) else {}
+        if row.get("failureReason") == 2 or gr_meta.get("graderError") is True:
+            raise InputError(f"{where}: task {tid!r} had an evaluation/grader error")
+
+        raw_score: Any = None
+        if scorer is not None:
+            named = row.get("namedScores") if isinstance(row.get("namedScores"), Mapping) else {}
+            gr_named = gr.get("namedScores") if isinstance(gr.get("namedScores"), Mapping) else {}
+            merged_named = {**gr_named, **named}
+            if scorer not in merged_named:
+                avail = ", ".join(sorted(merged_named)) or "none"
+                raise InputError(
+                    f"{where}: task {tid!r} has no namedScore {scorer!r} (available: {avail})"
+                )
+            raw_score = merged_named[scorer]
+        else:
+            if row.get("score") is not None:
+                raw_score = row["score"]
+            elif gr.get("score") is not None:
+                raw_score = gr["score"]
+            elif row.get("success") is not None:
+                raw_score = bool(row["success"])
+            elif row.get("pass") is not None:
+                raw_score = bool(row["pass"])
+            else:
+                raise InputError(f"{where}: task {tid!r} has no score or pass/success field")
+
+        score = _coerce_score(raw_score, f"{where} (task {tid!r})")
+        tags: dict[str, Any] = {}
+        tags.update(_scalar_tags(row.get("vars")))
+        tags.update(_scalar_tags(row.get("metadata")))
+        tags.update(_scalar_tags(tc_meta))
+        tags.pop("id", None)
+        out[tid] = EvalScore(id=tid, score=score, tags=tags)
+    return out
+
+
+def _pick_reward(rewards: Any, scorer: str | None, where: str) -> float:
+    if isinstance(rewards, Mapping):
+        if not rewards:
+            raise InputError(f"{where}: empty rewards object")
+        if scorer is not None:
+            if scorer not in rewards:
+                raise InputError(
+                    f"{where}: reward {scorer!r} not found (available: {', '.join(sorted(rewards))})"
+                )
+            val = rewards[scorer]
+        elif "reward" in rewards:
+            val = rewards["reward"]
+        elif len(rewards) == 1:
+            val = next(iter(rewards.values()))
+        else:
+            raise InputError(
+                f"{where}: multiple rewards ({', '.join(sorted(rewards))}); pass --scorer"
+            )
+        return _coerce_score(val, where)
+    if scorer is not None:
+        raise InputError(f"{where}: single scalar reward cannot select --scorer {scorer!r}")
+    return _coerce_score(rewards, where)
+
+
+def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    by_id: dict[str, list[float]] = {}
+    tags_by_id: dict[str, dict[str, Any]] = {}
+    found_any = False
+
+    for child in sorted(path.iterdir()):
+        if not child.is_dir():
+            continue
+        trial_res = child / "result.json"
+        vdir = child / "verifier"
+        if not trial_res.is_file() and not vdir.is_dir():
+            continue
+        found_any = True
+
+        tid = _strip_harbor_trial_suffix(child.name)
+        tags: dict[str, Any] = {}
+        score: float | None = None
+
+        if trial_res.is_file():
+            data = _read_json(trial_res)
+            if not isinstance(data, Mapping):
+                raise InputError(f"{trial_res}: expected a JSON object")
+            if data.get("task_name"):
+                tid = str(data["task_name"])
+            elif data.get("task_id"):
+                tid = str(data["task_id"])
+            vr = data.get("verifier_result")
+            rewards = vr.get("rewards") if isinstance(vr, Mapping) else data.get("rewards")
+            if rewards is not None:
+                score = _pick_reward(rewards, scorer, str(trial_res))
+            elif data.get("exception_info"):
+                raise InputError(f"{trial_res}: trial errored with no verifier reward")
+            tags.update(_scalar_tags(data.get("task_metadata") or data.get("metadata")))
+
+        if score is None and (vdir / "reward.json").is_file():
+            rjson = _read_json(vdir / "reward.json")
+            score = _pick_reward(rjson, scorer, str(vdir / "reward.json"))
+        elif score is None and (vdir / "reward.txt").is_file():
+            if scorer is not None and scorer != "reward":
+                raise InputError(
+                    f"{vdir / 'reward.txt'}: plain reward.txt has no named metric {scorer!r}"
+                )
+            txt = (vdir / "reward.txt").read_text(encoding="utf-8").strip()
+            if not txt:
+                raise InputError(f"{vdir / 'reward.txt'}: empty reward file")
+            score = _coerce_score(txt, str(vdir / "reward.txt"))
+        elif score is None and (vdir / "ctrf.json").is_file():
+            tests = _load_ctrf(vdir / "ctrf.json")
+            if not tests:
+                raise InputError(f"{vdir / 'ctrf.json'}: no executed tests")
+            score = sum(t.score for t in tests.values()) / len(tests)
+
+        if score is None:
+            raise InputError(f"{child}: Harbor trial has no verifier reward")
+
+        by_id.setdefault(tid, []).append(score)
+        if tid not in tags_by_id:
+            tags_by_id[tid] = tags
+
+    if not found_any:
+        # Fall back to a top-level job result.json inside the directory if present
+        top = path / "result.json"
+        if top.is_file():
+            return _load_harbor_summary(top, scorer)
+        raise InputError(f"{path}: no Harbor trial directories or result.json found")
+
+    return {
+        tid: EvalScore(id=tid, score=sum(vals) / len(vals), tags=tags_by_id[tid])
+        for tid, vals in by_id.items()
+    }
+
+
+def _load_harbor_summary(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    raw = _read_json(path)
+    evals = (raw.get("stats") or {}).get("evals") if isinstance(raw, Mapping) else None
+    if not isinstance(evals, Mapping) or not evals:
+        raise InputError(f"{path}: not a Harbor job result.json (missing stats.evals)")
+
+    by_id: dict[str, list[float]] = {}
+    for eval_name, block in evals.items():
+        rstats = block.get("reward_stats") if isinstance(block, Mapping) else None
+        if not isinstance(rstats, Mapping) or not rstats:
+            raise InputError(f"{path}: eval {eval_name!r} has no reward_stats")
+        if scorer is not None:
+            if scorer not in rstats:
+                raise InputError(
+                    f"{path}: metric {scorer!r} not in reward_stats "
+                    f"(available: {', '.join(sorted(rstats))})"
+                )
+            bucket_map = rstats[scorer]
+        elif "reward" in rstats:
+            bucket_map = rstats["reward"]
+        elif len(rstats) == 1:
+            bucket_map = next(iter(rstats.values()))
+        else:
+            raise InputError(
+                f"{path}: multiple reward metrics ({', '.join(sorted(rstats))}); pass --scorer"
+            )
+        if not isinstance(bucket_map, Mapping):
+            raise InputError(f"{path}: malformed reward_stats buckets")
+        for score_str, trials in bucket_map.items():
+            val = _coerce_score(score_str, f"{path} (reward_stats)")
+            if not isinstance(trials, list):
+                raise InputError(f"{path}: reward_stats[{score_str!r}] must be a list of trial names")
+            for trial_name in trials:
+                tid = _strip_harbor_trial_suffix(str(trial_name))
+                by_id.setdefault(tid, []).append(val)
+
+    return {tid: EvalScore(id=tid, score=sum(vals) / len(vals)) for tid, vals in by_id.items()}
+
+
+def _load_harbor(path: Path, scorer: str | None) -> dict[str, EvalScore]:
+    if path.is_dir():
+        return _load_harbor_dir(path, scorer)
+    return _load_harbor_summary(path, scorer)
+
+
+def _load_ctrf(path: Path) -> dict[str, EvalScore]:
+    raw = _read_json(path)
+    tests = (raw.get("results") or {}).get("tests") if isinstance(raw, Mapping) else None
+    if not isinstance(tests, list):
+        raise InputError(f"{path}: not a CTRF report (missing results.tests)")
+    out: dict[str, EvalScore] = {}
+    for i, t in enumerate(tests):
+        if not isinstance(t, Mapping):
+            raise InputError(f"{path}: test entry {i} is not a JSON object")
+        status = str(t.get("status", "")).lower()
+        if status in ("skipped", "pending"):
+            continue
+        tid = t.get("id") or t.get("name")
+        if not tid:
+            raise InputError(f"{path}: test entry {i} has no 'name' or 'id'")
+        tid = str(tid)
+        if tid in out:
+            raise InputError(f"{path}: duplicate test id {tid!r}")
+        if status == "passed":
+            score = 1.0
+        elif status in ("failed", "other"):
+            score = 0.0
+        else:
+            raise InputError(f"{path}: test {tid!r} has unknown CTRF status {status!r}")
+        tags: dict[str, Any] = {}
+        if isinstance(t.get("suite"), str) and t["suite"]:
+            tags["suite"] = t["suite"]
+        if isinstance(t.get("filePath"), str) and t["filePath"]:
+            tags["file"] = t["filePath"]
+        tags.update(_scalar_tags(t.get("extra")))
+        out[tid] = EvalScore(id=tid, score=score, tags=tags)
+    return out
+
+
+def load_eval_run(
+    path: str | Path,
+    fmt: str = "auto",
+    scorer: str | None = None,
+) -> dict[str, EvalScore]:
+    """Load per-task scores from a pre-recorded evaluation run.
+
+    Supported formats: ``jsonl`` (also JSON arrays), ``csv``, ``inspect``
+    (Inspect AI ``.eval`` zip or ``.json``), ``promptfoo`` (JSON/JSONL),
+    ``harbor`` (job directory or ``result.json``), and ``ctrf`` (``ctrf.json``).
+    With ``fmt="auto"``, the format is inferred from the path and file header.
+    """
+    if fmt not in SUPPORTED_FORMATS:
+        raise InputError(
+            f"unknown format {fmt!r}; expected one of {', '.join(SUPPORTED_FORMATS)}"
+        )
+    p = Path(path)
+    resolved = detect_format(p) if fmt == "auto" else fmt
+    if not p.exists():
+        raise InputError(f"{path}: no such file or directory")
+    if resolved == "jsonl":
+        return _load_jsonl(p, scorer)
+    if resolved == "csv":
+        return _load_csv(p, scorer)
+    if resolved == "inspect":
+        return _load_inspect(p, scorer)
+    if resolved == "promptfoo":
+        return _load_promptfoo(p, scorer)
+    if resolved == "harbor":
+        return _load_harbor(p, scorer)
+    if resolved == "ctrf":
+        return _load_ctrf(p)
+    raise InputError(f"unsupported format {resolved!r}")
+
+
+# ------------------------------------------------------- offline comparison
+
+
+def _normalize_run_input(
+    src: str | Path | Mapping[str, float | EvalScore],
+    fmt: str,
+    scorer: str | None,
+    label: str,
+) -> dict[str, EvalScore]:
+    if isinstance(src, (str, Path)):
+        return load_eval_run(src, fmt=fmt, scorer=scorer)
+    if isinstance(src, Mapping):
+        out: dict[str, EvalScore] = {}
+        for k, v in src.items():
+            tid = str(k)
+            if isinstance(v, EvalScore):
+                score = _coerce_score(v.score, f"{label} (task {tid!r})")
+                out[tid] = EvalScore(id=tid, score=score, tags=dict(v.tags))
+            else:
+                score = _coerce_score(v, f"{label} (task {tid!r})")
+                out[tid] = EvalScore(id=tid, score=score)
+        return out
+    raise InputError(f"{label}: expected a file path or mapping of task_id -> score")
+
+
+def _pair_deck(
+    base: dict[str, EvalScore],
+    cand: dict[str, EvalScore],
+    tag_map: dict[str, dict[str, Any]],
+    *,
+    label: str,
+    intersect: bool,
+) -> tuple[list[Task], dict[str, tuple[float, float]], dict[str, int]]:
+    base_ids = set(base)
+    cand_ids = set(cand)
+    only_base = sorted(base_ids - cand_ids)
+    only_cand = sorted(cand_ids - base_ids)
+    if (only_base or only_cand) and not intersect:
+        parts = []
+        if only_base:
+            shown = ", ".join(repr(x) for x in only_base[:3])
+            parts.append(f"{len(only_base)} only in baseline ({shown})")
+        if only_cand:
+            shown = ", ".join(repr(x) for x in only_cand[:3])
+            parts.append(f"{len(only_cand)} only in candidate ({shown})")
+        raise InputError(
+            f"{label}: baseline and candidate task sets do not match: "
+            + "; ".join(parts)
+            + ". Pass --intersect to pair on shared ids only"
+        )
+    shared = sorted(base_ids & cand_ids)
+    if not shared:
+        raise InputError(f"{label}: no shared task ids between baseline and candidate")
+
+    tasks: list[Task] = []
+    scores: dict[str, tuple[float, float]] = {}
+    for tid in shared:
+        tags: dict[str, Any] = {}
+        tags.update(base[tid].tags)
+        tags.update(cand[tid].tags)
+        if tid in tag_map:
+            tags.update(tag_map[tid])
+        tasks.append(Task(id=tid, tags=tags, data={}))
+        scores[tid] = (base[tid].score, cand[tid].score)
+    meta = {"paired": len(shared), "only_base": len(only_base), "only_cand": len(only_cand)}
+    return tasks, scores, meta
+
+
+def compare_runs(
+    base: str | Path | Mapping[str, float | EvalScore],
+    cand: str | Path | Mapping[str, float | EvalScore],
+    *,
+    fmt: str = "auto",
+    scorer: str | None = None,
+    tasks: list[Task] | str | Path | None = None,
+    scope: Any = "all",
+    probe_base: str | Path | Mapping[str, float | EvalScore] | None = None,
+    probe_cand: str | Path | Mapping[str, float | EvalScore] | None = None,
+    reserve_base: str | Path | Mapping[str, float | EvalScore] | None = None,
+    reserve_cand: str | Path | Mapping[str, float | EvalScore] | None = None,
+    artifact_id: str | None = None,
+    kind: str = "prompt_patch",
+    family: str = "",
+    alpha: float = 0.05,
+    wealth: float | None = None,
+    looks: int = 4,
+    items_per_round: int = 24,
+    min_n: int = 8,
+    seed: int = 0,
+    ledger_path: str | Path | None = None,
+    intersect: bool = False,
+) -> Decision:
+    """Gate two pre-recorded eval runs through GateAdapt's statistical core.
+
+    Accepts file/directory paths (in any supported adapter format) or in-memory
+    ``{task_id: score}`` dicts. Uses ``Gate`` directly, so exact McNemar /
+    paired z-test, level-matched CIs, scope filtering, heterogeneity narrowing,
+    transfer probes, G2 reserve synthesis, and family alpha pools behave
+    identically to live ``Gate.admit``.
+    """
+    if (probe_base is None) != (probe_cand is None):
+        raise InputError("--probe-base and --probe-cand must be given together")
+    if (reserve_base is None) != (reserve_cand is None):
+        raise InputError("--reserve-base and --reserve-cand must be given together")
+
+    tag_map: dict[str, dict[str, Any]] = {}
+    if tasks is not None:
+        tlist = load_tasks(tasks) if isinstance(tasks, (str, Path)) else list(tasks)
+        for t in tlist:
+            tag_map[t.id] = dict(t.tags)
+
+    dev_base = _normalize_run_input(base, fmt, scorer, "baseline")
+    dev_cand = _normalize_run_input(cand, fmt, scorer, "candidate")
+    dev_tasks, score_table, dev_meta = _pair_deck(
+        dev_base, dev_cand, tag_map, label="dev", intersect=intersect
+    )
+
+    probe_tasks: list[Task] | None = None
+    if probe_base is not None and probe_cand is not None:
+        pb = _normalize_run_input(probe_base, fmt, scorer, "probe baseline")
+        pc = _normalize_run_input(probe_cand, fmt, scorer, "probe candidate")
+        probe_tasks, probe_scores, _ = _pair_deck(
+            pb, pc, tag_map, label="probe", intersect=intersect
+        )
+        score_table.update(probe_scores)
+
+    reserve_tasks: list[Task] | None = None
+    if reserve_base is not None and reserve_cand is not None:
+        rb = _normalize_run_input(reserve_base, fmt, scorer, "reserve baseline")
+        rc = _normalize_run_input(reserve_cand, fmt, scorer, "reserve candidate")
+        reserve_tasks, reserve_scores, _ = _pair_deck(
+            rb, rc, tag_map, label="reserve", intersect=intersect
+        )
+        score_table.update(reserve_scores)
+
+    def offline_run(task: Task, config: dict) -> float:
+        b_score, c_score = score_table[task.id]
+        return c_score if config.get("__gateadapt_compare__") else b_score
+
+    cid = artifact_id
+    if not cid:
+        cid = Path(cand).stem if isinstance(cand, (str, Path)) else "candidate"
+    # Boolean patch value: serializable for ledger status rebuilds, and can
+    # never trip G0's string-token leakage check against task ids.
+    mut = Mutation(
+        id=cid,
+        kind=kind,
+        patch={"__gateadapt_compare__": True},
+        scope=scope,
+        family=family,
+    )
+
+    gate = Gate(
+        run=offline_run,
+        dev=dev_tasks,
+        probe=probe_tasks,
+        reserve=reserve_tasks,
+        draws=1,
+        alpha=alpha,
+        wealth=wealth,
+        looks=looks,
+        items_per_round=items_per_round,
+        min_n=min_n,
+        seed=seed,
+        ledger_path=str(ledger_path) if ledger_path else None,
+    )
+    # Offline score files only carry two arms for THIS (base, cand) pair; they
+    # cannot re-run hypothetical 4-arm combinations against earlier unrelated
+    # PRs in the ledger. Keep the ledger's family alpha pools and verdict log,
+    # without stacking or probing past revisions.
+    gate.committed = []
+    gate.deferred = []
+
+    decision = gate.admit({}, mut)
+    if intersect and (dev_meta["only_base"] or dev_meta["only_cand"]):
+        decision.detail["pairing"] = dev_meta
+    return decision
+
+
+# --------------------------------------------------- external command runner
+
+
+def _parse_cmd_output(stdout: str, task_id: str) -> float:
+    text = stdout.strip()
+    if not text:
+        raise AgentError(f"command produced empty stdout on task {task_id!r}")
+
+    def _from_obj(obj: Any) -> float:
+        if isinstance(obj, Mapping):
+            for key in ("score", "reward", "passed", "pass", "success"):
+                if key in obj and obj[key] is not None:
+                    return _coerce_score(
+                        obj[key],
+                        f"command output on task {task_id!r}",
+                        allow_bool_strings=True,
+                        err_cls=AgentError,
+                    )
+            raise AgentError(
+                f"command JSON on task {task_id!r} has no 'score' or 'passed' field"
+            )
+        return _coerce_score(
+            obj,
+            f"command output on task {task_id!r}",
+            allow_bool_strings=True,
+            err_cls=AgentError,
+        )
+
+    try:
+        return _from_obj(json.loads(text))
+    except ValueError:
+        pass
+    # Tools sometimes print logs before a final JSON/score line; try the last line.
+    last = text.splitlines()[-1].strip()
+    try:
+        return _from_obj(json.loads(last))
+    except ValueError:
+        pass
+    return _coerce_score(
+        last,
+        f"command output on task {task_id!r}",
+        allow_bool_strings=True,
+        err_cls=AgentError,
+    )
+
+
+def command_run(
+    cmd: str | Sequence[str],
+    *,
+    timeout: float = 600.0,
+    cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    check_executable: bool = False,
+) -> Callable[[Task, dict], float]:
+    """Adapt any external executable into ``run(task, config) -> float``.
+
+    For each episode, writes one JSON line to stdin:
+        ``{"task": {"id": ..., "tags": {...}, "data": {...}}, "config": {...}}``
+    and reads a score in ``[0, 1]`` from stdout as JSON (``{"score": 0.8}`` or
+    ``{"passed": true}``) or a bare number. Any non-zero exit, timeout, or bad
+    output raises ``AgentError`` (CLI exit 4), never masquerading as REJECT.
+    """
+    if isinstance(cmd, str):
+        raw_argv = shlex.split(cmd, posix=(os.name != "nt"))
+        argv = [
+            a[1:-1] if os.name == "nt" and len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'" else a
+            for a in raw_argv
+        ]
+    else:
+        argv = [str(a) for a in cmd]
+    if not argv:
+        raise InputError("--cmd cannot be empty")
+    if check_executable and not Path(argv[0]).is_file() and shutil.which(argv[0]) is None:
+        raise InputError(f"--cmd {argv[0]!r}: executable not found")
+
+    proc_env = None if env is None else {**os.environ, **env}
+    proc_cwd = str(cwd) if cwd is not None else None
+
+    def run(task: Task, config: dict) -> float:
+        payload = json.dumps(
+            {
+                "task": {"id": task.id, "tags": task.tags, "data": task.data},
+                "config": config,
+            },
+            default=str,
+        ) + "\n"
+        try:
+            proc = subprocess.run(
+                argv,
+                input=payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                cwd=proc_cwd,
+                env=proc_env,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise AgentError(
+                f"command timed out after {timeout:g}s on task {task.id!r}"
+            ) from e
+        except OSError as e:
+            raise AgentError(f"command failed to start on task {task.id!r}: {e}") from e
+        if proc.returncode != 0:
+            err = " ".join((proc.stderr or "").strip().split())
+            tail = f": {err[:200]}" if err else ""
+            raise AgentError(
+                f"command exited {proc.returncode} on task {task.id!r}{tail}"
+            )
+        return _parse_cmd_output(proc.stdout, task.id)
+
+    fp = hashlib.sha1(json.dumps(argv).encode()).hexdigest()[:10]
+    prog = Path(argv[0]).name
+    run.__qualname__ = f"cmd[{prog}#{fp}]"
+    return run

@@ -334,6 +334,49 @@ gateadapt power --effect 0.10 --tasks examples/tasks_dev.jsonl --scope 'tags.typ
 gateadapt status --ledger ledger.jsonl # lifecycle state of every artifact in the log
 ```
 
+## Bring your own eval runner (`compare` and `--cmd`)
+
+Already running evals with Inspect AI, promptfoo, Harbor, pytest, or a
+custom script? You do not need to rewrite your agent into a Python
+`run(task, config)` function. Pass two pre-recorded runs directly to
+`gateadapt compare` and the exact same gate (exact McNemar / z-test,
+level-matched CI, scope narrowing, transfer probe, G2 reserve synthesis,
+and family alpha budgets) decides on them:
+
+```bash
+gateadapt compare baseline.eval candidate.eval                # Inspect AI (.eval zip or .json)
+gateadapt compare base.json cand.json --scorer accuracy       # promptfoo JSON/JSONL
+gateadapt compare jobs/base_run jobs/cand_run                 # Harbor job dirs or result.json
+gateadapt compare base.jsonl cand.jsonl --scope 'tags.type == "refusal"'
+gateadapt compare base.csv cand.csv --tasks tasks.jsonl --probe-base p_base.csv --probe-cand p_cand.csv
+```
+
+Supported formats (auto-detected, or explicit via `--format`):
+`jsonl` (and JSON arrays), `csv`, `inspect` (`.eval` zip or `.json`),
+`promptfoo` (JSON/JSONL), `harbor` (job directory or summary
+`result.json`), and `ctrf` (`ctrf.json`). Baseline and candidate task
+sets must match by default so dropped/errored cases cannot hide; pass
+`--intersect` to pair on shared ids explicitly. Pass `--json` for
+machine-readable output or `--ledger ledger.jsonl` to record verdicts
+and enforce family budgets.
+
+For non-Python agents (TypeScript, Go, Rust, shell wrappers) that you
+want GateAdapt to drive live through `admit`, `sequence`, or `audit`,
+pass `--cmd` instead of `--run`:
+
+```bash
+gateadapt admit mutation.yaml --config config.yaml --tasks dev.jsonl \
+    --cmd "node eval_one.mjs" --code src/ --cache episodes.json
+```
+
+GateAdapt sends one JSON line on stdin (`{"task": ..., "config": ...}`)
+and reads a score in `[0, 1]` from stdout (`{"score": 1.0}`,
+`{"passed": true}`, or a bare number). A non-zero exit, timeout, or bad
+output exits `4` (never `1`).
+
+In Python, `compare_runs(base, cand, ...)`, `load_eval_run(path)`, and
+`command_run(cmd)` expose the same adapters directly.
+
 ## In your CI
 
 `admit` exits 0 on commit or scope-correct, 1 on reject, and 3 on
@@ -589,6 +632,10 @@ tags.difficulty in ["easy", "medium"]
   Scorers are `exact_match`, `contains`, `predicate`, and `llm_judge`;
   `llm_generate` mints synthesis items under the same direction-blind
   contract.
+- **`gateadapt compare` and `--cmd`.** Offline paired gating for
+  pre-recorded eval outputs (JSONL, CSV, Inspect AI `.eval`/`.json`,
+  promptfoo JSON/JSONL, Harbor job directories/`result.json`, and CTRF)
+  plus an external-command runner (`--cmd`) for non-Python agents.
 - **`gateadapt power`.** In-scope task-count estimate for a given effect.
 - **`gateadapt replay`.** Zero-compute AutoHarness history replay on
   bundled panels.
@@ -599,9 +646,9 @@ tags.difficulty in ["easy", "medium"]
 |---|---|
 | `0` | commit / scope-corrected (and abstain with `--abstain-ok`) |
 | `1` | reject |
-| `2` | bad input: a missing or unparseable file, a bad scope, duplicate or shared task ids, a corrupt cache or ledger, or a ledger path that doesn't exist for `status` / `audit` |
+| `2` | bad input: a missing or unparseable file, a bad scope, duplicate or shared task ids, mismatched `compare` task sets, a corrupt cache or ledger, or a ledger path that doesn't exist for `status` / `audit` |
 | `3` | abstain, not enough evidence |
-| `4` | your agent failed: `run()` raised, returned a score outside [0, 1], its module failed to import, or `generate()` raised |
+| `4` | your agent failed: `run()` or `--cmd` failed, returned a score outside [0, 1], its module failed to import, or `generate()` raised |
 
 Errors print one line, `gateadapt: error: ...`, with no traceback; set
 `GATEADAPT_DEBUG=1` to see it. `sequence` reports where each artifact

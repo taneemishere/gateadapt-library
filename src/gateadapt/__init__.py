@@ -11,6 +11,13 @@ each backed by paired evidence on the declared region only.
 
 from importlib.metadata import PackageNotFoundError, version
 
+from .adapters import (
+    EvalScore,
+    command_run,
+    compare_runs,
+    detect_format,
+    load_eval_run,
+)
 from .decks import Deck, HonestyViolation, dump_tasks, load_tasks
 from .gate import Gate, g0_check
 from .ledger import committed_from_ledger, read_ledger
@@ -75,6 +82,11 @@ __all__ = [
     "predicate",
     "llm_judge",
     "llm_generate",
+    "EvalScore",
+    "detect_format",
+    "load_eval_run",
+    "compare_runs",
+    "command_run",
 ]
 
 

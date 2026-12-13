@@ -1,10 +1,10 @@
-"""gateadapt CLI: admit / audit / power / replay.
+"""gateadapt CLI: admit / compare / sequence / audit / power / replay / status / init.
 
-Exit codes for `admit` and `sequence`: 0 COMMIT or SCOPE_CORRECT · 1 REJECT
-· 3 ABSTAIN_WITH_RECORD (unknown is not passed; `--abstain-ok` maps it to 0).
-Every command: 2 bad input (usage, files, scope, cache, ledger) · 4 the
-agent's run() failed. A crash never exits 1, so it can't read as REJECT.
-GATEADAPT_DEBUG=1 shows the full traceback.
+Exit codes for `admit`, `compare`, and `sequence`: 0 COMMIT or SCOPE_CORRECT ·
+1 REJECT · 3 ABSTAIN_WITH_RECORD (unknown is not passed; `--abstain-ok` maps it
+to 0). Every command: 2 bad input (usage, files, scope, cache, ledger) · 4 the
+agent's run() or command failed. A crash never exits 1, so it can't read as
+REJECT. GATEADAPT_DEBUG=1 shows the full traceback.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .adapters import SUPPORTED_FORMATS, command_run, compare_runs
 from .decks import Deck, DeckRole, load_tasks
 from .errors import AgentError, InputError
 from .gate import Gate
@@ -107,12 +108,17 @@ def _build_gate(args, tasks_role="dev") -> Gate:
     audit = load_tasks(args.audit) if getattr(args, "audit", None) else None
     reserve = load_tasks(args.reserve) if getattr(args, "reserve", None) else None
     generate = _load_run(args.generate) if getattr(args, "generate", None) else None
-    run = _load_run(args.run) if getattr(args, "run", None) else None
+    cmd_spec = getattr(args, "cmd_runner", None)
+    if cmd_spec:
+        run = command_run(cmd_spec, check_executable=True)
+    else:
+        run = _load_run(args.run) if getattr(args, "run", None) else None
     name = getattr(args, "name", None)
     if name is None and run is not None:
         # the cache key carries a hash of the agent's code: the --run file
         # (which a live_run closure's own source can't show) plus --code
-        target = args.run.rpartition(":")[0]
+        run_spec = getattr(args, "run", None) or ""
+        target = run_spec.rpartition(":")[0] if run_spec else ""
         paths = ([target] if target.endswith(".py") else []) + list(getattr(args, "code", None) or [])
         missing = [p for p in paths if not Path(p).exists()]
         if missing:
@@ -202,6 +208,12 @@ def _print_verdict(d) -> None:
         print(f"  caught by: {det['caught_by']}{why}")
     if "transfer_probe" in det:
         print(f"  transfer probe: {det['transfer_probe']}")
+    if "pairing" in det:
+        pr = det["pairing"]
+        print(
+            f"  pairing: {pr['paired']} shared · "
+            f"dropped {pr['only_base']} baseline-only, {pr['only_cand']} candidate-only"
+        )
     for ev in det.get("lifecycle", []):
         if ev["event"] == "promote":
             print(
@@ -220,6 +232,37 @@ def cmd_admit(args) -> int:
     gate = _build_gate(args)
     d = gate.admit(cfg, mut)
     _print_verdict(d)
+    return _exit_code([d.verdict], args.abstain_ok)
+
+
+def cmd_compare(args) -> int:
+    d = compare_runs(
+        args.baseline,
+        args.candidate,
+        fmt=args.format,
+        scorer=args.scorer,
+        tasks=args.tasks,
+        scope=args.scope,
+        probe_base=args.probe_base,
+        probe_cand=args.probe_cand,
+        reserve_base=args.reserve_base,
+        reserve_cand=args.reserve_cand,
+        artifact_id=args.id,
+        kind=args.kind,
+        family=args.family,
+        alpha=args.alpha,
+        wealth=args.wealth,
+        looks=args.looks,
+        items_per_round=args.items_per_round,
+        min_n=args.min_n,
+        seed=args.seed,
+        ledger_path=args.ledger,
+        intersect=args.intersect,
+    )
+    if args.json:
+        print(json.dumps(d.to_dict(), sort_keys=True))
+    else:
+        _print_verdict(d)
     return _exit_code([d.verdict], args.abstain_ok)
 
 
@@ -416,7 +459,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tasks", required=True, help="dev tasks (.jsonl)")
     p.add_argument("--probe", help="probe tasks (.jsonl), pre-commit transfer check")
     p.add_argument("--audit", help="frozen audit tasks (.jsonl)")
-    p.add_argument("--run", required=True, help="agent: 'file.py:function' or 'module:function'")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--run", help="Python agent: 'file.py:function' or 'module:function'")
+    g.add_argument("--cmd", dest="cmd_runner", metavar="CMD",
+                   help="external command reading task+config JSON on stdin, printing score on stdout")
     p.add_argument("--reserve", help="consumable reserve tasks (.jsonl) for G2 synthesis rounds")
     p.add_argument("--generate", help="item synthesizer: 'file.py:function' or 'module:function'")
     p.add_argument("--wealth", type=float, help="family pool wealth (default: 2x alpha)")
@@ -434,13 +480,46 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
     p.set_defaults(fn=cmd_admit)
 
+    p = sub.add_parser(
+        "compare",
+        help="gate two pre-recorded eval runs (jsonl, csv, inspect, promptfoo, harbor, ctrf)",
+    )
+    p.add_argument("baseline", help="baseline eval output file or Harbor job directory")
+    p.add_argument("candidate", help="candidate eval output file or Harbor job directory")
+    p.add_argument("--format", choices=SUPPORTED_FORMATS, default="auto",
+                   help="eval log format (default: auto-detect)")
+    p.add_argument("--scorer", help="scorer/metric name when a log has more than one")
+    p.add_argument("--tasks", help="optional tasks (.jsonl) to supply/override tags for scoping")
+    p.add_argument("--scope", default="all", help="scope DSL expression (default: all)")
+    p.add_argument("--probe-base", help="fresh probe baseline run (pre-commit transfer check)")
+    p.add_argument("--probe-cand", help="fresh probe candidate run (pre-commit transfer check)")
+    p.add_argument("--reserve-base", help="reserve baseline run for G2 synthesis rounds")
+    p.add_argument("--reserve-cand", help="reserve candidate run for G2 synthesis rounds")
+    p.add_argument("--id", help="change/PR id recorded in the ledger (default: candidate stem)")
+    p.add_argument("--kind", default="prompt_patch", help="artifact kind (default: prompt_patch)")
+    p.add_argument("--family", default="", help="shared alpha-budget family name")
+    p.add_argument("--alpha", type=float, default=0.05)
+    p.add_argument("--wealth", type=float, help="family pool wealth (default: 2x alpha)")
+    p.add_argument("--looks", type=int, default=4, help="looks per family pool (default 4)")
+    p.add_argument("--items-per-round", type=int, default=24, help="fresh items per synthesis round")
+    p.add_argument("--min-n", type=int, default=8)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--ledger", help="ledger path (.jsonl) to record verdict and family budget")
+    p.add_argument("--intersect", action="store_true",
+                   help="pair on shared task ids instead of refusing mismatched sets")
+    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON verdict")
+    p.set_defaults(fn=cmd_compare)
+
     p = sub.add_parser("sequence", help="admit a stream of mutations through one gate (G3 lifecycle)")
     p.add_argument("mutations", nargs="+", help="mutation files (.yaml/.json), processed in order")
     p.add_argument("--config", required=True)
     p.add_argument("--tasks", required=True)
     p.add_argument("--probe")
     p.add_argument("--audit")
-    p.add_argument("--run", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--run")
+    g.add_argument("--cmd", dest="cmd_runner", metavar="CMD")
     p.add_argument("--reserve")
     p.add_argument("--generate")
     p.add_argument("--wealth", type=float)
@@ -461,7 +540,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", required=True)
     p.add_argument("--tasks", required=True, help="tasks to re-measure on (.jsonl)")
     p.add_argument("--audit", help="frozen audit tasks (.jsonl) for the final read")
-    p.add_argument("--run", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--run")
+    g.add_argument("--cmd", dest="cmd_runner", metavar="CMD")
     p.add_argument("--ledger", help="ledger with committed artifacts (.jsonl)")
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--alpha", type=float, default=0.05)

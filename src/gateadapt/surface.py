@@ -86,6 +86,9 @@ class RunSurface:
             self.episodes += 1
             try:
                 score = float(self.run(task, config))
+            except AgentError:
+                self.flush()
+                raise
             except Exception as e:  # noqa: BLE001, the user's agent failed
                 # what was measured so far is real work, keep it
                 self.flush()
