@@ -38,12 +38,17 @@ def _verdict_label(d: Decision) -> str:
 
 def _summary_line(d: Decision) -> str:
     det = d.detail
+    gr = det.get("guardrails") or {}
+    if gr.get("breaches"):
+        return "guardrail breach: " + "; ".join(b["message"] for b in gr["breaches"])
     if "region_n" in det:
         parts = [f"diff {det['diff']:+.3f}", f"p={det['p']:.4f}"]
         if "ci" in det:
             lo, hi = det["ci"]
             lvl = det.get("ci_level", 0.95) * 100
             parts.append(f"{lvl:g}% CI [{lo:+.3f}, {hi:+.3f}]")
+        if det.get("mode") == "non_inferior":
+            parts.append(f"margin -{det['margin']:g}")
         parts.append(f"wins {det['wins']} / losses {det['losses']}")
         return ", ".join(parts)
     if "status" in det and "diff" in det:
@@ -201,6 +206,26 @@ def format_markdown(
                     f"{prefix}transfer probe failed (`{pr['reason']}`: probe diff "
                     f"`{pr['diff']:+.3f}` on {pr['n']} items)"
                 )
+        if det.get("mode") == "non_inferior":
+            details.append(f"{prefix}non-inferiority mode (margin `-{det['margin']:g}`)")
+        if "guardrails" in det:
+            gr = det["guardrails"]
+            gm = gr.get("metrics") or {}
+            gparts = []
+            if "cost_usd" in gm:
+                c = gm["cost_usd"]
+                pct = f" ({c['pct_change']:+.1f}%)" if "pct_change" in c else ""
+                vs = f" vs `${c['base_mean']:.4f}`" if "base_mean" in c else ""
+                gparts.append(f"cost `${c['cand_mean']:.4f}`{vs}{pct}")
+            if "p95_latency_ms" in gm:
+                la = gm["p95_latency_ms"]
+                pct = f" ({la['pct_change']:+.1f}%)" if "pct_change" in la else ""
+                vs = f" vs `{la['base_p95']:.1f}ms`" if "base_p95" in la else ""
+                gparts.append(f"p95 latency `{la['cand_p95']:.1f}ms`{vs}{pct}")
+            if gparts:
+                details.append(f"{prefix}guardrails: " + ", ".join(gparts))
+            for b in gr.get("breaches") or []:
+                details.append(f"{prefix}**guardrail breach** (`{b['rule']}`): {b['message']}")
         if "pairing" in det:
             pr = det["pairing"]
             details.append(

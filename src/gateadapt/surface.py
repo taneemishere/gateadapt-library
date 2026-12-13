@@ -14,14 +14,16 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import random
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from .cache import EpisodeCache
 from .errors import AgentError
+from .guardrails import normalize_telemetry
 from .models import Task
 
 _LIB_DIR = Path(__file__).resolve().parent
@@ -80,7 +82,11 @@ class RunSurface:
         return hashlib.sha1(blob.encode()).hexdigest()[:16]
 
     def draw(self, task: Task, config: dict, idx: int) -> float:
-        """Score for (task, config) at draw slot idx, cached and thread-safe."""
+        """Score for (task, config) at draw slot idx, cached and thread-safe.
+
+        `run(task, config)` may return a plain float in [0, 1], or a mapping
+        with 'score'/'passed' plus optional guardrail telemetry ('cost_usd',
+        'latency_ms', 'violations')."""
         key = self.cache.key(self.name, task.fingerprint, config)
         slot = min(idx, self.draws - 1)
         while True:
@@ -90,7 +96,7 @@ class RunSurface:
                     return scores[slot]
                 self.episodes += 1
             try:
-                score = float(self.run(task, config))
+                raw = self.run(task, config)
             except AgentError:
                 self.flush()
                 raise
@@ -100,12 +106,50 @@ class RunSurface:
                 raise AgentError(
                     f"run() raised {type(e).__name__} on task {task.id!r}: {e}"
                 ) from e
-            if not 0.0 <= score <= 1.0:
+            meta: dict[str, Any] | None = None
+            if isinstance(raw, Mapping):
+                val = next(
+                    (raw[k] for k in ("score", "reward", "passed", "pass", "success") if k in raw and raw[k] is not None),
+                    None,
+                )
+                if val is None:
+                    self.flush()
+                    raise AgentError(
+                        f"run() returned mapping on task {task.id!r} with no 'score' or 'passed' field"
+                    )
+                try:
+                    score = 1.0 if val is True else (0.0 if val is False else float(val))
+                except (TypeError, ValueError) as e:
+                    self.flush()
+                    raise AgentError(
+                        f"run() returned non-numeric score {val!r} on task {task.id!r}"
+                    ) from e
+                try:
+                    meta = normalize_telemetry(raw, f"run() on task {task.id!r}", err_cls=AgentError)
+                except AgentError:
+                    self.flush()
+                    raise
+            else:
+                try:
+                    score = float(raw)
+                except (TypeError, ValueError) as e:
+                    self.flush()
+                    raise AgentError(
+                        f"run() returned {type(raw).__name__} on task {task.id!r}; expected score in [0, 1]"
+                    ) from e
+            if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                self.flush()
                 raise AgentError(
                     f"run() returned {score} on task {task.id!r}; scores must be in [0, 1]"
                 )
             with self._lock:
-                self.cache.append(key, score)
+                self.cache.append(key, score, meta=meta)
+
+    def get_meta(self, task: Task, config: dict, idx: int) -> dict[str, Any]:
+        key = self.cache.key(self.name, task.fingerprint, config)
+        slot = min(idx, self.draws - 1)
+        with self._lock:
+            return self.cache.get_meta(key, slot)
 
     def pair_at(
         self, task: Task, base_cfg: dict, mut_cfg: dict, idx: int
@@ -113,6 +157,11 @@ class RunSurface:
         base = self.draw(task, base_cfg, idx)
         mut = self.draw(task, mut_cfg, idx)
         return base, mut
+
+    def pair_meta_at(
+        self, task: Task, base_cfg: dict, mut_cfg: dict, idx: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self.get_meta(task, base_cfg, idx), self.get_meta(task, mut_cfg, idx)
 
     def pair(
         self, task: Task, base_cfg: dict, mut_cfg: dict, rng: random.Random

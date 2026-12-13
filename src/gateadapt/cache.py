@@ -32,11 +32,14 @@ class EpisodeCache:
         self.path = Path(path) if path else None
         self._data: dict[str, list[float]] = {}
         self.generated: dict[str, list[dict[str, Any]]] = {}
+        self.meta: dict[str, list[dict[str, Any]]] = {}
         if self.path and self.path.exists():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and set(raw) <= {"episodes", "generated"} and raw:
-                    episodes, self.generated = raw.get("episodes", {}), raw.get("generated", {})
+                if isinstance(raw, dict) and set(raw) <= {"episodes", "generated", "meta"} and raw:
+                    episodes = raw.get("episodes", {})
+                    self.generated = raw.get("generated", {})
+                    self.meta = raw.get("meta", {})
                 else:
                     episodes = raw
                 self._data = {k: [float(x) for x in v] for k, v in episodes.items()}
@@ -49,10 +52,22 @@ class EpisodeCache:
     def key(self, run_name: str, task_fp: str, config: dict) -> str:
         return f"{run_name}|{task_fp}|{_fp(config)}"
 
-    def append(self, key: str, score: float) -> int:
+    def append(self, key: str, score: float, meta: dict[str, Any] | None = None) -> int:
         draws = self._data.setdefault(key, [])
         draws.append(float(score))
-        return len(draws) - 1
+        slot = len(draws) - 1
+        if meta:
+            mlist = self.meta.setdefault(key, [])
+            while len(mlist) < slot:
+                mlist.append({})
+            mlist.append(dict(meta))
+        return slot
+
+    def get_meta(self, key: str, slot: int) -> dict[str, Any]:
+        mlist = self.meta.get(key)
+        if mlist and slot < len(mlist):
+            return dict(mlist[slot])
+        return {}
 
     def __len__(self) -> int:
         return len(self._data)
@@ -63,6 +78,8 @@ class EpisodeCache:
             # write-then-rename so a kill mid-save can't truncate the live
             # file, the only corruptible moment is before the replace
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            blob = {"episodes": self._data, "generated": self.generated}
+            blob: dict[str, Any] = {"episodes": self._data, "generated": self.generated}
+            if self.meta:
+                blob["meta"] = self.meta
             tmp.write_text(json.dumps(blob, sort_keys=True), encoding="utf-8")
             tmp.replace(self.path)

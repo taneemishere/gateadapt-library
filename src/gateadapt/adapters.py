@@ -37,6 +37,7 @@ from typing import Any
 from .decks import load_tasks
 from .errors import AgentError, InputError
 from .gate import Gate
+from .guardrails import Guardrails, normalize_telemetry
 from .models import Decision, Mutation, Task
 
 SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf")
@@ -72,6 +73,26 @@ class EvalScore:
     id: str
     score: float
     tags: dict[str, Any] = field(default_factory=dict)
+    cost_usd: float | None = None
+    latency_ms: float | None = None
+    violations: tuple[str, ...] = ()
+
+    def to_run_value(self) -> float | dict[str, Any]:
+        if self.cost_usd is None and self.latency_ms is None and not self.violations:
+            return self.score
+        out: dict[str, Any] = {"score": self.score}
+        if self.cost_usd is not None:
+            out["cost_usd"] = self.cost_usd
+        if self.latency_ms is not None:
+            out["latency_ms"] = self.latency_ms
+        if self.violations:
+            out["violations"] = list(self.violations)
+        return out
+
+
+_CSV_TELEMETRY_COLS = frozenset(
+    {"cost_usd", "cost", "latency_ms", "latency", "duration_ms", "violations", "violation"}
+)
 
 
 # ------------------------------------------------------------ value helpers
@@ -301,7 +322,15 @@ def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
                 tags.update(_scalar_tags(obj[tkey]))
         if not tags and isinstance(obj.get("metadata"), Mapping):
             tags.update(_scalar_tags(obj["metadata"]))
-        out[tid] = EvalScore(id=tid, score=score, tags=tags)
+        meta = normalize_telemetry(obj, f"{where} (task {tid!r})")
+        out[tid] = EvalScore(
+            id=tid,
+            score=score,
+            tags=tags,
+            cost_usd=meta.get("cost_usd"),
+            latency_ms=meta.get("latency_ms"),
+            violations=tuple(meta.get("violations") or ()),
+        )
     return out
 
 
@@ -335,16 +364,28 @@ def _load_csv(path: Path, scorer: str | None) -> dict[str, EvalScore]:
                 raise InputError(f"{path}:{ln}: task {tid!r} has empty {score_col!r}")
             score = _coerce_score(val, f"{path}:{ln} (task {tid!r})", allow_bool_strings=True)
             tags: dict[str, Any] = {}
+            tel_row: dict[str, Any] = {}
             for col in fields:
                 if col in (id_col, score_col):
                     continue
                 cell = row.get(col)
                 if cell is None or cell.strip() == "":
                     continue
+                if col in _CSV_TELEMETRY_COLS:
+                    tel_row[col] = cell.strip()
+                    continue
                 tname = col[5:] if col.startswith("tags.") else (col[4:] if col.startswith("tag.") else col)
                 if tname:
                     tags[tname] = _coerce_csv_tag(cell)
-            out[tid] = EvalScore(id=tid, score=score, tags=tags)
+            meta = normalize_telemetry(tel_row, f"{path}:{ln} (task {tid!r})")
+            out[tid] = EvalScore(
+                id=tid,
+                score=score,
+                tags=tags,
+                cost_usd=meta.get("cost_usd"),
+                latency_ms=meta.get("latency_ms"),
+                violations=tuple(meta.get("violations") or ()),
+            )
     return out
 
 
@@ -437,6 +478,9 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     # repetitions into one per-case score so cases remain the sampling unit.
     seen_epochs: set[tuple[str, Any]] = set()
     by_id: dict[str, list[float]] = {}
+    costs_by_id: dict[str, list[float]] = {}
+    lats_by_id: dict[str, list[float]] = {}
+    viols_by_id: dict[str, list[str]] = {}
     tags_by_id: dict[str, dict[str, Any]] = {}
     for i, s in enumerate(samples):
         if not isinstance(s, Mapping):
@@ -452,11 +496,29 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         seen_epochs.add(key)
         score = _extract_inspect_score(s, scorer, f"{path} (sample {tid!r})")
         by_id.setdefault(tid, []).append(score)
+        smeta = s.get("metadata") if isinstance(s.get("metadata"), Mapping) else {}
+        tel_src: dict[str, Any] = dict(smeta)
+        if isinstance(s.get("total_time"), (int, float)) and not isinstance(s.get("total_time"), bool):
+            tel_src.setdefault("latency_ms", float(s["total_time"]) * 1000.0)
+        tel = normalize_telemetry(tel_src, f"{path} (sample {tid!r})")
+        if "cost_usd" in tel:
+            costs_by_id.setdefault(tid, []).append(tel["cost_usd"])
+        if "latency_ms" in tel:
+            lats_by_id.setdefault(tid, []).append(tel["latency_ms"])
+        if "violations" in tel:
+            viols_by_id.setdefault(tid, []).extend(tel["violations"])
         if tid not in tags_by_id:
-            tags_by_id[tid] = _scalar_tags(s.get("metadata"))
+            tags_by_id[tid] = _scalar_tags(smeta)
 
     return {
-        tid: EvalScore(id=tid, score=sum(vals) / len(vals), tags=tags_by_id[tid])
+        tid: EvalScore(
+            id=tid,
+            score=sum(vals) / len(vals),
+            tags=tags_by_id[tid],
+            cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
+            latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
+            violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
+        )
         for tid, vals in by_id.items()
     }
 
@@ -547,7 +609,22 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         tags.update(_scalar_tags(row.get("metadata")))
         tags.update(_scalar_tags(tc_meta))
         tags.pop("id", None)
-        out[tid] = EvalScore(id=tid, score=score, tags=tags)
+        tel_src: dict[str, Any] = {}
+        if isinstance(row.get("metadata"), Mapping):
+            tel_src.update(row["metadata"])
+        if row.get("cost") is not None:
+            tel_src["cost_usd"] = row["cost"]
+        if row.get("latencyMs") is not None:
+            tel_src["latency_ms"] = row["latencyMs"]
+        tel = normalize_telemetry(tel_src, f"{where} (task {tid!r})")
+        out[tid] = EvalScore(
+            id=tid,
+            score=score,
+            tags=tags,
+            cost_usd=tel.get("cost_usd"),
+            latency_ms=tel.get("latency_ms"),
+            violations=tuple(tel.get("violations") or ()),
+        )
     return out
 
 
@@ -577,6 +654,9 @@ def _pick_reward(rewards: Any, scorer: str | None, where: str) -> float:
 
 def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     by_id: dict[str, list[float]] = {}
+    costs_by_id: dict[str, list[float]] = {}
+    lats_by_id: dict[str, list[float]] = {}
+    viols_by_id: dict[str, list[str]] = {}
     tags_by_id: dict[str, dict[str, Any]] = {}
     found_any = False
 
@@ -592,6 +672,7 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         tid = _strip_harbor_trial_suffix(child.name)
         tags: dict[str, Any] = {}
         score: float | None = None
+        tel: dict[str, Any] = {}
 
         if trial_res.is_file():
             data = _read_json(trial_res)
@@ -608,6 +689,15 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             elif data.get("exception_info"):
                 raise InputError(f"{trial_res}: trial errored with no verifier reward")
             tags.update(_scalar_tags(data.get("task_metadata") or data.get("metadata")))
+            tel_src: dict[str, Any] = dict(data)
+            ar = data.get("agent_result")
+            if isinstance(ar, Mapping) and isinstance(ar.get("metadata"), Mapping):
+                tel_src.update(ar["metadata"])
+            if isinstance(data.get("duration_sec"), (int, float)) and not isinstance(
+                data.get("duration_sec"), bool
+            ):
+                tel_src.setdefault("latency_ms", float(data["duration_sec"]) * 1000.0)
+            tel = normalize_telemetry(tel_src, str(trial_res))
 
         if score is None and (vdir / "reward.json").is_file():
             rjson = _read_json(vdir / "reward.json")
@@ -631,6 +721,12 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             raise InputError(f"{child}: Harbor trial has no verifier reward")
 
         by_id.setdefault(tid, []).append(score)
+        if "cost_usd" in tel:
+            costs_by_id.setdefault(tid, []).append(tel["cost_usd"])
+        if "latency_ms" in tel:
+            lats_by_id.setdefault(tid, []).append(tel["latency_ms"])
+        if "violations" in tel:
+            viols_by_id.setdefault(tid, []).extend(tel["violations"])
         if tid not in tags_by_id:
             tags_by_id[tid] = tags
 
@@ -642,7 +738,14 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         raise InputError(f"{path}: no Harbor trial directories or result.json found")
 
     return {
-        tid: EvalScore(id=tid, score=sum(vals) / len(vals), tags=tags_by_id[tid])
+        tid: EvalScore(
+            id=tid,
+            score=sum(vals) / len(vals),
+            tags=tags_by_id[tid],
+            cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
+            latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
+            violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
+        )
         for tid, vals in by_id.items()
     }
 
@@ -722,7 +825,18 @@ def _load_ctrf(path: Path) -> dict[str, EvalScore]:
         if isinstance(t.get("filePath"), str) and t["filePath"]:
             tags["file"] = t["filePath"]
         tags.update(_scalar_tags(t.get("extra")))
-        out[tid] = EvalScore(id=tid, score=score, tags=tags)
+        tel_src: dict[str, Any] = dict(t.get("extra")) if isinstance(t.get("extra"), Mapping) else {}
+        if t.get("duration") is not None:
+            tel_src.setdefault("latency_ms", t["duration"])
+        tel = normalize_telemetry(tel_src, f"{path} (test {tid!r})")
+        out[tid] = EvalScore(
+            id=tid,
+            score=score,
+            tags=tags,
+            cost_usd=tel.get("cost_usd"),
+            latency_ms=tel.get("latency_ms"),
+            violations=tuple(tel.get("violations") or ()),
+        )
     return out
 
 
@@ -778,7 +892,31 @@ def _normalize_run_input(
             tid = str(k)
             if isinstance(v, EvalScore):
                 score = _coerce_score(v.score, f"{label} (task {tid!r})")
-                out[tid] = EvalScore(id=tid, score=score, tags=dict(v.tags))
+                out[tid] = EvalScore(
+                    id=tid,
+                    score=score,
+                    tags=dict(v.tags),
+                    cost_usd=v.cost_usd,
+                    latency_ms=v.latency_ms,
+                    violations=tuple(v.violations),
+                )
+            elif isinstance(v, Mapping):
+                raw_s = next(
+                    (v[key] for key in ("score", "reward", "passed", "pass", "success") if key in v and v[key] is not None),
+                    None,
+                )
+                if raw_s is None:
+                    raise InputError(f"{label} (task {tid!r}): mapping has no 'score' or 'passed' field")
+                score = _coerce_score(raw_s, f"{label} (task {tid!r})", allow_bool_strings=True)
+                tel = normalize_telemetry(v, f"{label} (task {tid!r})")
+                out[tid] = EvalScore(
+                    id=tid,
+                    score=score,
+                    tags=_scalar_tags(v.get("tags")),
+                    cost_usd=tel.get("cost_usd"),
+                    latency_ms=tel.get("latency_ms"),
+                    violations=tuple(tel.get("violations") or ()),
+                )
             else:
                 score = _coerce_score(v, f"{label} (task {tid!r})")
                 out[tid] = EvalScore(id=tid, score=score)
@@ -816,7 +954,7 @@ def _pair_deck(
         raise InputError(f"{label}: no shared task ids between baseline and candidate")
 
     tasks: list[Task] = []
-    scores: dict[str, tuple[float, float]] = {}
+    scores: dict[str, tuple[EvalScore, EvalScore]] = {}
     for tid in shared:
         tags: dict[str, Any] = {}
         tags.update(base[tid].tags)
@@ -824,26 +962,29 @@ def _pair_deck(
         if tid in tag_map:
             tags.update(tag_map[tid])
         tasks.append(Task(id=tid, tags=tags, data={}))
-        scores[tid] = (base[tid].score, cand[tid].score)
+        scores[tid] = (base[tid], cand[tid])
     meta = {"paired": len(shared), "only_base": len(only_base), "only_cand": len(only_cand)}
     return tasks, scores, meta
 
 
 def compare_runs(
-    base: str | Path | Mapping[str, float | EvalScore],
-    cand: str | Path | Mapping[str, float | EvalScore],
+    base: str | Path | Mapping[str, float | EvalScore | Mapping[str, Any]],
+    cand: str | Path | Mapping[str, float | EvalScore | Mapping[str, Any]],
     *,
     fmt: str = "auto",
     scorer: str | None = None,
     tasks: list[Task] | str | Path | None = None,
     scope: Any = "all",
-    probe_base: str | Path | Mapping[str, float | EvalScore] | None = None,
-    probe_cand: str | Path | Mapping[str, float | EvalScore] | None = None,
-    reserve_base: str | Path | Mapping[str, float | EvalScore] | None = None,
-    reserve_cand: str | Path | Mapping[str, float | EvalScore] | None = None,
+    probe_base: str | Path | Mapping[str, float | EvalScore | Mapping[str, Any]] | None = None,
+    probe_cand: str | Path | Mapping[str, float | EvalScore | Mapping[str, Any]] | None = None,
+    reserve_base: str | Path | Mapping[str, float | EvalScore | Mapping[str, Any]] | None = None,
+    reserve_cand: str | Path | Mapping[str, float | EvalScore | Mapping[str, Any]] | None = None,
     artifact_id: str | None = None,
     kind: str = "prompt_patch",
     family: str = "",
+    mode: str = "superiority",
+    margin: float = 0.02,
+    guardrails: Guardrails | None = None,
     alpha: float = 0.05,
     wealth: float | None = None,
     looks: int = 4,
@@ -896,9 +1037,9 @@ def compare_runs(
         )
         score_table.update(reserve_scores)
 
-    def offline_run(task: Task, config: dict) -> float:
-        b_score, c_score = score_table[task.id]
-        return c_score if config.get("__gateadapt_compare__") else b_score
+    def offline_run(task: Task, config: dict) -> float | dict[str, Any]:
+        b_ev, c_ev = score_table[task.id]
+        return (c_ev if config.get("__gateadapt_compare__") else b_ev).to_run_value()
 
     cid = artifact_id
     if not cid:
@@ -926,6 +1067,9 @@ def compare_runs(
         min_n=min_n,
         seed=seed,
         ledger_path=str(ledger_path) if ledger_path else None,
+        mode=mode,
+        margin=margin,
+        guardrails=guardrails,
     )
     # Offline score files only carry two arms for THIS (base, cand) pair; they
     # cannot re-run hypothetical 4-arm combinations against earlier unrelated
@@ -943,21 +1087,27 @@ def compare_runs(
 # --------------------------------------------------- external command runner
 
 
-def _parse_cmd_output(stdout: str, task_id: str) -> float:
+def _parse_cmd_output(stdout: str, task_id: str) -> float | dict[str, Any]:
     text = stdout.strip()
     if not text:
         raise AgentError(f"command produced empty stdout on task {task_id!r}")
 
-    def _from_obj(obj: Any) -> float:
+    def _from_obj(obj: Any) -> float | dict[str, Any]:
         if isinstance(obj, Mapping):
             for key in ("score", "reward", "passed", "pass", "success"):
                 if key in obj and obj[key] is not None:
-                    return _coerce_score(
+                    score = _coerce_score(
                         obj[key],
                         f"command output on task {task_id!r}",
                         allow_bool_strings=True,
                         err_cls=AgentError,
                     )
+                    meta = normalize_telemetry(
+                        obj, f"command output on task {task_id!r}", err_cls=AgentError
+                    )
+                    if meta:
+                        return {"score": score, **meta}
+                    return score
             raise AgentError(
                 f"command JSON on task {task_id!r} has no 'score' or 'passed' field"
             )

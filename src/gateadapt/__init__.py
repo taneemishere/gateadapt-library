@@ -20,6 +20,7 @@ from .adapters import (
 )
 from .decks import Deck, HonestyViolation, dump_tasks, load_tasks
 from .gate import Gate, g0_check
+from .guardrails import Guardrails, evaluate_guardrails
 from .ledger import committed_from_ledger, read_ledger
 from .live import contains, exact_match, live_run, llm_generate, llm_judge, predicate
 from .models import (
@@ -39,6 +40,8 @@ from .stats import (
     ConditionalResult,
     PairedResult,
     eval_pair,
+    non_inferiority_needed,
+    non_inferiority_p,
     sign_needed,
     sign_test_p,
     tasks_needed,
@@ -72,9 +75,13 @@ __all__ = [
     "validate",
     "infer_spec",
     "eval_pair",
+    "non_inferiority_p",
+    "non_inferiority_needed",
     "sign_needed",
     "sign_test_p",
     "tasks_needed",
+    "Guardrails",
+    "evaluate_guardrails",
     "read_ledger",
     "committed_from_ledger",
     "live_run",

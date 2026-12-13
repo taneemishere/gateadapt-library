@@ -377,6 +377,34 @@ output exits `4` (never `1`).
 In Python, `compare_runs(base, cand, ...)`, `load_eval_run(path)`, and
 `command_run(cmd)` expose the same adapters directly.
 
+## Non-inferiority mode and guardrails
+
+Default mode (`--mode superiority`) asks whether quality went **up**.
+For model-tier downgrades, refactors, and latency or prompt cleanups,
+pass `--mode non-inferior --margin 0.02` to certify that quality did
+**not drop by more than the margin** (lower confidence bound strictly
+above `-margin`, inverted exactly from `non_inferiority_p`):
+
+```bash
+gateadapt compare prod.jsonl cheaper_model.jsonl \
+    --mode non-inferior --margin 0.02 \
+    --max-cost 0.005 --max-p95-latency-ms 400 \
+    --zero-tolerance pii_leak --zero-tolerance blocked_tool
+```
+
+Guardrails also work in superiority mode and on live `--run` / `--cmd`
+agents (return `{"score": 1.0, "cost_usd": 0.002, "latency_ms": 180, "violations": []}`
+instead of a bare float):
+
+- `--max-cost USD` and `--max-cost-increase-pct PCT` cap candidate mean
+  cost per task (absolute or relative to baseline).
+- `--max-p95-latency-ms MS` and `--max-latency-increase-pct PCT` cap
+  candidate p95 tail latency.
+- `--zero-tolerance RULE` (repeatable, or `*` for any violation) rejects
+  immediately on any candidate occurrence, including on fresh probe items.
+- Configured cost or latency guardrails refuse missing telemetry with
+  exit `2` rather than passing silently.
+
 ## In your CI
 
 ### Drop-in GitHub Action
@@ -681,6 +709,11 @@ tags.difficulty in ["easy", "medium"]
   and `audit`; deterministic thread-safe `--workers N` execution; and a
   reusable GitHub Action (`action.yml`) with sticky PR comments and job
   summaries.
+- **Non-inferiority and guardrails.** `--mode non-inferior --margin M`
+  with exact binomial/normal CI inversion for safe refactors and cheaper
+  model swaps, plus paired `cost_usd`, `p95_latency_ms`, and
+  `--zero-tolerance` safety guardrails across offline logs and live
+  runners.
 - **`gateadapt power`.** In-scope task-count estimate for a given effect.
 - **`gateadapt replay`.** Zero-compute AutoHarness history replay on
   bundled panels.

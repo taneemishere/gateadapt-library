@@ -29,6 +29,7 @@ from typing import Any
 from .cache import EpisodeCache
 from .decks import Deck, DeckRole, check_disjoint, check_unique_ids
 from .errors import AgentError, InputError
+from .guardrails import Guardrails, evaluate_guardrails
 from .ledger import (
     _append,
     append_event,
@@ -58,6 +59,8 @@ from .stats import (
     eval_pair,
     fisher_p,
     gap_p,
+    non_inferiority_needed,
+    non_inferiority_p,
     sign_needed,
     sign_test_p,
     tasks_needed,
@@ -164,10 +167,24 @@ class Gate:
         name: str | None = None,
         spec: FeatureSpec | None = None,
         workers: int = 1,
+        mode: str = "superiority",
+        margin: float = 0.02,
+        guardrails: Guardrails | None = None,
     ):
         if int(workers) < 1:
             raise InputError(f"workers must be >= 1, got {workers}")
+        norm_mode = str(mode).strip().lower().replace("-", "_")
+        if norm_mode not in ("superiority", "non_inferior"):
+            raise InputError(
+                f"unknown mode {mode!r}; expected 'superiority' or 'non_inferior'"
+            )
+        margin_f = float(margin)
+        if norm_mode == "non_inferior" and not (0.0 < margin_f < 1.0):
+            raise InputError(f"non-inferiority margin must be in (0, 1), got {margin!r}")
         self.workers = int(workers)
+        self.mode = norm_mode
+        self.margin = margin_f
+        self.guardrails = guardrails
         self.dev = dev if isinstance(dev, Deck) else Deck(DeckRole.DEV, list(dev))
         self.probe = (
             probe if isinstance(probe, Deck) or probe is None else Deck(DeckRole.PROBE, list(probe))
@@ -339,6 +356,40 @@ class Gate:
     def _rng(self, tag: str) -> random.Random:
         return random.Random(f"{self.seed}-{self._n_decisions}-{tag}")
 
+    def _measure_with_meta(
+        self,
+        items: list[Task],
+        cfg_a: Callable[[Task], dict],
+        cfg_b: Callable[[Task], dict],
+        rng: random.Random,
+    ) -> tuple[PairedResult, list[tuple[str, dict[str, Any], dict[str, Any]]]]:
+        # Draw slots synchronously in item order so --workers N gives the
+        # exact same slot assignments and verdict as --workers 1.
+        slots = [rng.randrange(self.surface.draws) for _ in items]
+        cfgs_a = [cfg_a(it) for it in items]
+        cfgs_b = [cfg_b(it) for it in items]
+        if self.workers > 1 and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
+                pairs = list(
+                    pool.map(
+                        lambda args: self.surface.pair_at(*args),
+                        zip(items, cfgs_a, cfgs_b, slots, strict=True),
+                    )
+                )
+            it_pairs = iter(pairs)
+            res = eval_pair(items, lambda _it: next(it_pairs))
+        else:
+            it_args = iter(zip(cfgs_a, cfgs_b, slots, strict=True))
+            res = eval_pair(
+                items,
+                lambda it: self.surface.pair_at(it, *next(it_args)),
+            )
+        meta_pairs = [
+            (it.id, *self.surface.pair_meta_at(it, ca, cb, s))
+            for it, ca, cb, s in zip(items, cfgs_a, cfgs_b, slots, strict=True)
+        ]
+        return res, meta_pairs
+
     def _measure(
         self,
         items: list[Task],
@@ -346,27 +397,10 @@ class Gate:
         cfg_b: Callable[[Task], dict],
         rng: random.Random,
     ) -> PairedResult:
-        # Draw slots synchronously in item order so --workers N gives the
-        # exact same slot assignments and verdict as --workers 1.
-        slots = [rng.randrange(self.surface.draws) for _ in items]
-        if self.workers > 1 and len(items) > 1:
-            with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
-                pairs = list(
-                    pool.map(
-                        lambda item_slot: self.surface.pair_at(
-                            item_slot[0], cfg_a(item_slot[0]), cfg_b(item_slot[0]), item_slot[1]
-                        ),
-                        zip(items, slots, strict=True),
-                    )
-                )
-            it_pairs = iter(pairs)
-            return eval_pair(items, lambda _it: next(it_pairs))
-        it_slots = iter(slots)
-        return eval_pair(
-            items, lambda it: self.surface.pair_at(it, cfg_a(it), cfg_b(it), next(it_slots))
-        )
+        res, _ = self._measure_with_meta(items, cfg_a, cfg_b, rng)
+        return res
 
-    def _region_measure(
+    def _region_measure_with_meta(
         self,
         items: list[Task],
         base_config: dict,
@@ -374,7 +408,7 @@ class Gate:
         candidate: Mutation | None,
         scope_fn: Callable[[Task], bool],
         rng: random.Random,
-    ) -> PairedResult:
+    ) -> tuple[PairedResult, list[tuple[str, dict[str, Any], dict[str, Any]]]]:
         region = [t for t in items if scope_fn(t)]
 
         def cfg_base(t: Task) -> dict:
@@ -386,7 +420,48 @@ class Gate:
                 c = apply_mutation(c, candidate, t)
             return c
 
-        return self._measure(region, cfg_base, cfg_mut, rng)
+        return self._measure_with_meta(region, cfg_base, cfg_mut, rng)
+
+    def _region_measure(
+        self,
+        items: list[Task],
+        base_config: dict,
+        committed: list[Mutation],
+        candidate: Mutation | None,
+        scope_fn: Callable[[Task], bool],
+        rng: random.Random,
+    ) -> PairedResult:
+        res, _ = self._region_measure_with_meta(
+            items, base_config, committed, candidate, scope_fn, rng
+        )
+        return res
+
+    def _decide_measure(
+        self, m: PairedResult, alpha_look: float
+    ) -> tuple[Verdict | None, float, tuple[float, float]]:
+        """Decide a measured panel under the gate's active mode.
+
+        Returns ``(verdict_or_none, deciding_p, ci_at_1_minus_alpha)``.
+        In both modes the interval is the exact inversion of the deciding test.
+        """
+        level = 1 - alpha_look
+        if self.mode == "non_inferior":
+            ci = m.non_inferiority_ci(level=level)
+            p_ni = non_inferiority_p(m, self.margin)
+            if m.n >= self.min_n:
+                if ci[0] > -self.margin:
+                    return Verdict.COMMIT, p_ni, ci
+                if m.diff <= -self.margin and m.p < alpha_look:
+                    return Verdict.REJECT, m.p, ci
+            return None, p_ni, ci
+
+        ci = m.ci(level=level)
+        if m.n >= self.min_n and m.p < alpha_look:
+            if m.diff > 0:
+                return Verdict.COMMIT, m.p, ci
+            if m.diff < 0:
+                return Verdict.REJECT, m.p, ci
+        return None, m.p, ci
 
     def _transfer_probe(
         self,
@@ -398,14 +473,25 @@ class Gate:
         dev_diff: float,
     ) -> tuple[bool, PairedResult | None, str | None]:
         """Pre-COMMIT check on fresh probe items. Pass when there is no probe
-        deck or nothing to measure. Fail on significant harm, or when the
-        probe sits significantly below _TRANSFER_RETENTION of the dev gain,
-        a gain that lives only on dev items (memorized ids, overfit
-        phrasing) is not a gain."""
+        deck or nothing to measure. Fail on significant harm, or (in
+        superiority mode) when the probe sits significantly below
+        _TRANSFER_RETENTION of the dev gain."""
         if self.probe is None:
             return True, None, None
-        m = self._region_measure(self.probe.items, base_config, committed, candidate, scope_fn, rng)
+        m, probe_meta = self._region_measure_with_meta(
+            self.probe.items, base_config, committed, candidate, scope_fn, rng
+        )
+        if self.guardrails is not None and self.guardrails.zero_tolerance and probe_meta:
+            # Zero-tolerance safety rules apply on fresh probe items too
+            zt_only = Guardrails(zero_tolerance=self.guardrails.zero_tolerance)
+            gr_probe = evaluate_guardrails(zt_only, probe_meta, stage="probe")
+            if gr_probe is not None and not gr_probe["passed"]:
+                return False, m, "guardrail_violation"
         if m.n < 4:
+            return True, m, None
+        if self.mode == "non_inferior":
+            if m.diff <= -self.margin and m.p < self.alpha:
+                return False, m, "harm"
             return True, m, None
         if _harm(m, self.alpha):
             return False, m, "harm"
@@ -687,26 +773,28 @@ class Gate:
                 break
             self.dev.add(fresh)
             test_pool.extend(fresh[len(fresh) // 2 :])
-            m = self._region_measure(
+            m, meta_pairs = self._region_measure_with_meta(
                 test_pool, base_config, committed, resolved, resolved.fires, rng
             )
-            decided = m.n >= self.min_n and m.p < alpha_k
-            v = (Verdict.COMMIT if m.diff > 0 else Verdict.REJECT) if decided else None
+            gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="synthesis")
+            v, p_val, _ci = self._decide_measure(m, alpha_k)
+            if gr is not None and not gr["passed"]:
+                v = Verdict.REJECT
             rounds.append(
                 {
                     "k": k,
                     "items_drawn": len(fresh),
                     "test_n": m.n,
                     "diff": m.diff,
-                    "p": m.p,
+                    "p": p_val,
                     "alpha": alpha_k,
                     "verdict": v.value if v else "inconclusive",
                 }
             )
             if v is not None:
                 self._refund(pool, resolved.family_name, alpha_k)
-                return v, rounds, m
-        return Verdict.ABSTAIN_WITH_RECORD, rounds, None
+                return v, rounds, m, gr
+        return Verdict.ABSTAIN_WITH_RECORD, rounds, None, None
 
     # ---- G3: lifecycle probe, conditional promotion, drift --------------------
 
@@ -964,21 +1052,22 @@ class Gate:
             )
         looks_trace: list[dict[str, Any]] = [{"look": 1, "alpha": alpha1, "where": "dev"}]
 
-        m = self._region_measure(
+        m, meta_pairs = self._region_measure_with_meta(
             self.dev.items, base_config, self.committed, mutation, mutation.fires, rng
         )
+        v1, p1, ci1 = self._decide_measure(m, alpha1)
         base_detail = {
             "region_n": m.n,
             "dev_n": len(self.dev.items),
             "diff": m.diff,
             "diff_se": m.diff_se,
-            "p": m.p,
+            "p": p1,
             # look shares are uniform (wealth / looks), so alpha1 is the
             # level every test in this admission runs at; the interval at
             # 1 - alpha is the inversion of the deciding test. "ci95" is the
             # pre-0.6.1 key, kept for API compatibility; it carries the
             # level-matched interval too, whatever its name says
-            "ci": list(m.ci(level=1 - alpha1)),
+            "ci": list(ci1),
             "ci_level": 1 - alpha1,
             "wins": m.wins,
             "losses": m.losses,
@@ -986,19 +1075,30 @@ class Gate:
             "alpha": alpha1,
             "looks": looks_trace,
         }
+        if self.mode == "non_inferior":
+            base_detail["mode"] = "non_inferior"
+            base_detail["margin"] = self.margin
         flipped = _flipped_summary(m)
         if flipped:
             base_detail["flipped"] = flipped
         base_detail["ci95"] = base_detail["ci"]  # deprecated alias, same interval
-        significant = m.n >= self.min_n and m.p < alpha1
 
-        if significant and m.diff > 0:
-            # heterogeneity guard. If the effect concentrates in a subregion,
-            # the correct verdict is a commit on the narrowed scope.
-            corrected = self._scope_correct(base_config, self.committed, mutation, alpha1, rng)
-            if corrected is not None:
+        gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
+        if gr is not None:
+            base_detail["guardrails"] = gr
+            if not gr["passed"]:
                 self._refund(pool, mutation.family_name, alpha1)
-                return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
+                base_detail["caught_by"] = "guardrails"
+                return self._record(mutation, Verdict.REJECT, base_detail, rng)
+
+        if v1 == Verdict.COMMIT:
+            if self.mode == "superiority":
+                # heterogeneity guard. If the effect concentrates in a subregion,
+                # the correct verdict is a commit on the narrowed scope.
+                corrected = self._scope_correct(base_config, self.committed, mutation, alpha1, rng)
+                if corrected is not None:
+                    self._refund(pool, mutation.family_name, alpha1)
+                    return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
             ok, probe_m, why = self._transfer_probe(
                 base_config, self.committed, mutation, mutation.fires, rng, m.diff
             )
@@ -1012,40 +1112,41 @@ class Gate:
             )
             return self._commit(mutation, base_detail, rng, base_config)
 
-        if significant and m.diff < 0:
-            corrected = self._scope_correct(base_config, self.committed, mutation, alpha1, rng)
-            if corrected is not None:
-                self._refund(pool, mutation.family_name, alpha1)
-                return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
+        if v1 == Verdict.REJECT:
+            if self.mode == "superiority":
+                corrected = self._scope_correct(base_config, self.committed, mutation, alpha1, rng)
+                if corrected is not None:
+                    self._refund(pool, mutation.family_name, alpha1)
+                    return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
             self._refund(pool, mutation.family_name, alpha1)
             return self._record(mutation, Verdict.REJECT, base_detail, rng)
 
-        # inconclusive, scope scan first (rescue a heterogeneous subregion),
+        # inconclusive: in superiority mode scan for a heterogeneous subregion first,
         # then direction-blind synthesis if an item source exists.
-        scan = self._scope_scan(self.dev.items, base_config, self.committed, mutation, rng, alpha1)
-        corrected = self._accept_correction(scan, base_config, self.committed, mutation, alpha1, rng)
-        if corrected is not None:
-            self._refund(pool, mutation.family_name, alpha1)
-            return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
-
+        scan: dict[str, Any] = {"cands": []}
         resolved = mutation
-        if scan["cands"]:
-            # a heterogeneous subregion was seen even if it didn't clear the
-            # scan, synthesis steers into it, direction-blind
-            narrowed = Mutation(
-                id=mutation.id,
-                kind=mutation.kind,
-                patch=mutation.patch,
-                scope=scan["cands"][0]["cond"],
-                family=mutation.family,
-                payload=mutation.payload,
-                apply=mutation.apply,
-                partner=mutation.partner,
-            )
-            resolved = narrowed
+        if self.mode == "superiority":
+            scan = self._scope_scan(self.dev.items, base_config, self.committed, mutation, rng, alpha1)
+            corrected = self._accept_correction(scan, base_config, self.committed, mutation, alpha1, rng)
+            if corrected is not None:
+                self._refund(pool, mutation.family_name, alpha1)
+                return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
+            if scan["cands"]:
+                # a heterogeneous subregion was seen even if it didn't clear the
+                # scan, synthesis steers into it, direction-blind
+                resolved = Mutation(
+                    id=mutation.id,
+                    kind=mutation.kind,
+                    patch=mutation.patch,
+                    scope=scan["cands"][0]["cond"],
+                    family=mutation.family,
+                    payload=mutation.payload,
+                    apply=mutation.apply,
+                    partner=mutation.partner,
+                )
 
         if self._generate is not None or self._reserve is not None:
-            v2, rounds, m2 = self._synthesize(
+            v2, rounds, m2, gr2 = self._synthesize(
                 base_config, self.committed, resolved, pool, rng
             )
             base_detail["synthesis_rounds"] = rounds
@@ -1053,13 +1154,14 @@ class Gate:
                 # the verdict rests on the cumulative test pool, so the
                 # top-level stats must be that measurement, not the
                 # inconclusive dev scan that triggered synthesis
+                _v2, p2, ci2 = self._decide_measure(m2, alpha1)
                 base_detail.update(
                     {
                         "region_n": m2.n,
                         "diff": m2.diff,
                         "diff_se": m2.diff_se,
-                        "p": m2.p,
-                        "ci": list(m2.ci(level=1 - alpha1)),
+                        "p": p2,
+                        "ci": list(ci2),
                         "ci_level": 1 - alpha1,
                         "wins": m2.wins,
                         "losses": m2.losses,
@@ -1073,6 +1175,10 @@ class Gate:
                 else:
                     base_detail.pop("flipped", None)
                 base_detail["ci95"] = base_detail["ci"]
+                if gr2 is not None:
+                    base_detail["guardrails"] = gr2
+                    if not gr2["passed"]:
+                        base_detail["caught_by"] = "guardrails"
             if v2 == Verdict.COMMIT:
                 ok, probe_m, why = self._transfer_probe(
                     base_config, self.committed, resolved, resolved.fires, rng, m2.diff
@@ -1093,13 +1199,18 @@ class Gate:
             if v2 == Verdict.REJECT:
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
 
-        if m.decides_by_sign_test:
+        if self.mode == "non_inferior":
+            need = non_inferiority_needed(m, self.margin, alpha=alpha1)
+            unit = "items"
+            at_effect = self.margin
+        elif m.decides_by_sign_test:
             # the deciding statistic here is the exact sign test, so the
             # honest hint is extra decisive pairs at the look's alpha, not
             # a normal-approximation task count. It is a best case: every
             # new discordant pair must land on the majority side
             need = sign_needed(m.wins, m.losses, alpha=alpha1)
             unit = "decisive_pairs"
+            at_effect = max(abs(m.diff), 0.05)
         else:
             need = tasks_needed(
                 effect=max(abs(m.diff), 0.05),
@@ -1107,11 +1218,12 @@ class Gate:
                 alpha=self.alpha,
             ) - m.n
             unit = "items"
+            at_effect = max(abs(m.diff), 0.05)
         base_detail["needed"] = {
             "have": m.n,
             "need": max(need, 0),
             "unit": unit,
-            "at_effect": max(abs(m.diff), 0.05),
+            "at_effect": at_effect,
         }
         if m.n < self.min_n:
             # below min_n nothing can decide, whatever the statistic says

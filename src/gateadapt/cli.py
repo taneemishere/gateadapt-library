@@ -22,6 +22,7 @@ from .adapters import SUPPORTED_FORMATS, command_run, compare_runs
 from .decks import Deck, DeckRole, load_tasks
 from .errors import AgentError, InputError
 from .gate import Gate
+from .guardrails import Guardrails
 from .models import LifecycleState, Mutation, Verdict
 from .replay import format_replay, replay
 from .report import format_json, format_junit, format_markdown
@@ -103,6 +104,17 @@ def _load_run(spec: str):
     return fn
 
 
+def _build_guardrails(args) -> Guardrails | None:
+    g = Guardrails(
+        max_cost_usd=getattr(args, "max_cost", None),
+        max_p95_latency_ms=getattr(args, "max_p95_latency_ms", None),
+        max_cost_increase_pct=getattr(args, "max_cost_increase_pct", None),
+        max_latency_increase_pct=getattr(args, "max_latency_increase_pct", None),
+        zero_tolerance=tuple(getattr(args, "zero_tolerance", None) or ()),
+    )
+    return g if g.active else None
+
+
 def _build_gate(args, tasks_role="dev") -> Gate:
     dev = load_tasks(args.tasks)
     probe = load_tasks(args.probe) if getattr(args, "probe", None) else None
@@ -144,6 +156,9 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         ledger_path=getattr(args, "ledger", None),
         name=name,
         workers=getattr(args, "workers", 1),
+        mode=getattr(args, "mode", "superiority"),
+        margin=getattr(args, "margin", 0.02),
+        guardrails=_build_guardrails(args),
     )
 
 
@@ -165,7 +180,12 @@ def _print_verdict(d) -> None:
         )
         if "ci" in det:
             lo, hi = det["ci"]
-            print(f"  {det['ci_level'] * 100:g}% CI: [{lo:+.3f}, {hi:+.3f}]")
+            margin_note = (
+                f" (non-inferiority margin -{det['margin']:g})"
+                if det.get("mode") == "non_inferior"
+                else ""
+            )
+            print(f"  {det['ci_level'] * 100:g}% CI: [{lo:+.3f}, {hi:+.3f}]{margin_note}")
     if "heterogeneity" in det:
         h = det["heterogeneity"]
         print(
@@ -208,6 +228,24 @@ def _print_verdict(d) -> None:
         pr = det.get("probe")
         why = f" ({pr['reason']}: probe diff {pr['diff']:+.3f} on {pr['n']} items)" if pr and pr.get("reason") else ""
         print(f"  caught by: {det['caught_by']}{why}")
+    if "guardrails" in det:
+        gr = det["guardrails"]
+        gm = gr.get("metrics") or {}
+        gparts = []
+        if "cost_usd" in gm:
+            c = gm["cost_usd"]
+            pct = f" ({c['pct_change']:+.1f}%)" if "pct_change" in c else ""
+            vs = f" vs ${c['base_mean']:.4f}" if "base_mean" in c else ""
+            gparts.append(f"cost ${c['cand_mean']:.4f}{vs}{pct}")
+        if "p95_latency_ms" in gm:
+            la = gm["p95_latency_ms"]
+            pct = f" ({la['pct_change']:+.1f}%)" if "pct_change" in la else ""
+            vs = f" vs {la['base_p95']:.1f}ms" if "base_p95" in la else ""
+            gparts.append(f"p95 latency {la['cand_p95']:.1f}ms{vs}{pct}")
+        if gparts:
+            print("  guardrails: " + " · ".join(gparts))
+        for b in gr.get("breaches") or []:
+            print(f"  guardrail breach ({b['rule']}): {b['message']}")
     if "transfer_probe" in det:
         print(f"  transfer probe: {det['transfer_probe']}")
     if "pairing" in det:
@@ -283,6 +321,9 @@ def cmd_compare(args) -> int:
         artifact_id=args.id,
         kind=args.kind,
         family=args.family,
+        mode=args.mode,
+        margin=args.margin,
+        guardrails=_build_guardrails(args),
         alpha=args.alpha,
         wealth=args.wealth,
         looks=args.looks,
@@ -517,6 +558,46 @@ def _safe_stdio() -> None:
                 reconfigure(errors="replace")
 
 
+def _add_policy_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--mode",
+        choices=["superiority", "non-inferior", "non_inferior"],
+        default="superiority",
+        help="decision mode: superiority (default) or non-inferior",
+    )
+    p.add_argument(
+        "--margin",
+        type=float,
+        default=0.02,
+        help="non-inferiority margin in (0, 1) (default 0.02)",
+    )
+    p.add_argument("--max-cost", type=float, metavar="USD", help="ceiling on candidate mean cost per task")
+    p.add_argument(
+        "--max-cost-increase-pct",
+        type=float,
+        metavar="PCT",
+        help="max allowed percent increase in mean cost vs baseline",
+    )
+    p.add_argument(
+        "--max-p95-latency-ms",
+        type=float,
+        metavar="MS",
+        help="ceiling on candidate p95 latency in milliseconds",
+    )
+    p.add_argument(
+        "--max-latency-increase-pct",
+        type=float,
+        metavar="PCT",
+        help="max allowed percent increase in p95 latency vs baseline",
+    )
+    p.add_argument(
+        "--zero-tolerance",
+        action="append",
+        metavar="RULE",
+        help="violation label that always rejects (repeatable; '*' rejects any violation)",
+    )
+
+
 def _add_report_flags(p: argparse.ArgumentParser) -> None:
     fmt = p.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="machine-readable JSON verdict")
@@ -558,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="extra agent file or dir to hash into the cache key (repeatable)")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_admit)
 
@@ -589,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--intersect", action="store_true",
                    help="pair on shared task ids instead of refusing mismatched sets")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_compare)
 
@@ -616,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--code", action="append", metavar="PATH")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_sequence)
 

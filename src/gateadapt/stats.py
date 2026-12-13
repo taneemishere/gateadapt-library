@@ -113,6 +113,28 @@ class PairedResult:
         # the clamp only widens non-rejecting intervals
         return min(lo, self.diff), max(hi, self.diff)
 
+    def non_inferiority_ci(self, level: float = 0.95) -> tuple[float, float]:
+        """Two-sided interval at `level` whose lower endpoint inverts
+        `non_inferiority_p` at one-sided alpha/2 = (1 - level) / 2:
+        `lo > -margin` holds iff `non_inferiority_p(self, margin) < (1 - level) / 2`.
+
+        Pure-loss/tie binary panels (wins == 0, including identical 100%
+        models with diff_se == 0) use the exact binomial Clopper-Pearson
+        upper bound on the loss rate so small decks never borrow certainty;
+        general panels use the smoothed `robust_se` normal interval."""
+        if self.n == 0:
+            return (-1.0, 1.0)
+        z = NormalDist().inv_cdf(0.5 + level / 2)
+        if self.binary and self.wins == 0:
+            lo = max(-1.0, -clopper_pearson(self.losses, self.n, level)[1])
+        else:
+            lo = max(-1.0, self.diff - z * self.robust_se)
+        if self.binary and self.losses == 0:
+            hi = min(1.0, clopper_pearson(self.wins, self.n, level)[1])
+        else:
+            hi = min(1.0, self.diff + z * self.robust_se)
+        return min(lo, self.diff), max(hi, self.diff)
+
     @property
     def decides_by_sign_test(self) -> bool:
         """Whether `p` is the exact sign test: always for binary scores
@@ -307,6 +329,48 @@ def below_target_p(measure: PairedResult, target: float) -> float:
         return 1.0
     z = (target - measure.diff) / measure.robust_se
     return 1 - NormalDist().cdf(z)
+
+
+def non_inferiority_p(measure: PairedResult, margin: float) -> float:
+    """One-sided p for H0 `true diff <= -margin` against `true diff > -margin`.
+    Small (< alpha / 2) certifies non-inferiority at two-sided level 1 - alpha
+    and matches `measure.non_inferiority_ci(1 - alpha)[0] > -margin` exactly."""
+    if measure.n == 0 or margin <= 0:
+        return 1.0
+    if margin >= 1.0:
+        return 0.0
+    if measure.binary and measure.wins == 0:
+        return max(0.0, 1.0 - _binom_tail_ge(measure.losses + 1, measure.n, margin))
+    z = (measure.diff + margin) / measure.robust_se
+    return 1 - NormalDist().cdf(z)
+
+
+def non_inferiority_needed(
+    measure: PairedResult,
+    margin: float,
+    alpha: float = 0.05,
+) -> int:
+    """Additional in-scope items needed to certify non-inferiority at `margin`
+    and two-sided look `alpha` (one-sided alpha / 2), assuming the observed
+    diff holds. Returns 0 when already certified."""
+    if margin <= 0 or not 0 < alpha < 1:
+        return 0
+    if measure.n > 0 and non_inferiority_p(measure, margin) < alpha / 2:
+        return 0
+    if measure.binary and measure.wins == 0 and measure.losses == 0:
+        # Exact zero-loss threshold: (1 - margin)^N < alpha / 2
+        total = math.ceil(math.log(alpha / 2) / math.log1p(-margin))
+        return max(total - measure.n, 1)
+    # Observed margin headroom: if diff is positive, headroom > margin; if diff
+    # is already below -margin, estimate for a zero-diff panel at `margin`.
+    headroom = measure.diff + margin if measure.diff > -margin else margin
+    if measure.n > 1 and measure.diff_se > 0:
+        z = NormalDist().inv_cdf(1 - alpha / 2)
+        var = (measure.diff_se**2) * measure.n
+        total = math.ceil((z**2 * var) / (headroom**2))
+        return max(total - measure.n, 1)
+    total = tasks_needed(effect=headroom, base=max(measure.base_mean, 0.05), alpha=alpha)
+    return max(total - measure.n, 1)
 
 
 def gap_p(a: PairedResult, b: PairedResult) -> float:

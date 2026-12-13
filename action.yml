@@ -124,6 +124,35 @@ inputs:
     description: "Deterministic RNG seed"
     required: false
     default: "0"
+  # --- policy & guardrail inputs ---
+  test-mode:
+    description: "Statistical test mode: 'superiority' (default) or 'non-inferior'"
+    required: false
+    default: "superiority"
+  margin:
+    description: "Non-inferiority margin in (0, 1) when test-mode is 'non-inferior'"
+    required: false
+    default: "0.02"
+  max-cost:
+    description: "Ceiling on candidate mean cost per task (USD)"
+    required: false
+    default: ""
+  max-cost-increase-pct:
+    description: "Max allowed percent increase in mean cost vs baseline"
+    required: false
+    default: ""
+  max-p95-latency-ms:
+    description: "Ceiling on candidate p95 latency (ms)"
+    required: false
+    default: ""
+  max-latency-increase-pct:
+    description: "Max allowed percent increase in p95 latency vs baseline"
+    required: false
+    default: ""
+  zero-tolerance:
+    description: "Comma-separated violation labels that always reject ('*' for any violation)"
+    required: false
+    default: ""
   # --- CI integration inputs ---
   fail-on-abstain:
     description: "Fail the workflow step on ABSTAIN (exit 3) instead of warning ('true' or 'false')"
@@ -210,6 +239,13 @@ runs:
         GA_ALPHA: ${{ inputs.alpha }}
         GA_MIN_N: ${{ inputs.min-n }}
         GA_SEED: ${{ inputs.seed }}
+        GA_TEST_MODE: ${{ inputs.test-mode }}
+        GA_MARGIN: ${{ inputs.margin }}
+        GA_MAX_COST: ${{ inputs.max-cost }}
+        GA_MAX_COST_INCREASE_PCT: ${{ inputs.max-cost-increase-pct }}
+        GA_MAX_P95_LATENCY_MS: ${{ inputs.max-p95-latency-ms }}
+        GA_MAX_LATENCY_INCREASE_PCT: ${{ inputs.max-latency-increase-pct }}
+        GA_ZERO_TOLERANCE: ${{ inputs.zero-tolerance }}
         GA_JUNIT_PATH: ${{ inputs.junit-path }}
         GA_COMMENT_ID: ${{ inputs.comment-id }}
       run: |
@@ -271,6 +307,22 @@ runs:
         else:
             print(f"::error::unsupported GateAdapt action mode: {mode!r}", file=sys.stderr)
             sys.exit(2)
+
+        for flag, key in (
+            ("--mode", "GA_TEST_MODE"),
+            ("--margin", "GA_MARGIN"),
+            ("--max-cost", "GA_MAX_COST"),
+            ("--max-cost-increase-pct", "GA_MAX_COST_INCREASE_PCT"),
+            ("--max-p95-latency-ms", "GA_MAX_P95_LATENCY_MS"),
+            ("--max-latency-increase-pct", "GA_MAX_LATENCY_INCREASE_PCT"),
+        ):
+            val = env(key)
+            if val:
+                argv += [flag, val]
+        for rule in env("GA_ZERO_TOLERANCE").split(","):
+            rule = rule.strip()
+            if rule:
+                argv += ["--zero-tolerance", rule]
 
         argv += ["--json", "--summary-file", str(md_path)]
         if env("GA_JUNIT_PATH"):
