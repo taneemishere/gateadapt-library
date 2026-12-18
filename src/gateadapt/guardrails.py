@@ -217,7 +217,7 @@ def normalize_telemetry(
         raw_v = obj["violations"]
         if isinstance(raw_v, str):
             viol_list.extend(x.strip() for x in raw_v.replace(";", ",").split(",") if x.strip())
-        elif isinstance(raw_v, (list, tuple, set)):
+        elif isinstance(raw_v, list | tuple | set):
             for item in raw_v:
                 if not isinstance(item, str) or not item.strip():
                     raise err_cls(f"{where}: 'violations' entries must be non-empty strings")

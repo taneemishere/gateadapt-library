@@ -398,15 +398,58 @@ def test_parallel_worker_error_flushes_completed_in_flight_episodes(tmp_path):
 
 def test_junit_sanitizes_xml_invalid_control_chars():
     """Artifact IDs or messages containing XML 1.0-illegal control characters
-    (e.g. U+000B) must still produce well-formed JUnit XML."""
+    (e.g. U+000B) or unpaired surrogates (U+D800) must still produce valid
+    UTF-8 JUnit XML and Markdown."""
     from gateadapt import Decision
 
     d = Decision(
-        artifact_id="art\x0bwith\x00ctrl",
+        artifact_id="art\x0bwith\x00ctrl\ud800surr",
         verdict=Verdict.COMMIT,
         detail={"region_n": 10, "dev_n": 10, "diff": 0.5, "p": 0.01, "wins": 5, "losses": 0},
     )
-    xml_str = format_junit(d, suite_name="suite\x0bname")
+    xml_str = format_junit(d, suite_name="suite\x0bname\ud800")
+    xml_str.encode("utf-8")
     root = ET.fromstring(xml_str)
     tc = root.find(".//testcase")
     assert tc is not None and "\x0b" not in tc.attrib["name"] and "\x00" not in tc.attrib["name"]
+    assert "\ud800" not in tc.attrib["name"]
+    md_str = format_markdown(d)
+    md_str.encode("utf-8")
+    assert "\ud800" not in md_str
+
+
+def test_action_report_write_failure_does_not_export_commit_verdict(tmp_path):
+    """If CLI exits 2 because writing --junit fails (e.g. path is a directory),
+    the Action must export verdict=error and blank stats, never verdict=commit."""
+    import re
+    import textwrap
+
+    action_text = (ROOT / "action.yml").read_text(encoding="utf-8")
+    m = re.search(r"python3 - <<'PY'\n(.*?)\n\s+PY", action_text, re.DOTALL)
+    assert m is not None
+    py_code = textwrap.dedent(m.group(1))
+
+    bad_junit_dir = tmp_path / "junit_is_a_dir"
+    bad_junit_dir.mkdir()
+    gh_out = tmp_path / "gh_out.txt"
+    gh_sum = tmp_path / "gh_sum.md"
+    env = dict(
+        os.environ,
+        GA_MODE="admit",
+        GA_MUTATION=str(EX / "mutations/always_answer.yaml"),
+        GA_CONFIG=str(EX / "config.yaml"),
+        GA_TASKS=str(EX / "tasks_dev.jsonl"),
+        GA_RUN=f"{EX / 'toy_agent.py'}:run",
+        GA_DRAWS="1",
+        GA_JUNIT_PATH=str(bad_junit_dir),
+        GITHUB_OUTPUT=str(gh_out),
+        GITHUB_STEP_SUMMARY=str(gh_sum),
+    )
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run([sys.executable, "-c", py_code], env=env, capture_output=True, text=True, encoding="utf-8")
+    assert proc.returncode == 0, proc.stderr
+    out_kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert out_kv["verdict"] == "error"
+    assert out_kv["exit_code"] == "2"
+    assert out_kv["diff"] == ""
+    assert out_kv["p_value"] == ""

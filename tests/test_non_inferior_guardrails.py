@@ -30,7 +30,7 @@ from gateadapt import (
     read_ledger,
 )
 from gateadapt.cli import main
-from gateadapt.errors import AgentError, InputError
+from gateadapt.errors import InputError
 
 EX = Path(__file__).resolve().parent.parent / "examples"
 
@@ -566,6 +566,232 @@ def test_audit_uses_stored_ledger_policy_and_warns_on_legacy_fallback(tmp_path, 
     assert "no stored admission policy" in capsys.readouterr().err
 
 
+def test_ni_continuous_bounded_calibration_and_extreme_binary_margins():
+    """Continuous all-tie panel at n=150, margin=0.02 must NOT commit (null
+    counterexample P(all tie)=4.83% > 2.50%), and extreme binary margins
+    (n=8, margin=0.50; n=12, alpha=0.025) stay at or below nominal alpha/2."""
+    # Reviewer's exact continuous counterexample: 150 pairs of (0.5, 0.5)
+    base = {f"t{i}": 0.5 for i in range(150)}
+    cand = {f"t{i}": 0.5 for i in range(150)}
+    d = compare_runs(base, cand, mode="non_inferior", margin=0.02)
+    assert d.verdict == Verdict.ABSTAIN_WITH_RECORD
+
+    # Exact CI/p-value agreement on continuous panels
+    for pairs in (
+        [(0.5, 0.5)] * 150,
+        [(0.4, 0.6)] * 30 + [(0.5, 0.5)] * 70,
+        [(0.8, 0.3)] * 20 + [(0.5, 0.5)] * 80,
+    ):
+        m = _panel(pairs)
+        for alpha in (0.05, 0.025):
+            lo, hi = m.non_inferiority_ci(level=1 - alpha)
+            for margin in (0.01, 0.02, 0.05, 0.15, 0.30):
+                p_ni = non_inferiority_p(m, margin)
+                p_inf = inferiority_p(m, margin)
+                assert (lo > -margin) == (p_ni < alpha / 2)
+                assert (hi < -margin) == (p_inf < alpha / 2)
+
+    # Reviewer's exact extreme-margin binary repros
+    for n, margin, alpha, pw in (
+        (8, 0.50, 0.05, 0.25),
+        (12, 0.50, 0.025, 0.25),
+    ):
+        pl = pw + margin
+        pt = max(0.0, 1.0 - pw - pl)
+        lg_n = math.lgamma(n + 1)
+        prob = 0.0
+        for w in range(n + 1):
+            for l_cnt in range(n - w + 1):
+                t = n - w - l_cnt
+                m = _panel([(0.0, 1.0)] * w + [(1.0, 0.0)] * l_cnt + [(1.0, 1.0)] * t)
+                if m.non_inferiority_ci(level=1 - alpha)[0] > -margin:
+                    if (w > 0 and pw == 0) or (l_cnt > 0 and pl == 0) or (t > 0 and pt == 0):
+                        continue
+                    lp = lg_n - math.lgamma(w + 1) - math.lgamma(l_cnt + 1) - math.lgamma(t + 1)
+                    if w > 0:
+                        lp += w * math.log(pw)
+                    if l_cnt > 0:
+                        lp += l_cnt * math.log(pl)
+                    if t > 0:
+                        lp += t * math.log(pt)
+                    prob += math.exp(lp)
+        assert prob <= alpha / 2 + 1e-9
+
+
+def test_live_missing_and_negative_telemetry_spend_zero_alpha(tmp_path):
+    """Missing live dev/synthesis telemetry and negative live telemetry must
+    raise InputError (exit 2) with zero alpha spent and zero ledger events,
+    even when refund_decided=False."""
+    from gateadapt.ledger import read_ledger
+
+    # 1. Missing dev telemetry with refund_decided=False
+    led1 = tmp_path / "l1.jsonl"
+    g1 = Gate(
+        run=lambda t, c: 1.0,
+        dev=[Task(id=f"t{i}") for i in range(12)],
+        draws=1,
+        ledger_path=str(led1),
+        refund_decided=False,
+        guardrails=Guardrails(max_cost_usd=0.05),
+    )
+    mut = Mutation(id="m1", patch={"x": 1}, scope="all", family="f1")
+    with pytest.raises(InputError, match="cost_usd"):
+        g1.admit({}, mut)
+    assert g1._pool(mut)._spent == 0.0
+    assert g1._pool(mut)._look_index == 0
+    assert read_ledger(led1) == []
+
+    # 2. Inconclusive dev + missing synthesis telemetry -> 0 alpha spent, empty ledger
+    led2 = tmp_path / "l2.jsonl"
+    dev2 = [Task(id=f"d{i}") for i in range(12)]
+    res2 = [Task(id=f"r{i}") for i in range(24)]
+
+    def run_missing_syn(t, c):
+        if t.id.startswith("r"):
+            return 1.0  # missing cost_usd on synthesis reserve
+        return {"score": 1.0, "cost_usd": 0.01}
+
+    g2 = Gate(
+        run=run_missing_syn,
+        dev=dev2,
+        reserve=res2,
+        draws=1,
+        ledger_path=str(led2),
+        guardrails=Guardrails(max_cost_usd=0.05),
+    )
+    with pytest.raises(InputError, match="cost_usd"):
+        g2.admit({}, mut)
+    assert g2._pool(mut)._spent == 0.0
+    assert g2._pool(mut)._look_index == 0
+    assert read_ledger(led2) == []
+
+    # 3. Negative live telemetry raises InputError (not AgentError) with 0 alpha spent
+    led3 = tmp_path / "l3.jsonl"
+    g3 = Gate(
+        run=lambda t, c: {"score": 1.0, "cost_usd": -0.5},
+        dev=[Task(id=f"t{i}") for i in range(12)],
+        draws=1,
+        ledger_path=str(led3),
+        guardrails=Guardrails(max_cost_usd=0.05),
+    )
+    with pytest.raises(InputError, match="cost_usd"):
+        g3.admit({}, mut)
+    assert g3._pool(mut)._spent == 0.0
+    assert read_ledger(led3) == []
+
+
+def test_g3_deferred_policy_persists_across_ledger_reopen(tmp_path):
+    """Reopening a ledger without the original guardrails must still enforce
+    the deferred artifact's stored policy during G3 promotion, and a missing
+    joint-telemetry InputError must not ambiguously persist the partner."""
+    from gateadapt.ledger import committed_from_ledger
+
+    dev = [Task(id=f"d{i}") for i in range(16)]
+    probe = [Task(id=f"p{i}") for i in range(16)]
+    ledger = tmp_path / "g3.jsonl"
+
+    def run_bad_joint(task, cfg):
+        a = bool(cfg.get("first"))
+        b = bool(cfg.get("partner"))
+        if a and b:
+            return {"score": 1.0, "cost_usd": 2.00, "violations": ["pii_leak"]}
+        if b:
+            return {"score": 0.75, "cost_usd": 0.01}
+        return {"score": 0.0, "cost_usd": 0.01}
+
+    m_first = Mutation(id="first", patch={"first": True}, scope="all")
+    m_partner = Mutation(id="partner", patch={"partner": True}, scope="all")
+
+    g1 = Gate(
+        run=run_bad_joint,
+        dev=dev,
+        probe=probe,
+        draws=1,
+        ledger_path=str(ledger),
+        guardrails=Guardrails(max_cost_usd=0.10, zero_tolerance=("pii_leak",)),
+    )
+    assert g1.admit({}, m_first).verdict == Verdict.ABSTAIN_WITH_RECORD
+
+    # Reopen ledger with NO guardrails configured on the new Gate
+    g2 = Gate(run=run_bad_joint, dev=dev, probe=probe, draws=1, ledger_path=str(ledger))
+    d2 = g2.admit({}, m_partner)
+    assert d2.verdict == Verdict.COMMIT
+    assert [m.id for m in g2.committed] == ["partner"]
+    blocked = [ev for ev in d2.detail.get("lifecycle", []) if ev["event"] == "promotion_blocked"]
+    assert blocked and blocked[0]["artifact_id"] == "first"
+
+    # Missing joint telemetry during promotion must NOT leave partner committed
+    ledger_err = tmp_path / "g3_err.jsonl"
+
+    def run_missing_joint(task, cfg):
+        a = bool(cfg.get("first"))
+        b = bool(cfg.get("partner"))
+        if a and b:
+            return 1.0  # missing cost_usd on joint
+        if b:
+            return {"score": 0.75, "cost_usd": 0.01}
+        return {"score": 0.0, "cost_usd": 0.01}
+
+    ge1 = Gate(
+        run=run_missing_joint,
+        dev=dev,
+        probe=probe,
+        draws=1,
+        ledger_path=str(ledger_err),
+        guardrails=Guardrails(max_cost_usd=0.10),
+    )
+    assert ge1.admit({}, m_first).verdict == Verdict.ABSTAIN_WITH_RECORD
+    ge2 = Gate(run=run_missing_joint, dev=dev, probe=probe, draws=1, ledger_path=str(ledger_err))
+    with pytest.raises(InputError, match="cost_usd"):
+        ge2.admit({}, m_partner)
+    assert committed_from_ledger(ledger_err) == []
+
+
+def test_synthesis_scope_correct_cannot_bypass_dev_cost_cap():
+    """An inconclusive dev with a winning $0.30 subregion plus a cheap $0.001
+    reserve batch must not return scope_correct under a $0.05 cost cap."""
+    dev_tasks = [Task(id=f"d{i}", tags={"hot": i < 16}) for i in range(200)]
+    res_tasks = [Task(id=f"r{i}", tags={"hot": True}) for i in range(80)]
+
+    def run(t, cfg):
+        if not cfg.get("x"):
+            return {"score": 0.0, "cost_usd": 0.001}
+        if t.id.startswith("r"):
+            return {"score": 1.0, "cost_usd": 0.001}
+        idx = int(t.id[1:])
+        if idx < 5:
+            return {"score": 1.0, "cost_usd": 0.30}
+        if idx < 16:
+            return {"score": 0.0, "cost_usd": 0.30}
+        return {"score": 0.0, "cost_usd": 0.001}
+
+    g = Gate(
+        run=run,
+        dev=dev_tasks,
+        reserve=res_tasks,
+        draws=1,
+        guardrails=Guardrails(max_cost_usd=0.05),
+    )
+    d = g.admit({}, Mutation(id="m", patch={"x": True}, scope="all"))
+    assert d.verdict != Verdict.SCOPE_CORRECT
+
+
+def test_ni_probe_veto_reports_margin_relative_p():
+    """An NI quality veto on the transfer probe must report the deciding
+    margin-relative inferiority_p, not the two-sided zero-difference p."""
+    dev_b = {f"d{i}": 1.0 for i in range(200)}
+    dev_c = {f"d{i}": 1.0 for i in range(200)}
+    pr_b = {f"p{i}": 1.0 for i in range(300)}
+    pr_c = {f"p{i}": (0.0 if i < 36 else 1.0) for i in range(300)}
+    d = compare_runs(
+        dev_b, dev_c, probe_base=pr_b, probe_cand=pr_c, mode="non_inferior", margin=0.05
+    )
+    assert d.verdict == Verdict.REJECT
+    assert d.detail["caught_by"] == "transfer_probe"
+    expected_p = inferiority_p(_panel([(1.0, 0.0)] * 36 + [(1.0, 1.0)] * 264), 0.05)
+    assert d.detail["probe"]["p"] == pytest.approx(expected_p)
+
+
 def test_telemetry_extraction_across_adapters_and_live_cache(tmp_path):
     """Cost, latency, and violations load from CSV, Inspect, Promptfoo, CTRF,
     and live RunSurface + EpisodeCache (persisted across reruns)."""
@@ -644,11 +870,11 @@ def test_telemetry_extraction_across_adapters_and_live_cache(tmp_path):
     assert calls == calls_after
     assert d2.verdict == Verdict.REJECT and d2.detail["caught_by"] == "guardrails"
 
-    # Bad telemetry from live runner -> AgentError
+    # Bad telemetry from live runner -> InputError (exit 2, 0 alpha spent)
     def bad_tel(t, cfg):
         return {"score": 1.0, "cost_usd": -0.5}
 
-    with pytest.raises(AgentError, match="cost_usd"):
+    with pytest.raises(InputError, match="cost_usd"):
         Gate(run=bad_tel, dev=tasks[:8], draws=1).admit({}, mut)
 
 

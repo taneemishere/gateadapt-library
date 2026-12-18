@@ -120,9 +120,9 @@ class PairedResult:
         and `hi < -margin` holds iff `inferiority_p(self, margin) < (1 - level) / 2`.
 
         Binary panels use the exact Clopper-Pearson bound when one discordant
-        side is empty and Tango's (1998) continuity-corrected constrained-null
-        score interval otherwise; continuous panels use the Student-t interval on
-        `robust_se` with `df = n - 1`."""
+        side is empty and a Student-t/boundary-guarded Tango (1998) score
+        interval otherwise; continuous bounded panels (diffs in [-1, 1]) use
+        Maurer-Pontil (2009) empirical Bernstein for non-asymptotic coverage."""
         if self.n == 0:
             return (-1.0, 1.0)
         if self.binary:
@@ -131,9 +131,10 @@ class PairedResult:
             return min(lo, self.diff), max(hi, self.diff)
         if self.n == 1:
             return (-1.0, 1.0)
-        t_crit = _t_inv(0.5 + level / 2, self.n - 1)
-        lo = max(-1.0, self.diff - t_crit * self.robust_se)
-        hi = min(1.0, self.diff + t_crit * self.robust_se)
+        delta = (1.0 - level) / 2.0
+        hw = _eb_half_width(self.diff_se, self.n, delta)
+        lo = max(-1.0, self.diff - hw)
+        hi = min(1.0, self.diff + hw)
         return min(lo, self.diff), max(hi, self.diff)
 
     @property
@@ -425,7 +426,8 @@ def _tango_z(wins: int, losses: int, n: int, theta: float) -> float:
         var_i = 2.0 * u + d * (1.0 - d)
     if var_i <= 0.0:
         return 0.0
-    return ((wins - losses) - n * theta - 1.0) / math.sqrt(n * var_i)
+    cc = 1.0 + 0.5 * abs(theta)
+    return ((wins - losses) - n * theta - cc) / math.sqrt(n * var_i)
 
 
 def _binary_ni_p(wins: int, losses: int, n: int, theta: float) -> float:
@@ -436,9 +438,14 @@ def _binary_ni_p(wins: int, losses: int, n: int, theta: float) -> float:
         return 1.0
     if wins == 0 and theta < 0.0:
         return max(0.0, 1.0 - _binom_tail_ge(losses + 1, n, -theta))
-    if wins == 0:
+    if wins == 0 or n <= 1:
         return 1.0
-    return 1.0 - NormalDist().cdf(_tango_z(wins, losses, n, theta))
+    p_tango = _t_sf(_tango_z(wins, losses, n, theta), n - 1)
+    # Exact boundary guard when ties == 0 (wins + losses == n):
+    # W ~ Bin(n, (1 + theta) / 2).
+    if wins + losses == n:
+        return max(p_tango, _binom_tail_ge(wins, n, 0.5 * (1.0 + theta)))
+    return p_tango
 
 
 def _binary_ni_lower(wins: int, losses: int, n: int, level: float) -> float:
@@ -446,17 +453,37 @@ def _binary_ni_lower(wins: int, losses: int, n: int, level: float) -> float:
     `_binary_ni_p(wins, losses, n, theta) < (1 - level) / 2`."""
     if wins == 0:
         return max(-1.0, -clopper_pearson(losses, n, level)[1])
-    z_crit = NormalDist().inv_cdf(0.5 + level / 2.0)
-    if _tango_z(wins, losses, n, -1.0 + 1e-12) <= z_crit:
+    delta = (1.0 - level) / 2.0
+    if _binary_ni_p(wins, losses, n, -1.0 + 1e-12) >= delta:
         return -1.0
     lo, hi = -1.0 + 1e-12, (wins - losses) / n
     for _ in range(60):
         mid = 0.5 * (lo + hi)
-        if _tango_z(wins, losses, n, mid) > z_crit:
+        if _binary_ni_p(wins, losses, n, mid) < delta:
             lo = mid
         else:
             hi = mid
     return lo
+
+
+def _eb_half_width(diff_se: float, n: int, delta: float) -> float:
+    """Maurer-Pontil (2009) empirical Bernstein one-sided half-width at tail
+    probability `delta` for paired differences bounded in [-1, 1]."""
+    if n <= 1 or delta <= 0.0 or delta >= 1.0:
+        return 2.0
+    u = math.log(2.0 / delta)
+    return diff_se * math.sqrt(2.0 * u) + (14.0 / 3.0) * u / (n - 1)
+
+
+def _eb_p(diff_se: float, n: int, gap: float) -> float:
+    """Exact inversion of `_eb_half_width`: smallest `delta` in (0, 1] with
+    `_eb_half_width(diff_se, n, delta) <= gap`."""
+    if n <= 1 or gap <= 0.0:
+        return 1.0
+    a = 14.0 / (3.0 * (n - 1))
+    b = diff_se * math.sqrt(2.0)
+    t = (-b + math.sqrt(b * b + 4.0 * a * gap)) / (2.0 * a)
+    return min(1.0, 2.0 * math.exp(-t * t))
 
 
 def non_inferiority_p(measure: PairedResult, margin: float) -> float:
@@ -471,7 +498,7 @@ def non_inferiority_p(measure: PairedResult, margin: float) -> float:
         return _binary_ni_p(measure.wins, measure.losses, measure.n, -margin)
     if measure.n == 1:
         return 1.0
-    return _t_sf((measure.diff + margin) / measure.robust_se, measure.n - 1)
+    return _eb_p(measure.diff_se, measure.n, measure.diff + margin)
 
 
 def inferiority_p(measure: PairedResult, margin: float) -> float:
@@ -487,7 +514,7 @@ def inferiority_p(measure: PairedResult, margin: float) -> float:
         return _binary_ni_p(measure.losses, measure.wins, measure.n, margin)
     if measure.n == 1:
         return 1.0
-    return _t_sf((-margin - measure.diff) / measure.robust_se, measure.n - 1)
+    return _eb_p(measure.diff_se, measure.n, -margin - measure.diff)
 
 
 def non_inferiority_needed(

@@ -69,7 +69,7 @@ def evaluate(node: Any, features: dict[str, Any]) -> bool:
         return value != node[2]
     if head == "in":
         return value in node[2]
-    if value is None or isinstance(value, (bool, str)):
+    if value is None or isinstance(value, bool | str):
         return False
     if head == "lt":
         return value < node[2]

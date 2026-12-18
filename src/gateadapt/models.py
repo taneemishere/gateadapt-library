@@ -77,7 +77,7 @@ class Task:
         top-level data fields and 'id'. Dotted paths resolve nested dicts."""
         out: dict[str, Any] = {"id": self.id, "tags": dict(self.tags)}
         for k, v in self.data.items():
-            if isinstance(v, (str, int, float, bool)) or v is None:
+            if isinstance(v, str | int | float | bool) or v is None:
                 out[k] = v
             elif isinstance(v, dict):
                 out[k] = v

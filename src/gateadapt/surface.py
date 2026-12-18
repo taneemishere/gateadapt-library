@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .cache import EpisodeCache
-from .errors import AgentError
+from .errors import AgentError, InputError
 from .guardrails import normalize_telemetry
 from .models import Task
 
@@ -97,7 +97,7 @@ class RunSurface:
                 self.episodes += 1
             try:
                 raw = self.run(task, config)
-            except AgentError:
+            except (AgentError, InputError):
                 self.flush()
                 raise
             except Exception as e:  # noqa: BLE001, the user's agent failed
@@ -125,8 +125,8 @@ class RunSurface:
                         f"run() returned non-numeric score {val!r} on task {task.id!r}"
                     ) from e
                 try:
-                    meta = normalize_telemetry(raw, f"run() on task {task.id!r}", err_cls=AgentError)
-                except AgentError:
+                    meta = normalize_telemetry(raw, f"run() on task {task.id!r}", err_cls=InputError)
+                except InputError:
                     self.flush()
                     raise
             else:

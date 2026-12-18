@@ -110,7 +110,7 @@ def _coerce_score(
 ) -> float:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
-    if isinstance(value, (int, float)):
+    if isinstance(value, int | float):
         f = float(value)
     elif isinstance(value, str):
         s = value.strip()
@@ -138,7 +138,7 @@ def _scalar_tags(obj: Any) -> dict[str, Any]:
     for k, v in obj.items():
         if not isinstance(k, str):
             continue
-        if isinstance(v, (str, int, float, bool)) or v is None:
+        if isinstance(v, str | int | float | bool) or v is None:
             out[k] = v
         elif isinstance(v, Mapping):
             sub = _scalar_tags(v)
@@ -518,7 +518,7 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         by_id.setdefault(tid, []).append(score)
         smeta = s.get("metadata") if isinstance(s.get("metadata"), Mapping) else {}
         tel_src: dict[str, Any] = dict(smeta)
-        if isinstance(s.get("total_time"), (int, float)) and not isinstance(s.get("total_time"), bool):
+        if isinstance(s.get("total_time"), int | float) and not isinstance(s.get("total_time"), bool):
             tel_src.setdefault("latency_ms", float(s["total_time"]) * 1000.0)
         tel = normalize_telemetry(tel_src, f"{path} (sample {tid!r})")
         if "cost_usd" in tel:
@@ -713,7 +713,7 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             ar = data.get("agent_result")
             if isinstance(ar, Mapping) and isinstance(ar.get("metadata"), Mapping):
                 tel_src.update(ar["metadata"])
-            if isinstance(data.get("duration_sec"), (int, float)) and not isinstance(
+            if isinstance(data.get("duration_sec"), int | float) and not isinstance(
                 data.get("duration_sec"), bool
             ):
                 tel_src.setdefault("latency_ms", float(data["duration_sec"]) * 1000.0)
@@ -916,7 +916,7 @@ def _normalize_run_input(
     scorer: str | None,
     label: str,
 ) -> dict[str, EvalScore]:
-    if isinstance(src, (str, Path)):
+    if isinstance(src, str | Path):
         return load_eval_run(src, fmt=fmt, scorer=scorer)
     if isinstance(src, Mapping):
         out: dict[str, EvalScore] = {}
@@ -1041,7 +1041,7 @@ def compare_runs(
 
     tag_map: dict[str, dict[str, Any]] = {}
     if tasks is not None:
-        tlist = load_tasks(tasks) if isinstance(tasks, (str, Path)) else list(tasks)
+        tlist = load_tasks(tasks) if isinstance(tasks, str | Path) else list(tasks)
         for t in tlist:
             tag_map[t.id] = dict(t.tags)
 
@@ -1077,7 +1077,7 @@ def compare_runs(
 
     cid = artifact_id
     if not cid:
-        cid = Path(cand).stem if isinstance(cand, (str, Path)) else "candidate"
+        cid = Path(cand).stem if isinstance(cand, str | Path) else "candidate"
     # Boolean patch value: serializable for ledger status rebuilds, and can
     # never trip G0's string-token leakage check against task ids.
     mut = Mutation(
@@ -1170,7 +1170,7 @@ def _parse_cmd_output(stdout: str, task_id: str) -> float | dict[str, Any]:
                         err_cls=AgentError,
                     )
                     meta = normalize_telemetry(
-                        obj, f"command output on task {task_id!r}", err_cls=AgentError
+                        obj, f"command output on task {task_id!r}", err_cls=InputError
                     )
                     if meta:
                         return {"score": score, **meta}

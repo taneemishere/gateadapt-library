@@ -162,8 +162,10 @@ def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
         "interactions": [],
         "rejected": set(),
         "deferred": [],
+        "deferred_policies": {},
     }
     deferred: dict[str, list] = {}
+    deferred_policies: dict[str, dict[str, Any]] = {}
     for ev in read_ledger(path):
         kind = ev.get("event")
         if kind == "verdict":
@@ -173,12 +175,14 @@ def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
             verdict = ev.get("verdict")
             if verdict in ("commit", "scope_correct"):
                 deferred.pop(aid, None)
+                deferred_policies.pop(aid, None)
                 if det.get("via_deferred") and det.get("partner"):
                     out["promoted_via"][aid] = det["partner"]
             elif verdict == "reject":
                 if aid:
                     out["rejected"].add(aid)
                 deferred.pop(aid, None)
+                deferred_policies.pop(aid, None)
             elif verdict == "abstain_with_record":
                 if (
                     aid
@@ -186,11 +190,17 @@ def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
                     and det.get("reason") != "family_budget_exhausted"
                 ):
                     deferred[aid] = [Mutation.from_dict(art), 0]
+                    pol = ev.get("policy")
+                    if isinstance(pol, dict):
+                        deferred_policies[aid] = pol
+                    else:
+                        deferred_policies.pop(aid, None)
         elif kind == "revoke":
             aid = ev.get("artifact_id", "")
             if aid not in out["revoked"]:
                 out["revoked"].append(aid)
             deferred.pop(aid, None)
+            deferred_policies.pop(aid, None)
         elif kind == "deferred_retry":
             entry = deferred.get(ev.get("artifact_id", ""))
             if entry is not None:
@@ -200,4 +210,5 @@ def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
             if pair and pair not in out["interactions"]:
                 out["interactions"].append(pair)
     out["deferred"] = list(deferred.values())
+    out["deferred_policies"] = deferred_policies
     return out

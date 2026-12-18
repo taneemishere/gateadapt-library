@@ -90,7 +90,7 @@ def _looks_leaked(value: Any, ids: set[str]) -> bool:
         )
     if isinstance(value, dict):
         return any(_looks_leaked(v, ids) for v in value.values())
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list | tuple):
         return any(_looks_leaked(v, ids) for v in value)
     return False
 
@@ -240,9 +240,12 @@ class Gate:
                 pool._look_index = st["looks"]
                 self._pools[fam] = pool
         self._n_decisions = 0
+        self._pending_alpha: list[dict[str, Any]] = []
+        self._ledger_buffer: list[dict[str, Any]] | None = None
         # G3 lifecycle state. Abstained artifacts wait here for a partner to
         # arrive; promoted ones record the partner they depend on
         self.deferred: list[list] = []  # [Mutation, retries]
+        self._deferred_policies: dict[str, dict[str, Any]] = {}
         self.promoted_via: dict[str, str] = {}
         self.interactions: list[str] = []
         self.revoked: list[str] = []
@@ -252,6 +255,7 @@ class Gate:
             # sees the same artifact states the last one left behind
             lc = lifecycle_from_ledger(ledger_path)
             self.deferred = lc["deferred"]
+            self._deferred_policies = lc["deferred_policies"]
             self.promoted_via = lc["promoted_via"]
             self.interactions = lc["interactions"]
             self.revoked = lc["revoked"]
@@ -342,34 +346,38 @@ class Gate:
         producing indecisive members drains its own budget, not the gate's."""
         return self._pools.setdefault(mutation.family_name, self._new_pool())
 
-    def _reserve_look(self, pool: AlphaPool, family: str) -> float:
-        """Allocate and spend the next look as one transaction. With a
-        ledger, the family's state is re-read under the ledger lock first,
-        so a concurrent process's spend is seen and the budget can't be
-        overspent. Returns 0.0 when the family can't fund a look."""
+    def _emit_ledger(self, event: dict[str, Any]) -> None:
+        if self._ledger_buffer is not None:
+            self._ledger_buffer.append(event)
+        elif self.ledger_path:
+            append_event(self.ledger_path, event)
+
+    def _sync_pool_from_ledger(self, pool: AlphaPool, family: str) -> None:
         if not self.ledger_path:
-            alpha = pool.allocate()
-            if alpha > 0:
-                pool.spend(alpha)
-            return alpha
+            return
         with ledger_lock(self.ledger_path):
             st = pools_from_ledger(self.ledger_path).get(family)
             if st is not None:
                 pool._spent = st["spent"]
                 pool._look_index = st["looks"]
-            alpha = pool.allocate()
-            if alpha > 0:
-                pool.spend(alpha)
-                _append(
-                    self.ledger_path, {"event": "look_spend", "family": family, "alpha": alpha}
-                )
+
+    def _reserve_look(self, pool: AlphaPool, family: str) -> float:
+        """Allocate and spend the next look in memory and buffer the ledger
+        event until the admission reaches a verdict. Invalid runs that raise
+        InputError/AgentError roll back without writing look_spend events."""
+        alpha = pool.allocate()
+        if alpha > 0:
+            pool.spend(alpha)
+            self._pending_alpha.append(
+                {"event": "look_spend", "family": family, "alpha": alpha}
+            )
         return alpha
 
     def _refund(self, pool: AlphaPool, family: str, alpha: float) -> None:
         pool.refund(alpha)
-        if self.ledger_path:
-            append_event(
-                self.ledger_path, {"event": "look_refund", "family": family, "alpha": alpha}
+        if pool.refund_decided:
+            self._pending_alpha.append(
+                {"event": "look_refund", "family": family, "alpha": alpha}
             )
 
     # ---- measurement helpers -------------------------------------------------
@@ -554,7 +562,7 @@ class Gate:
                         if key not in seen:
                             seen.add(key)
                             conds.append(("and", scope_ast, (op, field, v)))
-                elif isinstance(v, (str, bool)):
+                elif isinstance(v, str | bool):
                     key = f"eq:{field}:{v}"
                     if key not in seen:
                         seen.add(key)
@@ -806,14 +814,10 @@ class Gate:
                 break
             self.dev.add(fresh)
             test_pool.extend(fresh[len(fresh) // 2 :])
-            try:
-                m, meta_pairs = self._region_measure_with_meta(
-                    test_pool, base_config, committed, resolved, resolved.fires, rng
-                )
-                gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="synthesis")
-            except InputError:
-                self._refund(pool, resolved.family_name, alpha_k)
-                raise
+            m, meta_pairs = self._region_measure_with_meta(
+                test_pool, base_config, committed, resolved, resolved.fires, rng
+            )
+            gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="synthesis")
             v, p_val, _ci = self._decide_measure(m, alpha_k)
             if gr is not None and not gr["passed"]:
                 v = Verdict.REJECT
@@ -910,8 +914,7 @@ class Gate:
         ev = {"event": "revoke", "artifact_id": mutation.id, "reason": reason}
         if detail:
             ev["detail"] = detail
-        if self.ledger_path:
-            append_event(self.ledger_path, {**ev})
+        self._emit_ledger({**ev})
         return ev
 
     def _overlap(self, x: Mutation, y: Mutation) -> list[Task]:
@@ -962,8 +965,7 @@ class Gate:
                             self.interactions.append(pair)
                             ev = {"event": "interaction", "pair": pair, "gain": res.gain}
                             events.append(ev)
-                            if self.ledger_path:
-                                append_event(self.ledger_path, {**ev})
+                            self._emit_ledger({**ev})
                         break  # a decisive direction settles the pair
                     # a conflict means the joint scores below what the
                     # score ceiling lets the additive pair reach: real
@@ -1013,23 +1015,58 @@ class Gate:
                     and res.joint_diff > 0
                     and sign_test_p(res.pos, res.neg) < _SIGN_TAIL
                 ):
-                    gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="promotion")
-                    if gr is not None and not gr["passed"]:
+                    stored_pol = self._deferred_policies.get(m.id)
+                    stored_gr = (
+                        Guardrails.from_dict(stored_pol.get("guardrails"))
+                        if stored_pol and isinstance(stored_pol.get("guardrails"), dict)
+                        else None
+                    )
+                    gr_checks: list[dict[str, Any]] = []
+                    for g_policy in (stored_gr, self.guardrails):
+                        if g_policy is not None and g_policy.active:
+                            res_g = evaluate_guardrails(g_policy, meta_pairs, stage="promotion")
+                            if res_g is not None:
+                                gr_checks.append(res_g)
+                    failed_gr = [g for g in gr_checks if not g["passed"]]
+                    if failed_gr:
+                        if len(failed_gr) == 1:
+                            gr_out = failed_gr[0]
+                        else:
+                            breaches: list[dict[str, Any]] = []
+                            seen_b: set[tuple[str, str]] = set()
+                            for g in failed_gr:
+                                for br in g.get("breaches", []):
+                                    k = (str(br.get("rule")), str(br.get("message")))
+                                    if k not in seen_b:
+                                        seen_b.add(k)
+                                        breaches.append(br)
+                            gr_out = {**failed_gr[0], "passed": False, "breaches": breaches}
                         events.append(
                             {
                                 "event": "promotion_blocked",
                                 "artifact_id": m.id,
                                 "partner": b.id,
                                 "reason": "guardrail_violation",
-                                "guardrails": gr,
+                                "guardrails": gr_out,
                             }
                         )
                         continue
+                    gr = gr_checks[0] if gr_checks else None
                     # promotion is conditional on b. The artifact's commit is
                     # valid only while b stays committed
                     m.partner = m.partner or b.id
                     self.promoted_via[m.id] = b.id
                     self._admit_committed(m)
+                    eff_policy = dict(stored_pol) if stored_pol is not None else self._current_policy()
+                    if (
+                        stored_pol is not None
+                        and "guardrails" not in eff_policy
+                        and self.guardrails is not None
+                        and self.guardrails.active
+                    ):
+                        eff_policy["guardrails"] = self.guardrails.to_dict()
+                    self._artifact_policies[m.id] = eff_policy
+                    self._deferred_policies.pop(m.id, None)
                     pair = "+".join(sorted((m.id, b.id)))
                     if pair not in self.interactions:
                         self.interactions.append(pair)
@@ -1050,29 +1087,25 @@ class Gate:
                     }
                     if gr is not None:
                         detail["guardrails"] = gr
-                    if self.ledger_path:
-                        append_event(
-                            self.ledger_path,
-                            {
-                                "event": "verdict",
-                                "artifact": m.to_dict(),
-                                "verdict": Verdict.COMMIT.value,
-                                "detail": detail,
-                                "declared_scope": m.scope_text,
-                                "episodes": self.surface.episodes,
-                                "policy": self._current_policy(),
-                            },
-                        )
+                    self._emit_ledger(
+                        {
+                            "event": "verdict",
+                            "artifact": m.to_dict(),
+                            "verdict": Verdict.COMMIT.value,
+                            "detail": detail,
+                            "declared_scope": m.scope_text,
+                            "episodes": self.surface.episodes,
+                            "policy": eff_policy,
+                        }
+                    )
                     events += self._lifecycle_probe(base_config, rng)
                     promoted = True
                     break
             if not promoted:
-                if probed and self.ledger_path:
+                if probed:
                     # the retry cap must hold across processes, or every CI
                     # run would hand a deferred artifact a fresh budget
-                    append_event(
-                        self.ledger_path, {"event": "deferred_retry", "artifact_id": m.id}
-                    )
+                    self._emit_ledger({"event": "deferred_retry", "artifact_id": m.id})
                 still.append([m, retries + (1 if probed else 0)])
         self.deferred = still
         return events
@@ -1122,7 +1155,13 @@ class Gate:
         if violations:
             return self._record(mutation, Verdict.REJECT, {"g0_violations": violations}, rng)
 
-        # look 1 is the dev measurement, at the look's own alpha (wealth/looks)
+        # look 1 is the dev measurement, at the look's own alpha (wealth/looks).
+        # Sync from ledger before starting, then buffer alpha transactions so
+        # any InputError / AgentError rolls back cleanly without spending alpha
+        # or writing look_spend events.
+        self._sync_pool_from_ledger(pool, mutation.family_name)
+        saved_spent, saved_looks = pool._spent, pool._look_index
+        self._pending_alpha = []
         alpha1 = self._reserve_look(pool, mutation.family_name)
         if alpha1 <= 0:
             return self._record(
@@ -1133,6 +1172,23 @@ class Gate:
             )
         looks_trace: list[dict[str, Any]] = [{"look": 1, "alpha": alpha1, "where": "dev"}]
 
+        try:
+            return self._admit_body(base_config, mutation, pool, alpha1, looks_trace, rng)
+        except BaseException:
+            pool._spent = saved_spent
+            pool._look_index = saved_looks
+            self._pending_alpha = []
+            raise
+
+    def _admit_body(
+        self,
+        base_config: dict,
+        mutation: Mutation,
+        pool: AlphaPool,
+        alpha1: float,
+        looks_trace: list[dict[str, Any]],
+        rng: random.Random,
+    ) -> Decision:
         m, meta_pairs = self._region_measure_with_meta(
             self.dev.items, base_config, self.committed, mutation, mutation.fires, rng
         )
@@ -1164,11 +1220,7 @@ class Gate:
             base_detail["flipped"] = flipped
         base_detail["ci95"] = base_detail["ci"]  # deprecated alias, same interval
 
-        try:
-            gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
-        except InputError:
-            self._refund(pool, mutation.family_name, alpha1)
-            raise
+        gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
         if gr is not None:
             base_detail["guardrails"] = gr
             if not gr["passed"]:
@@ -1180,23 +1232,15 @@ class Gate:
             if self.mode == "superiority":
                 # heterogeneity guard. If the effect concentrates in a subregion,
                 # the correct verdict is a commit on the narrowed scope.
-                try:
-                    corrected = self._scope_correct(
-                        base_config, self.committed, mutation, alpha1, rng
-                    )
-                except InputError:
-                    self._refund(pool, mutation.family_name, alpha1)
-                    raise
+                corrected = self._scope_correct(
+                    base_config, self.committed, mutation, alpha1, rng
+                )
                 if corrected is not None:
                     self._refund(pool, mutation.family_name, alpha1)
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
-            try:
-                ok, probe_m, why, gr_probe = self._transfer_probe(
-                    base_config, self.committed, mutation, mutation.fires, rng, m.diff
-                )
-            except InputError:
-                self._refund(pool, mutation.family_name, alpha1)
-                raise
+            ok, probe_m, why, gr_probe = self._transfer_probe(
+                base_config, self.committed, mutation, mutation.fires, rng, m.diff
+            )
             if not ok:
                 self._refund(pool, mutation.family_name, alpha1)
                 self._note_probe_failure(base_detail, probe_m, why, gr_probe)
@@ -1209,13 +1253,9 @@ class Gate:
 
         if v1 == Verdict.REJECT:
             if self.mode == "superiority":
-                try:
-                    corrected = self._scope_correct(
-                        base_config, self.committed, mutation, alpha1, rng
-                    )
-                except InputError:
-                    self._refund(pool, mutation.family_name, alpha1)
-                    raise
+                corrected = self._scope_correct(
+                    base_config, self.committed, mutation, alpha1, rng
+                )
                 if corrected is not None:
                     self._refund(pool, mutation.family_name, alpha1)
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
@@ -1226,28 +1266,36 @@ class Gate:
         # then direction-blind synthesis if an item source exists.
         scan: dict[str, Any] = {"cands": []}
         resolved = mutation
+        best_cand: dict[str, Any] | None = None
         if self.mode == "superiority":
-            try:
-                scan = self._scope_scan(
-                    self.dev.items, base_config, self.committed, mutation, rng, alpha1
-                )
-                corrected = self._accept_correction(
-                    scan, base_config, self.committed, mutation, alpha1, rng
-                )
-            except InputError:
-                self._refund(pool, mutation.family_name, alpha1)
-                raise
+            scan = self._scope_scan(
+                self.dev.items, base_config, self.committed, mutation, rng, alpha1
+            )
+            corrected = self._accept_correction(
+                scan, base_config, self.committed, mutation, alpha1, rng
+            )
             if corrected is not None:
                 self._refund(pool, mutation.family_name, alpha1)
                 return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
-            if scan["cands"]:
+            # Filter scope candidates by guardrails on their scoped dev rows
+            # before steering synthesis into a narrowed scope.
+            eligible_cands: list[dict[str, Any]] = []
+            for cand in scan["cands"]:
+                gr_in = evaluate_guardrails(
+                    self.guardrails, cand.get("in_meta") or [], stage="scope_correct"
+                )
+                if gr_in is not None and not gr_in["passed"]:
+                    continue
+                eligible_cands.append({**cand, "guardrails": gr_in})
+            if eligible_cands:
                 # a heterogeneous subregion was seen even if it didn't clear the
                 # scan, synthesis steers into it, direction-blind
+                best_cand = eligible_cands[0]
                 resolved = Mutation(
                     id=mutation.id,
                     kind=mutation.kind,
                     patch=mutation.patch,
-                    scope=scan["cands"][0]["cond"],
+                    scope=best_cand["cond"],
                     family=mutation.family,
                     payload=mutation.payload,
                     apply=mutation.apply,
@@ -1293,11 +1341,15 @@ class Gate:
                     base_config, self.committed, resolved, resolved.fires, rng, m2.diff
                 )
                 if ok:
-                    if resolved is not mutation:
-                        best = scan["cands"][0]
+                    if resolved is not mutation and best_cand is not None:
                         return self._scope_corrected(
                             mutation,
-                            {"narrowed": resolved, "m_in": best["in"], "m_out": best["out"]},
+                            {
+                                "narrowed": resolved,
+                                "m_in": best_cand["in"],
+                                "m_out": best_cand["out"],
+                                "guardrails": gr2 if gr2 is not None else best_cand.get("guardrails"),
+                            },
                             base_detail,
                             rng,
                             base_config,
@@ -1345,24 +1397,30 @@ class Gate:
         # a later commit may reveal it as a conditional interaction
         if base_detail["reason"] != "family_budget_exhausted":
             self.deferred.append([mutation, 0])
+            self._deferred_policies[mutation.id] = self._current_policy()
         return self._record(mutation, Verdict.ABSTAIN_WITH_RECORD, base_detail, rng)
 
     # ---- verdict writers ------------------------------------------------------
 
-    @staticmethod
     def _note_probe_failure(
+        self,
         detail: dict,
         probe_m: PairedResult,
         why: str | None,
         gr_probe: dict[str, Any] | None = None,
     ) -> None:
         detail["caught_by"] = "transfer_probe"
+        probe_p = (
+            inferiority_p(probe_m, self.margin)
+            if self.mode == "non_inferior" and why == "harm"
+            else probe_m.p
+        )
         probe_info: dict[str, Any] = {
             "n": probe_m.n,
             "diff": probe_m.diff,
             "wins": probe_m.wins,
             "losses": probe_m.losses,
-            "p": probe_m.p,
+            "p": probe_p,
             "reason": why,
         }
         if gr_probe is not None:
@@ -1371,20 +1429,51 @@ class Gate:
                 probe_info["breaches"] = gr_probe["breaches"]
         detail["probe"] = probe_info
 
+    def _snapshot_lifecycle(self) -> dict[str, Any]:
+        return {
+            "committed": list(self.committed),
+            "deferred": [[m, r] for m, r in self.deferred],
+            "deferred_policies": dict(self._deferred_policies),
+            "promoted_via": dict(self.promoted_via),
+            "interactions": list(self.interactions),
+            "revoked": list(self.revoked),
+            "artifact_policies": dict(self._artifact_policies),
+        }
+
+    def _restore_lifecycle(self, snap: dict[str, Any]) -> None:
+        self.committed = snap["committed"]
+        self.deferred = snap["deferred"]
+        self._deferred_policies = snap["deferred_policies"]
+        self.promoted_via = snap["promoted_via"]
+        self.interactions = snap["interactions"]
+        self.revoked = snap["revoked"]
+        self._artifact_policies = snap["artifact_policies"]
+
     def _commit(self, mutation: Mutation, detail: dict, rng: random.Random, base_config: dict) -> Decision:
-        self._admit_committed(mutation)
-        decision = self._record(mutation, Verdict.COMMIT, detail, rng)
-        events = self._after_commit(base_config, rng)
-        # _record flushed before the lifecycle probe ran; its episodes must
-        # persist too, or every rerun re-bills the G3 measurements
+        snap = self._snapshot_lifecycle()
+        self._ledger_buffer = []
+        try:
+            self._admit_committed(mutation)
+            events = self._after_commit(base_config, rng)
+            after_ledger = self._ledger_buffer
+        except BaseException:
+            self._ledger_buffer = None
+            self._restore_lifecycle(snap)
+            raise
+        self._ledger_buffer = None
+        decision = self._record(mutation, Verdict.COMMIT, detail, rng, pre_commit_snap=snap)
+        if decision.verdict == Verdict.COMMIT:
+            if self.ledger_path and after_ledger:
+                with ledger_lock(self.ledger_path):
+                    for ev in after_ledger:
+                        _append(self.ledger_path, ev)
+            if events:
+                decision.detail["lifecycle"] = events
         self.surface.flush()
-        if events:
-            decision.detail["lifecycle"] = events
         return decision
 
     def _scope_corrected(self, mutation: Mutation, corrected: dict, detail: dict, rng, base_config: dict) -> Decision:
         narrowed = corrected["narrowed"]
-        self._admit_committed(narrowed)
         detail["narrowed_scope"] = to_jsonable(narrowed.scope_ast)
         detail["heterogeneity"] = {
             "diff_in": corrected["m_in"].diff,
@@ -1394,11 +1483,28 @@ class Gate:
         }
         if corrected.get("guardrails") is not None:
             detail["guardrails"] = corrected["guardrails"]
-        decision = self._record(narrowed, Verdict.SCOPE_CORRECT, detail, rng, original=mutation)
-        events = self._after_commit(base_config, rng)
+        snap = self._snapshot_lifecycle()
+        self._ledger_buffer = []
+        try:
+            self._admit_committed(narrowed)
+            events = self._after_commit(base_config, rng)
+            after_ledger = self._ledger_buffer
+        except BaseException:
+            self._ledger_buffer = None
+            self._restore_lifecycle(snap)
+            raise
+        self._ledger_buffer = None
+        decision = self._record(
+            narrowed, Verdict.SCOPE_CORRECT, detail, rng, original=mutation, pre_commit_snap=snap
+        )
+        if decision.verdict == Verdict.SCOPE_CORRECT:
+            if self.ledger_path and after_ledger:
+                with ledger_lock(self.ledger_path):
+                    for ev in after_ledger:
+                        _append(self.ledger_path, ev)
+            if events:
+                decision.detail["lifecycle"] = events
         self.surface.flush()
-        if events:
-            decision.detail["lifecycle"] = events
         return decision
 
     def _record(
@@ -1408,27 +1514,60 @@ class Gate:
         detail: dict,
         rng: random.Random,
         original: Mutation | None = None,
+        pre_commit_snap: dict[str, Any] | None = None,
     ) -> Decision:
+        pending_alpha = self._pending_alpha
+        self._pending_alpha = []
         if verdict == Verdict.REJECT:
             self._rejected.add(mutation.id)
-        # membership changes happen before _record on every path, so the
-        # derived lifecycle state is already post-decision here
-        detail["state_after"] = self.artifact_state(mutation.id)["state"].value
-        decision = Decision(artifact_id=mutation.id, verdict=verdict, detail=detail)
         self.surface.flush()
         if self.ledger_path:
-            event: dict[str, Any] = {
-                "event": "verdict",
-                "artifact": mutation.to_dict(),
-                "verdict": verdict.value,
-                "detail": detail,
-                "declared_scope": (original or mutation).scope_text,
-                "episodes": self.surface.episodes,
-            }
-            if verdict in (Verdict.COMMIT, Verdict.SCOPE_CORRECT):
-                event["policy"] = self._current_policy()
-            append_event(self.ledger_path, event)
-        return decision
+            with ledger_lock(self.ledger_path):
+                if pending_alpha:
+                    fam = mutation.family_name
+                    st = pools_from_ledger(self.ledger_path).get(fam)
+                    live_spent = st["spent"] if st is not None else 0.0
+                    first_spend = next(
+                        (e["alpha"] for e in pending_alpha if e["event"] == "look_spend"),
+                        0.0,
+                    )
+                    if first_spend > 0 and self.wealth - live_spent < first_spend - 1e-12:
+                        # A concurrent process consumed the last share while we measured.
+                        pool = self._pools.get(fam)
+                        if pool is not None:
+                            pool._spent = live_spent
+                            pool._look_index = st["looks"] if st is not None else 0
+                        if pre_commit_snap is not None:
+                            self._restore_lifecycle(pre_commit_snap)
+                        if verdict == Verdict.REJECT:
+                            self._rejected.discard(mutation.id)
+                        if verdict == Verdict.ABSTAIN_WITH_RECORD:
+                            self.deferred = [d for d in self.deferred if d[0].id != mutation.id]
+                            self._deferred_policies.pop(mutation.id, None)
+                        verdict = Verdict.ABSTAIN_WITH_RECORD
+                        detail = {"reason": "family_budget_exhausted", "family": fam}
+                        pending_alpha = []
+                for ev in pending_alpha:
+                    _append(self.ledger_path, ev)
+                detail["state_after"] = self.artifact_state(mutation.id)["state"].value
+                event: dict[str, Any] = {
+                    "event": "verdict",
+                    "artifact": mutation.to_dict(),
+                    "verdict": verdict.value,
+                    "detail": detail,
+                    "declared_scope": (original or mutation).scope_text,
+                    "episodes": self.surface.episodes,
+                }
+                if verdict in (
+                    Verdict.COMMIT,
+                    Verdict.SCOPE_CORRECT,
+                    Verdict.ABSTAIN_WITH_RECORD,
+                ):
+                    event["policy"] = self._current_policy()
+                _append(self.ledger_path, event)
+        else:
+            detail["state_after"] = self.artifact_state(mutation.id)["state"].value
+        return Decision(artifact_id=mutation.id, verdict=verdict, detail=detail)
 
     # ---- lifecycle: re-audit committed mutations ------------------------------
 

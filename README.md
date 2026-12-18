@@ -336,8 +336,9 @@ gateadapt status --ledger ledger.jsonl # lifecycle state of every artifact in th
 
 ## Bring your own eval runner (`compare` and `--cmd`)
 
-Already running evals with Inspect AI, promptfoo, Harbor, pytest, or a
-custom script? You do not need to rewrite your agent into a Python
+Already running evals with Inspect AI, promptfoo, Harbor, pytest (via
+CTRF output such as `pytest-ctrf`, not JUnit XML), or a custom script?
+You do not need to rewrite your agent into a Python
 `run(task, config)` function. Pass two pre-recorded runs directly to
 `gateadapt compare` and the exact same gate (exact McNemar / z-test,
 level-matched CI, scope narrowing, transfer probe, G2 reserve synthesis,
@@ -383,7 +384,10 @@ Default mode (`--mode superiority`) asks whether quality went **up**.
 For model-tier downgrades, refactors, and latency or prompt cleanups,
 pass `--mode non-inferior --margin 0.02` to certify that quality did
 **not drop by more than the margin** (lower confidence bound strictly
-above `-margin`, inverted exactly from `non_inferiority_p`):
+above `-margin`, inverted from `non_inferiority_p`: exact Clopper-Pearson
+for zero-win/zero-loss binary panels, a boundary-guarded Tango score
+interval for mixed binary panels, and Maurer-Pontil empirical Bernstein
+for continuous bounded scores in `[-1, 1]`):
 
 ```bash
 gateadapt compare prod.jsonl cheaper_model.jsonl \
@@ -400,10 +404,21 @@ instead of a bare float):
   cost per task (absolute or relative to baseline).
 - `--max-p95-latency-ms MS` and `--max-latency-increase-pct PCT` cap
   candidate p95 tail latency.
-- `--zero-tolerance RULE` (repeatable, or `*` for any violation) rejects
-  immediately on any candidate occurrence, including on fresh probe items.
-- Configured cost or latency guardrails refuse missing telemetry with
-  exit `2` rather than passing silently.
+- `--zero-tolerance RULE` (repeatable, or `*` for any violation) checks
+  matching candidate violation labels reported by the runner or present
+  in supported logs, including measured probe records. Missing labels
+  are not evidence of safety; GateAdapt does not detect violations
+  itself.
+- When a cost or latency limit is configured, both arms must provide
+  valid nonnegative values for the metric on every measured pair;
+  partial, missing, NaN, or negative values are input errors (exit `2`,
+  spending no alpha). Offline `compare` preflights all supplied in-scope
+  dev/probe/reserve pairs before measurement.
+- The NI transfer probe can veto on a guardrail breach or statistically
+  significant margin-exceeding harm (upper bound below `-margin`); with
+  fewer than four paired probe items it does not statistically veto on
+  quality (configured guardrails still run on available pairs), and it
+  is not a second NI certification.
 
 ## In your CI
 
@@ -413,8 +428,10 @@ The repo ships a composite GitHub Action (`action.yml`) that runs either
 `compare` (on pre-recorded eval outputs) or `admit` (live runner), writes
 the Markdown verdict table to `$GITHUB_STEP_SUMMARY`, posts and updates a
 single sticky PR comment with the verdict, confidence interval, and
-flipped tasks, optionally writes JUnit XML, and maps `ABSTAIN` (exit 3)
-to a warning unless `fail-on-abstain: "true"` is set:
+flipped tasks (sticky comments require `pull-requests: write`, so
+ordinary fork PRs may only receive a job summary), optionally writes
+JUnit XML, and maps `ABSTAIN` (exit 3) to a warning unless
+`fail-on-abstain: "true"` is set:
 
 ```yaml
 permissions:
@@ -428,7 +445,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run your evals
         run: ./run_evals.sh   # writes base.eval and cand.eval (or jsonl/csv/promptfoo/harbor)
-      - uses: taneemishere/gateadapt-library@main
+      - uses: taneemishere/gateadapt-library@v0.7.0
         with:
           mode: compare
           baseline: base.eval
@@ -437,16 +454,24 @@ jobs:
           fail-on-abstain: "false"
 ```
 
+Leaving `version` unset installs the bundled GateAdapt package matching
+the Action ref (set `version: "0.7.0"` to pin a specific PyPI release).
+To test unreleased source, first install GateAdapt from your chosen
+checkout in the same Python environment the Action will use, then set
+`version: skip`. Use a matching Action ref for the preinstalled CLI.
+
 ### Machine outputs and parallel execution
 
 `admit`, `compare`, `sequence`, and `audit` all support `--json`,
 `--json-out PATH`, `--markdown`, `--junit PATH`, and `--summary-file PATH`
-(each file flag overwrites its target path; use `--json` / `--markdown` on
-stdout safely even when your live runner prints diagnostics, since agent
-stdout is routed to stderr in machine modes). On live runs (`admit`,
-`sequence`, `audit`), pass `--workers N` to evaluate tasks concurrently
-across threads while keeping deterministic slot assignment and
-thread-safe caching and rate limiting.
+(each file flag overwrites its target path; in `--json` / `--markdown`
+mode, Python `print()` output from a live runner is routed to stderr so
+stdout stays parseable — use `--json-out PATH` when a runner spawns
+subprocesses or writes directly to OS file descriptors). On live runs
+(`admit`, `sequence`, `audit`), pass `--workers N` to evaluate tasks
+concurrently across threads while keeping deterministic slot assignment
+and thread-safe single-process caching and rate limiting (assuming a
+deterministic, thread-safe runner).
 
 ### Manual workflow recipe
 
@@ -627,7 +652,7 @@ not(tags.needs_refusal == true)
 tags.difficulty in ["easy", "medium"]
 ```
 
-## What's inside (v0.6)
+## What's inside (v0.7)
 
 - **G0.** Schema/scope validation, kind rules (stateful kinds must be
   global), held-out ID leakage. Rejects before a single episode runs.
@@ -685,10 +710,14 @@ tags.difficulty in ["easy", "medium"]
   every commit re-audits on the new probe reserve, measured harm revokes,
   and starved regions keep but record.
 - **Lifecycle (re-audit).** `gate.audit()` / `gateadapt audit`
-  re-measures each committed mutation's marginal effect and revokes only
-  significant harm (a mean loss of at least 0.01 with p < alpha). In
-  simulation a no-op change is revoked about 1% of the time, down from
-  31% under the old rule.
+  re-measures each committed mutation's marginal effect under the
+  admission policy (`mode`, `margin`, `guardrails`) stored in the ledger
+  for that artifact (falling back to the current `Gate` policy with a
+  warning for older ledger entries) and the current audit `alpha`/`min_n`.
+  In superiority mode it revokes only significant harm (mean loss at
+  least 0.01 with `p < alpha`); in non-inferiority mode it revokes when
+  the lower bound falls below `-margin` (failure to re-certify) or any
+  guardrail breaks.
 - **Episode cache.** `run` results keyed by (run-name, task, config), where
   the run-name carries a hash of the agent's code; the paired slot design
   makes repeat measurements free and deterministic. Generated G2 batches
@@ -711,16 +740,21 @@ tags.difficulty in ["easy", "medium"]
   pre-recorded eval outputs (JSONL, CSV, Inspect AI `.eval`/`.json`,
   promptfoo JSON/JSONL, Harbor job directories/`result.json`, and CTRF)
   plus an external-command runner (`--cmd`) for non-Python agents.
-- **CI product layer.** `--json`, `--markdown`, `--junit PATH`, and
-  `--summary-file PATH` outputs across `admit`, `compare`, `sequence`,
-  and `audit`; deterministic thread-safe `--workers N` execution; and a
-  reusable GitHub Action (`action.yml`) with sticky PR comments and job
-  summaries.
+- **CI product layer.** `--json`, `--json-out PATH`, `--markdown`,
+  `--junit PATH`, and `--summary-file PATH` outputs across `admit`,
+  `compare`, `sequence`, and `audit` (Python `print()` stdout isolated
+  in machine modes; use `--json-out` for native/subprocess output);
+  deterministic `--workers N` execution for deterministic, thread-safe
+  runners with thread-safe single-process caching; and a reusable GitHub
+  Action (`action.yml`) with sticky PR comments and job summaries.
 - **Non-inferiority and guardrails.** `--mode non-inferior --margin M`
-  with exact binomial/normal CI inversion for safe refactors and cheaper
-  model swaps, plus paired `cost_usd`, `p95_latency_ms`, and
-  `--zero-tolerance` safety guardrails across offline logs and live
-  runners.
+  (exact Clopper-Pearson on zero-win/zero-loss binary panels, guarded
+  Tango score interval on mixed binary panels, and Maurer-Pontil
+  empirical Bernstein on continuous bounded panels in `[-1, 1]`, with
+  exact CI/p-value inversion and veto-only transfer probes), plus paired
+  `cost_usd`, `p95_latency_ms` (complete nonnegative telemetry required
+  on both arms), and runner-reported `--zero-tolerance` safety
+  guardrails across offline logs and live runners.
 - **`gateadapt power`.** In-scope task-count estimate for a given effect.
 - **`gateadapt replay`.** Zero-compute AutoHarness history replay on
   bundled panels.

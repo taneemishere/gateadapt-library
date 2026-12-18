@@ -14,11 +14,13 @@ from typing import Any
 
 from .models import Decision, Verdict
 
-_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def _xml_safe(text: str) -> str:
-    """Replace XML 1.0-illegal control characters so ElementTree output is always well-formed."""
+    """Replace XML 1.0-illegal control characters and unpaired surrogates so
+    ElementTree UTF-8 output is always well-formed."""
     return _XML_INVALID_RE.sub("\ufffd", text)
 
 _VERDICT_LABELS = {
@@ -280,7 +282,7 @@ def format_markdown(
     if extra_lines:
         lines.append("")
         lines.extend(extra_lines)
-    return "\n".join(lines) + "\n"
+    return _SURROGATE_RE.sub("\ufffd", "\n".join(lines) + "\n")
 
 
 def format_junit(

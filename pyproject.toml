@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gateadapt"
-version = "0.6.0"
+version = "0.7.0"
 description = "CI for agent changes. Measurement-gated admission of harness mutations (COMMIT / REJECT / ABSTAIN)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -56,5 +56,5 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
-# long lines are left to review, and UP038 is deprecated upstream
-ignore = ["E501", "UP038"]
+# long lines are left to review
+ignore = ["E501"]
