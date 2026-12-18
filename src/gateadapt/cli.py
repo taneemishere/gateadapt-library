@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +267,21 @@ def _print_verdict(d) -> None:
             print(f"  lifecycle: revoked {ev['artifact_id']} ({ev['reason']})")
 
 
+@contextmanager
+def _isolate_machine_stdout(enabled: bool):
+    """When --json or --markdown is requested, redirect sys.stdout to
+    sys.stderr once before any agent or worker threads run, returning the
+    real stdout stream exclusively for the final machine report."""
+    real_out = sys.stdout
+    if enabled:
+        sys.stdout = sys.stderr
+    try:
+        yield real_out
+    finally:
+        if enabled:
+            sys.stdout = real_out
+
+
 def _write_report_files(
     args,
     decisions,
@@ -273,7 +289,12 @@ def _write_report_files(
     suite_name: str,
     title: str,
     extra_lines: list[str] | None = None,
+    json_extra: dict[str, Any] | None = None,
 ) -> None:
+    if getattr(args, "json_out", None):
+        p = Path(args.json_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(format_json(decisions, extra=json_extra) + "\n", encoding="utf-8")
     if getattr(args, "junit", None):
         p = Path(args.junit)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -287,53 +308,60 @@ def _write_report_files(
         )
 
 
-def _emit_single(args, d, *, suite_name: str, title: str) -> None:
+def _emit_single(args, d, *, suite_name: str, title: str, out=None) -> None:
+    stream = sys.stdout if out is None else out
     if args.json:
-        print(format_json(d))
+        print(format_json(d), file=stream)
     elif args.markdown:
-        print(format_markdown(d, title=title), end="")
+        print(format_markdown(d, title=title), end="", file=stream)
     else:
         _print_verdict(d)
     _write_report_files(args, d, suite_name=suite_name, title=title)
 
 
 def cmd_admit(args) -> int:
-    cfg = _load_mapping(args.config)
-    mut = _load_mutation(args.mutation)
-    gate = _build_gate(args)
-    d = gate.admit(cfg, mut)
-    _emit_single(args, d, suite_name="gateadapt.admit", title=f"GateAdapt: {d.artifact_id}")
+    with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
+        cfg = _load_mapping(args.config)
+        mut = _load_mutation(args.mutation)
+        gate = _build_gate(args)
+        d = gate.admit(cfg, mut)
+        _emit_single(
+            args, d, suite_name="gateadapt.admit", title=f"GateAdapt: {d.artifact_id}", out=out
+        )
     return _exit_code([d.verdict], args.abstain_ok)
 
 
 def cmd_compare(args) -> int:
-    d = compare_runs(
-        args.baseline,
-        args.candidate,
-        fmt=args.format,
-        scorer=args.scorer,
-        tasks=args.tasks,
-        scope=args.scope,
-        probe_base=args.probe_base,
-        probe_cand=args.probe_cand,
-        reserve_base=args.reserve_base,
-        reserve_cand=args.reserve_cand,
-        artifact_id=args.id,
-        kind=args.kind,
-        family=args.family,
-        mode=args.mode,
-        margin=args.margin,
-        guardrails=_build_guardrails(args),
-        alpha=args.alpha,
-        wealth=args.wealth,
-        looks=args.looks,
-        items_per_round=args.items_per_round,
-        min_n=args.min_n,
-        seed=args.seed,
-        ledger_path=args.ledger,
-        intersect=args.intersect,
-    )
-    _emit_single(args, d, suite_name="gateadapt.compare", title=f"GateAdapt: {d.artifact_id}")
+    with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
+        d = compare_runs(
+            args.baseline,
+            args.candidate,
+            fmt=args.format,
+            scorer=args.scorer,
+            tasks=args.tasks,
+            scope=args.scope,
+            probe_base=args.probe_base,
+            probe_cand=args.probe_cand,
+            reserve_base=args.reserve_base,
+            reserve_cand=args.reserve_cand,
+            artifact_id=args.id,
+            kind=args.kind,
+            family=args.family,
+            mode=args.mode,
+            margin=args.margin,
+            guardrails=_build_guardrails(args),
+            alpha=args.alpha,
+            wealth=args.wealth,
+            looks=args.looks,
+            items_per_round=args.items_per_round,
+            min_n=args.min_n,
+            seed=args.seed,
+            ledger_path=args.ledger,
+            intersect=args.intersect,
+        )
+        _emit_single(
+            args, d, suite_name="gateadapt.compare", title=f"GateAdapt: {d.artifact_id}", out=out
+        )
     return _exit_code([d.verdict], args.abstain_ok)
 
 
@@ -355,43 +383,59 @@ def _require_ledger(path: str | None) -> None:
 
 def cmd_audit(args) -> int:
     _require_ledger(args.ledger)
-    cfg = _load_mapping(args.config)
-    gate = _build_gate(args)
-    committed = gate.committed
-    if not committed:
-        if args.json:
-            print(format_json([], extra={"audit_report": {}}))
-        elif args.markdown:
-            print(format_markdown([], title="GateAdapt Audit"), end="")
-        else:
-            print("nothing committed in the ledger")
-        _write_report_files(args, [], suite_name="gateadapt.audit", title="GateAdapt Audit")
-        return 0
-    decisions = gate.audit(cfg)
-    exit_code = 1 if any(d.detail.get("status") == "revoked" for d in decisions) else 0
-    rep = gate.audit_report(cfg)
-    extra_lines: list[str] = []
-    if rep.get("n"):
-        extra_lines.append(
-            f"_Audit-deck read: diff `{rep['diff']:+.3f}` on {rep['n']} items (p={rep['p']:.4f})_"
-        )
-    if args.json:
-        print(format_json(decisions, extra={"audit_report": rep}))
-    elif args.markdown:
-        print(format_markdown(decisions, title="GateAdapt Audit", extra_lines=extra_lines), end="")
-    else:
-        print(f"re-auditing {len(committed)} committed mutation(s)")
-        for d in decisions:
-            status = d.detail.get("status", "")
-            print(
-                f"  {d.artifact_id}: {status} · diff {d.detail.get('diff', 0.0):+.3f} "
-                f"(n {d.detail.get('n', 0)})"
+    with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
+        cfg = _load_mapping(args.config)
+        gate = _build_gate(args)
+        committed = gate.committed
+        if not committed:
+            if args.json:
+                print(format_json([], extra={"audit_report": {}}), file=out)
+            elif args.markdown:
+                print(format_markdown([], title="GateAdapt Audit"), end="", file=out)
+            else:
+                print("nothing committed in the ledger")
+            _write_report_files(
+                args,
+                [],
+                suite_name="gateadapt.audit",
+                title="GateAdapt Audit",
+                json_extra={"audit_report": {}},
             )
+            return 0
+        decisions = gate.audit(cfg)
+        exit_code = 1 if any(d.detail.get("status") == "revoked" for d in decisions) else 0
+        rep = gate.audit_report(cfg)
+        extra_lines: list[str] = []
         if rep.get("n"):
-            print(f"  audit-deck read: diff {rep['diff']:+.3f} on {rep['n']} items (p {rep['p']:.4f})")
-    _write_report_files(
-        args, decisions, suite_name="gateadapt.audit", title="GateAdapt Audit", extra_lines=extra_lines
-    )
+            extra_lines.append(
+                f"_Audit-deck read: diff `{rep['diff']:+.3f}` on {rep['n']} items (p={rep['p']:.4f})_"
+            )
+        if args.json:
+            print(format_json(decisions, extra={"audit_report": rep}), file=out)
+        elif args.markdown:
+            print(
+                format_markdown(decisions, title="GateAdapt Audit", extra_lines=extra_lines),
+                end="",
+                file=out,
+            )
+        else:
+            print(f"re-auditing {len(committed)} committed mutation(s)")
+            for d in decisions:
+                status = d.detail.get("status", "")
+                print(
+                    f"  {d.artifact_id}: {status} · diff {d.detail.get('diff', 0.0):+.3f} "
+                    f"(n {d.detail.get('n', 0)})"
+                )
+            if rep.get("n"):
+                print(f"  audit-deck read: diff {rep['diff']:+.3f} on {rep['n']} items (p {rep['p']:.4f})")
+        _write_report_files(
+            args,
+            decisions,
+            suite_name="gateadapt.audit",
+            title="GateAdapt Audit",
+            extra_lines=extra_lines,
+            json_extra={"audit_report": rep},
+        )
     return exit_code
 
 
@@ -419,42 +463,45 @@ def cmd_sequence(args) -> int:
     """Admit a stream of mutations through ONE persistent gate, the
     lifecycle story: deferred artifacts wait, promotions and revocations
     happen as later commits change the committed set."""
-    cfg = _load_mapping(args.config)
-    gate = _build_gate(args)
-    ids: list[str] = []
-    decisions = []
-    # order is the experiment: a deferred artifact can only promote when its
-    # partner arrives later, so the paths run exactly as given
-    for path in args.mutations:
-        mut = _load_mutation(path)
-        d = gate.admit(cfg, mut)
-        decisions.append(d)
-        ids.append(mut.id)
-        if not args.json and not args.markdown:
-            print(f"{mut.id}:")
-            _print_verdict(d)
-    deferred_list = [{"id": m.id, "retries": r} for m, r in gate.deferred]
-    extra_lines: list[str] = []
-    if gate.deferred:
-        extra_lines.append(
-            "Deferred: " + ", ".join(f"`{m.id}` (retries {r})" for m, r in gate.deferred)
+    with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
+        cfg = _load_mapping(args.config)
+        gate = _build_gate(args)
+        ids: list[str] = []
+        decisions = []
+        # order is the experiment: a deferred artifact can only promote when its
+        # partner arrives later, so the paths run exactly as given
+        for path in args.mutations:
+            mut = _load_mutation(path)
+            d = gate.admit(cfg, mut)
+            decisions.append(d)
+            ids.append(mut.id)
+            if not args.json and not args.markdown:
+                print(f"{mut.id}:")
+                _print_verdict(d)
+        deferred_list = [{"id": m.id, "retries": r} for m, r in gate.deferred]
+        extra_lines: list[str] = []
+        if gate.deferred:
+            extra_lines.append(
+                "Deferred: " + ", ".join(f"`{m.id}` (retries {r})" for m, r in gate.deferred)
+            )
+        if args.json:
+            print(format_json(decisions, extra={"deferred": deferred_list}), file=out)
+        elif args.markdown:
+            print(
+                format_markdown(decisions, title="GateAdapt Sequence", extra_lines=extra_lines),
+                end="",
+                file=out,
+            )
+        elif gate.deferred:
+            print("deferred:", ", ".join(f"{m.id} (retries {r})" for m, r in gate.deferred))
+        _write_report_files(
+            args,
+            decisions,
+            suite_name="gateadapt.sequence",
+            title="GateAdapt Sequence",
+            extra_lines=extra_lines,
+            json_extra={"deferred": deferred_list},
         )
-    if args.json:
-        print(format_json(decisions, extra={"deferred": deferred_list}))
-    elif args.markdown:
-        print(
-            format_markdown(decisions, title="GateAdapt Sequence", extra_lines=extra_lines),
-            end="",
-        )
-    elif gate.deferred:
-        print("deferred:", ", ".join(f"{m.id} (retries {r})" for m, r in gate.deferred))
-    _write_report_files(
-        args,
-        decisions,
-        suite_name="gateadapt.sequence",
-        title="GateAdapt Sequence",
-        extra_lines=extra_lines,
-    )
     # the exit code reports where each artifact ended, not its first verdict:
     # a promoted abstain passed, a commit revoked later in the stream failed
     final = {
@@ -602,8 +649,9 @@ def _add_report_flags(p: argparse.ArgumentParser) -> None:
     fmt = p.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="machine-readable JSON verdict")
     fmt.add_argument("--markdown", action="store_true", help="Markdown report for PR comments/summaries")
-    p.add_argument("--junit", metavar="PATH", help="write JUnit XML report to PATH")
-    p.add_argument("--summary-file", metavar="PATH", help="write Markdown summary to PATH")
+    p.add_argument("--json-out", metavar="PATH", help="write JSON verdict to PATH (overwrites)")
+    p.add_argument("--junit", metavar="PATH", help="write JUnit XML report to PATH (overwrites)")
+    p.add_argument("--summary-file", metavar="PATH", help="write Markdown summary to PATH (overwrites)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -719,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name")
     p.add_argument("--code", action="append", metavar="PATH")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
+    _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_audit)
 

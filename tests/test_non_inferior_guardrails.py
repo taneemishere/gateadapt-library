@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import sys
 import xml.etree.ElementTree as ET
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from gateadapt import (
+    EvalScore,
     Gate,
     Guardrails,
     Mutation,
@@ -21,9 +23,11 @@ from gateadapt import (
     eval_pair,
     format_junit,
     format_markdown,
+    inferiority_p,
     load_eval_run,
     non_inferiority_needed,
     non_inferiority_p,
+    read_ledger,
 )
 from gateadapt.cli import main
 from gateadapt.errors import AgentError, InputError
@@ -55,9 +59,11 @@ def test_non_inferiority_ci_and_p_agree_exactly():
                 assert lo <= res.diff <= hi
                 for margin in margins:
                     p = non_inferiority_p(res, margin)
-                    # Guard exact boundary floating jitter within 1e-12
+                    pi = inferiority_p(res, margin)
                     if abs(p - alpha / 2) > 1e-9:
                         assert (lo > -margin) == (p < alpha / 2), (n, losses, alpha, margin, lo, p)
+                    if abs(pi - alpha / 2) > 1e-9:
+                        assert (hi < -margin) == (pi < alpha / 2), (n, losses, alpha, margin, hi, pi)
 
     # General binary & continuous panels
     rng = random.Random(19)
@@ -73,35 +79,63 @@ def test_non_inferiority_ci_and_p_agree_exactly():
             assert lo <= res.diff <= hi
             for margin in margins:
                 p = non_inferiority_p(res, margin)
+                pi = inferiority_p(res, margin)
                 if abs(p - alpha / 2) > 1e-9:
                     assert (lo > -margin) == (p < alpha / 2)
+                if abs(pi - alpha / 2) > 1e-9:
+                    assert (hi < -margin) == (pi < alpha / 2)
 
 
 def test_non_inferiority_null_calibration():
-    """Under H0 (true regression == -margin), false commits stay near or under
-    nominal one-sided alpha/2 = 0.025 on both 100%-baseline and noisy panels."""
-    rng = random.Random(42)
-    margin = 0.05
-    n = 100
-    trials = 600
+    """Exact multinomial enumeration at the null boundary P(win) - P(loss) = -margin:
+    false-commit probability stays strictly at or below nominal alpha/2 across
+    small and large decks, including the exact reviewer worst-case points."""
+    cases = [
+        (8, 0.02, 0.05, [0.0, 0.1, 0.3, 0.4, 0.49]),
+        (8, 0.02, 0.025, [0.0, 0.2, 0.4, 0.4459, 0.49]),
+        (48, 0.02, 0.05, [0.0, 0.05, 0.2, 0.4, 0.49]),
+        (48, 0.02, 0.025, [0.0, 0.05, 0.2, 0.445, 0.49]),
+        (240, 0.05, 0.05, [0.0, 0.02, 0.1, 0.3, 0.475]),
+    ]
+    for n, margin, alpha, pw_list in cases:
+        nom = alpha / 2.0
+        rej = []
+        for w in range(n + 1):
+            for l_cnt in range(n - w + 1):
+                if non_inferiority_p(
+                    eval_pair([], lambda x: (0.0, 0.0))
+                    if n == 0
+                    else _binary_result(w, l_cnt, n),
+                    margin,
+                ) < nom:
+                    rej.append((w, l_cnt))
+        lg_n = math.lgamma(n + 1)
+        for pw in pw_list:
+            pl = pw + margin
+            pt = max(0.0, 1.0 - pw - pl)
+            prob = 0.0
+            for w, l_cnt in rej:
+                t = n - w - l_cnt
+                if (w > 0 and pw == 0) or (l_cnt > 0 and pl == 0) or (t > 0 and pt == 0):
+                    continue
+                lp = lg_n - math.lgamma(w + 1) - math.lgamma(l_cnt + 1) - math.lgamma(t + 1)
+                if w > 0:
+                    lp += w * math.log(pw)
+                if l_cnt > 0:
+                    lp += l_cnt * math.log(pl)
+                if t > 0:
+                    lp += t * math.log(pt)
+                prob += math.exp(lp)
+            assert prob <= nom + 1e-9, (n, margin, alpha, pw, prob, nom)
 
-    # Monotone regression from 100% baseline: wins always 0, losses ~ Bin(n, margin)
-    fc_mono = 0
-    for _ in range(trials):
-        losses = sum(1 for _ in range(n) if rng.random() < margin)
-        res = _panel([(1.0, 0.0)] * losses + [(1.0, 1.0)] * (n - losses))
-        if res.non_inferiority_ci(0.95)[0] > -margin:
-            fc_mono += 1
-    assert fc_mono / trials <= 0.045, fc_mono
 
-    # Independent Bernoulli arms around 0.8 vs 0.75
-    fc_ind = 0
-    for _ in range(trials):
-        outcomes = [(float(rng.random() < 0.8), float(rng.random() < 0.75)) for _ in range(n)]
-        res = _panel(outcomes)
-        if res.non_inferiority_ci(0.95)[0] > -margin:
-            fc_ind += 1
-    assert fc_ind / trials <= 0.05, fc_ind
+def _binary_result(w: int, l_cnt: int, n: int):
+    from gateadapt.stats import PairedResult
+
+    diff = (w - l_cnt) / n
+    var = ((w + l_cnt) - n * diff * diff) / (n - 1) if n > 1 else 0.0
+    se = math.sqrt(max(var, 0.0) / n) if n > 1 else 0.0
+    return PairedResult(n=n, wins=w, losses=l_cnt, diff=diff, diff_se=se, per_item=[], binary=True)
 
 
 def test_non_inferiority_verdicts_and_cheaper_model_swap():
@@ -191,6 +225,18 @@ def test_non_inferiority_validation():
         Gate(run=lambda t, c: 0.5, dev=[Task(id="t0")], mode="non_inferior", margin=0.0)
     with pytest.raises(InputError, match="margin"):
         Gate(run=lambda t, c: 0.5, dev=[Task(id="t0")], mode="non_inferior", margin=1.0)
+    with pytest.raises(InputError, match="margin"):
+        Gate(run=lambda t, c: 0.5, dev=[Task(id="t0")], mode="non_inferior", margin="not-a-number")  # type: ignore[arg-type]
+
+
+def test_non_inferiority_reject_requires_evidence_beyond_margin():
+    """16 losses on 300 perfect-baseline tasks at margin 0.05 has CI straddling
+    -0.05 and must ABSTAIN rather than REJECT using the zero-difference p-value."""
+    base = {f"t{i}": 1.0 for i in range(300)}
+    cand = {f"t{i}": (0.0 if i < 16 else 1.0) for i in range(300)}
+    d = compare_runs(base, cand, mode="non_inferior", margin=0.05)
+    assert d.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d.detail["ci"][0] < -0.05 < d.detail["ci"][1]
 
 
 # ------------------------------------------------------- guardrails
@@ -254,15 +300,270 @@ def test_guardrails_cost_latency_and_zero_tolerance():
     assert d_probe_leak.detail["probe"]["reason"] == "guardrail_violation"
 
 
-def test_guardrail_refuses_missing_telemetry():
-    """A configured cost or latency guardrail must never pass silently when
-    the eval data carries no cost/latency telemetry."""
+def test_guardrail_refuses_missing_or_partial_telemetry_without_spending_alpha(tmp_path):
+    """Any missing, NaN, or negative cost/latency on either arm (dev, probe, or
+    reserve) raises InputError naming the task IDs and spends zero alpha."""
     base = {f"t{i}": 0.0 for i in range(20)}
     cand = {f"t{i}": 1.0 for i in range(20)}
-    with pytest.raises(InputError, match="no dev tasks reported cost_usd"):
+    with pytest.raises(InputError, match="cost_usd.*'t0'"):
         compare_runs(base, cand, guardrails=Guardrails(max_cost_usd=0.05))
-    with pytest.raises(InputError, match="no dev tasks reported latency_ms"):
+    with pytest.raises(InputError, match="latency_ms.*'t0'"):
         compare_runs(base, cand, guardrails=Guardrails(max_p95_latency_ms=500.0))
+
+    # Partial telemetry: 239 of 240 missing cost -> must error, never commit
+    base_p = {f"t{i}": {"score": 1.0, "cost_usd": 0.01} for i in range(240)}
+    cand_p = {
+        f"t{i}": ({"score": 1.0, "cost_usd": 0.005} if i == 0 else {"score": 1.0})
+        for i in range(240)
+    }
+    ledger = tmp_path / "ledger.jsonl"
+    for _ in range(4):
+        with pytest.raises(InputError, match="candidate missing valid cost_usd.*'t1'"):
+            compare_runs(
+                base_p,
+                cand_p,
+                mode="non_inferior",
+                margin=0.05,
+                family="fam",
+                ledger_path=ledger,
+                guardrails=Guardrails(max_cost_usd=0.05),
+            )
+    # Zero alpha spent across 4 invalid runs
+    assert read_ledger(ledger) == []
+
+    # NaN and negative values on EvalScore count as missing, naming the task ID
+    base_ok = {f"t{i}": EvalScore(id=f"t{i}", score=1.0, cost_usd=0.01) for i in range(12)}
+    cand_nan = {
+        f"t{i}": EvalScore(id=f"t{i}", score=1.0, cost_usd=float("nan") if i == 5 else 0.005)
+        for i in range(12)
+    }
+    with pytest.raises(InputError, match="'t5'"):
+        compare_runs(base_ok, cand_nan, guardrails=Guardrails(max_cost_usd=0.05))
+
+    cand_neg = {
+        f"t{i}": EvalScore(id=f"t{i}", score=1.0, cost_usd=-0.01 if i == 3 else 0.005)
+        for i in range(12)
+    }
+    with pytest.raises(InputError, match="'t3'"):
+        compare_runs(base_ok, cand_neg, guardrails=Guardrails(max_cost_usd=0.05))
+
+    # Missing telemetry on probe or reserve fails before measurement
+    probe_b = {f"p{i}": {"score": 1.0, "cost_usd": 0.01} for i in range(10)}
+    probe_c = {
+        f"p{i}": ({"score": 1.0} if i == 7 else {"score": 1.0, "cost_usd": 0.01})
+        for i in range(10)
+    }
+    with pytest.raises(InputError, match="probe.*'p7'"):
+        compare_runs(
+            base_ok,
+            base_ok,
+            probe_base=probe_b,
+            probe_cand=probe_c,
+            guardrails=Guardrails(max_cost_usd=0.05),
+        )
+
+    res_b = {f"r{i}": {"score": 1.0, "cost_usd": 0.01} for i in range(10)}
+    res_c = {
+        f"r{i}": ({"score": 1.0} if i == 4 else {"score": 1.0, "cost_usd": 0.01})
+        for i in range(10)
+    }
+    with pytest.raises(InputError, match="reserve.*'r4'"):
+        compare_runs(
+            base_ok,
+            base_ok,
+            reserve_base=res_b,
+            reserve_cand=res_c,
+            guardrails=Guardrails(max_cost_usd=0.05),
+        )
+
+    # Live Gate.admit refunds alpha on missing-telemetry InputError
+    live_ledger = tmp_path / "live.jsonl"
+    live_gate = Gate(
+        run=lambda t, c: 1.0,
+        dev=[Task(id=f"t{i}") for i in range(12)],
+        draws=1,
+        ledger_path=str(live_ledger),
+        guardrails=Guardrails(max_cost_usd=0.05),
+    )
+    mut = Mutation(id="m1", patch={"x": 1}, scope="all", family="f1")
+    for _ in range(4):
+        with pytest.raises(InputError, match="cost_usd"):
+            live_gate.admit({}, mut)
+    assert live_gate._pool(mut)._spent == pytest.approx(0.0)
+    assert live_gate._pool(mut).allocate() > 0.0
+
+
+def test_g3_conditional_promotion_enforces_guardrails():
+    """A deferred mutation whose joint run with a partner leaks PII or blows
+    the cost cap must NOT be promoted by G3."""
+    dev = [Task(id=f"d{i}") for i in range(16)]
+    probe = [Task(id=f"p{i}") for i in range(16)]
+
+    def run(task, cfg):
+        a = bool(cfg.get("first"))
+        b = bool(cfg.get("partner"))
+        if a and b:
+            return {"score": 1.0, "cost_usd": 2.00, "violations": ["pii_leak"]}
+        if b:
+            return {"score": 0.75, "cost_usd": 0.01}
+        if a:
+            return {"score": 0.0, "cost_usd": 0.01}
+        return {"score": 0.0, "cost_usd": 0.01}
+
+    gate = Gate(
+        run=run,
+        dev=dev,
+        probe=probe,
+        draws=1,
+        guardrails=Guardrails(max_cost_usd=0.10, zero_tolerance=("*",)),
+    )
+    m_first = Mutation(id="first", patch={"first": True}, scope="all")
+    m_partner = Mutation(id="partner", patch={"partner": True}, scope="all")
+
+    d1 = gate.admit({}, m_first)
+    assert d1.verdict == Verdict.ABSTAIN_WITH_RECORD
+    d2 = gate.admit({}, m_partner)
+    assert d2.verdict == Verdict.COMMIT
+    assert [m.id for m in gate.committed] == ["partner"]
+    blocked = [ev for ev in d2.detail.get("lifecycle", []) if ev["event"] == "promotion_blocked"]
+    assert blocked and blocked[0]["artifact_id"] == "first"
+
+
+def test_scope_correct_and_probe_enforce_numerical_guardrails():
+    """scope_correct must not narrow into an expensive subset, and fresh probe
+    runs must enforce cost/latency caps and preserve full breach details."""
+    # Pooled dev cost = (20*0.30 + 180*0.001)/200 = $0.0309 <= $0.05,
+    # but the winning tagged subset (20 tasks) costs $0.30 each -> must NOT scope_correct
+    tasks = [Task(id=f"t{i}", tags={"hot": i < 20}) for i in range(200)]
+    base = {f"t{i}": {"score": 0.5, "cost_usd": 0.001} for i in range(200)}
+    cand = {
+        f"t{i}": {
+            "score": 1.0 if i < 20 else 0.5,
+            "cost_usd": 0.30 if i < 20 else 0.001,
+        }
+        for i in range(200)
+    }
+    d_sc = compare_runs(
+        base, cand, tasks=tasks, guardrails=Guardrails(max_cost_usd=0.05)
+    )
+    assert d_sc.verdict != Verdict.SCOPE_CORRECT
+
+    # Clean dev + expensive/slow probe -> REJECT with full probe breach details
+    dev_b = {f"d{i}": {"score": 1.0, "cost_usd": 0.002, "latency_ms": 100.0} for i in range(200)}
+    dev_c = {f"d{i}": {"score": 1.0, "cost_usd": 0.002, "latency_ms": 100.0} for i in range(200)}
+    pr_b = {f"p{i}": {"score": 1.0, "cost_usd": 0.002, "latency_ms": 100.0} for i in range(20)}
+    pr_c = {f"p{i}": {"score": 1.0, "cost_usd": 1.000, "latency_ms": 5000.0} for i in range(20)}
+    d_pr = compare_runs(
+        dev_b,
+        dev_c,
+        probe_base=pr_b,
+        probe_cand=pr_c,
+        mode="non_inferior",
+        margin=0.02,
+        guardrails=Guardrails(max_cost_usd=0.003, max_p95_latency_ms=300.0),
+    )
+    assert d_pr.verdict == Verdict.REJECT
+    assert d_pr.detail["caught_by"] == "transfer_probe"
+    assert d_pr.detail["probe"]["reason"] == "guardrail_violation"
+    rules = {b["rule"] for b in d_pr.detail["probe"]["breaches"]}
+    assert rules == {"max_cost_usd", "max_p95_latency_ms"}
+    md = format_markdown(d_pr)
+    assert "**probe guardrail breach**" in md
+    xml_root = ET.fromstring(format_junit(d_pr))
+    assert "probe guardrail breach" in xml_root.find(".//failure").attrib["message"]
+
+
+def test_audit_uses_stored_ledger_policy_and_warns_on_legacy_fallback(tmp_path, capsys):
+    """Audit judges each committed artifact by the admission policy stored in
+    the ledger (NI commits stay kept while ci_lo >= -margin, revoke when
+    ci_lo < -margin or a guardrail breaks). Legacy ledger entries without a
+    stored policy fall back to Gate config with a stderr warning."""
+    ledger = tmp_path / "ni_audit.jsonl"
+    tasks = [Task(id=f"t{i}") for i in range(500)]
+    loss_count = 10
+    cost_now = 0.002
+
+    def run(t, cfg):
+        idx = int(t.id[1:])
+        if cfg.get("swap"):
+            return {"score": 0.0 if idx < loss_count else 1.0, "cost_usd": cost_now}
+        return {"score": 1.0, "cost_usd": 0.010}
+
+    mut = Mutation(id="swap", patch={"swap": True}, scope="all")
+    g_admit = Gate(
+        run=run,
+        dev=tasks,
+        draws=1,
+        ledger_path=str(ledger),
+        mode="non_inferior",
+        margin=0.05,
+        guardrails=Guardrails(max_cost_usd=0.01),
+    )
+    d = g_admit.admit({}, mut)
+    assert d.verdict == Verdict.COMMIT
+
+    # Reload with default superiority Gate: ledger's stored NI policy must win -> kept
+    g_audit1 = Gate(run=run, dev=tasks, draws=1, ledger_path=str(ledger))
+    a1 = g_audit1.audit({})
+    assert a1[0].detail["status"] == "kept"
+    assert a1[0].detail["mode"] == "non_inferior"
+    assert "policy_fallback" not in a1[0].detail
+
+    # Drift past NI margin (35 losses -> ci_lo < -0.05) -> revoked
+    loss_count = 35
+    g_audit2 = Gate(run=run, dev=tasks, draws=1, ledger_path=str(ledger))
+    a2 = g_audit2.audit({})
+    assert a2[0].detail["status"] == "revoked"
+    assert not g_audit2.committed
+
+    # Guardrail breach on audit revokes even when quality is fine
+    ledger_gr = tmp_path / "gr_audit.jsonl"
+    loss_count = 0
+    cost_now = 0.002
+    g_gr = Gate(
+        run=run,
+        dev=tasks[:50],
+        draws=1,
+        ledger_path=str(ledger_gr),
+        mode="non_inferior",
+        margin=0.10,
+        guardrails=Guardrails(max_cost_usd=0.01),
+    )
+    assert g_gr.admit({}, mut).verdict == Verdict.COMMIT
+    cost_now = 0.50
+    g_gr_re = Gate(run=run, dev=tasks[:50], draws=1, ledger_path=str(ledger_gr))
+    a_gr = g_gr_re.audit({})
+    assert a_gr[0].detail["status"] == "revoked"
+    assert a_gr[0].detail["caught_by"] == "guardrails"
+
+    # Legacy ledger entry with no "policy" field falls back to Gate config with a warning
+    legacy = tmp_path / "legacy.jsonl"
+    legacy.write_text(
+        json.dumps(
+            {
+                "event": "verdict",
+                "artifact": mut.to_dict(),
+                "verdict": "commit",
+                "detail": {},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loss_count = 10
+    cost_now = 0.002
+    g_leg = Gate(
+        run=run,
+        dev=tasks,
+        draws=1,
+        ledger_path=str(legacy),
+        mode="non_inferior",
+        margin=0.05,
+    )
+    a_leg = g_leg.audit({})
+    assert a_leg[0].detail["status"] == "kept"
+    assert a_leg[0].detail["policy_fallback"] is True
+    assert "no stored admission policy" in capsys.readouterr().err
 
 
 def test_telemetry_extraction_across_adapters_and_live_cache(tmp_path):

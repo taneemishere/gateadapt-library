@@ -418,6 +418,7 @@ to a warning unless `fail-on-abstain: "true"` is set:
 
 ```yaml
 permissions:
+  contents: read
   pull-requests: write
 
 jobs:
@@ -439,8 +440,10 @@ jobs:
 ### Machine outputs and parallel execution
 
 `admit`, `compare`, `sequence`, and `audit` all support `--json`,
-`--markdown`, `--junit PATH`, and `--summary-file PATH` (for example
-`--summary-file "$GITHUB_STEP_SUMMARY"`). On live runs (`admit`,
+`--json-out PATH`, `--markdown`, `--junit PATH`, and `--summary-file PATH`
+(each file flag overwrites its target path; use `--json` / `--markdown` on
+stdout safely even when your live runner prints diagnostics, since agent
+stdout is routed to stderr in machine modes). On live runs (`admit`,
 `sequence`, `audit`), pass `--workers N` to evaluate tasks concurrently
 across threads while keeping deterministic slot assignment and
 thread-safe caching and rate limiting.
@@ -452,7 +455,10 @@ abstain. The exit code is the gate. The recipe for a harness repo is to have you
 PR workflow render the proposed harness edit as a mutation YAML (`patch:`
 holds the diff's effective-config change) and then run the measurement.
 The repo's `.github/workflows/gateadapt.yml` dogfoods exactly this
-pattern on the toy agent. For a live workload it looks like this.
+pattern on the toy agent. Note that `--run` and `--cmd` execute repo code:
+always run them on `pull_request` (never `pull_request_target` with
+secrets or write credentials on an untrusted checkout). For a live
+workload it looks like this.
 
 ```yaml
 name: gate
@@ -479,9 +485,10 @@ jobs:
       - name: Measure the harness change
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           set +e
-          gateadapt admit mutations/${{ github.head_ref }}.yaml \
+          gateadapt admit "mutations/${HEAD_REF}.yaml" \
             --config harness/config.yaml \
             --tasks eval/dev.jsonl \
             --probe eval/probe.jsonl \

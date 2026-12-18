@@ -7,11 +7,19 @@ Designed for PR comments, ``$GITHUB_STEP_SUMMARY``, and CI test dashboards
 from __future__ import annotations
 
 import json
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from typing import Any
 
 from .models import Decision, Verdict
+
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _xml_safe(text: str) -> str:
+    """Replace XML 1.0-illegal control characters so ElementTree output is always well-formed."""
+    return _XML_INVALID_RE.sub("\ufffd", text)
 
 _VERDICT_LABELS = {
     Verdict.COMMIT: "COMMIT",
@@ -41,6 +49,9 @@ def _summary_line(d: Decision) -> str:
     gr = det.get("guardrails") or {}
     if gr.get("breaches"):
         return "guardrail breach: " + "; ".join(b["message"] for b in gr["breaches"])
+    probe_breaches = (det.get("probe") or {}).get("breaches")
+    if probe_breaches:
+        return "probe guardrail breach: " + "; ".join(b["message"] for b in probe_breaches)
     if "region_n" in det:
         parts = [f"diff {det['diff']:+.3f}", f"p={det['p']:.4f}"]
         if "ci" in det:
@@ -206,6 +217,10 @@ def format_markdown(
                     f"{prefix}transfer probe failed (`{pr['reason']}`: probe diff "
                     f"`{pr['diff']:+.3f}` on {pr['n']} items)"
                 )
+            for b in pr.get("breaches") or []:
+                details.append(
+                    f"{prefix}**probe guardrail breach** (`{b['rule']}`): {b['message']}"
+                )
         if det.get("mode") == "non_inferior":
             details.append(f"{prefix}non-inferiority mode (margin `-{det['margin']:g}`)")
         if "guardrails" in det:
@@ -283,17 +298,20 @@ def format_junit(
     root = ET.Element("testsuites")
     failures = 0
     skipped = 0
+    safe_suite = _xml_safe(suite_name)
     suite = ET.SubElement(
         root,
         "testsuite",
-        {"name": suite_name, "tests": str(len(items)), "failures": "0", "errors": "0", "skipped": "0"},
+        {"name": safe_suite, "tests": str(len(items)), "failures": "0", "errors": "0", "skipped": "0"},
     )
 
     for d in items:
         det = d.detail
         status = det.get("status")
-        tc = ET.SubElement(suite, "testcase", {"classname": suite_name, "name": d.artifact_id})
-        summary = _summary_line(d)
+        tc = ET.SubElement(
+            suite, "testcase", {"classname": safe_suite, "name": _xml_safe(d.artifact_id)}
+        )
+        summary = _xml_safe(_summary_line(d))
 
         is_fail = status == "revoked" or (status is None and d.verdict == Verdict.REJECT)
         is_skip = status == "starved" or (
@@ -311,7 +329,7 @@ def format_junit(
             ET.SubElement(tc, "skipped", {"type": stype, "message": summary})
 
         sysout = ET.SubElement(tc, "system-out")
-        sysout.text = f"verdict={_verdict_label(d)} | {summary}"
+        sysout.text = _xml_safe(f"verdict={_verdict_label(d)} | {summary}")
 
     suite.set("failures", str(failures))
     suite.set("skipped", str(skipped))

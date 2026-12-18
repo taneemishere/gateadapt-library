@@ -114,25 +114,26 @@ class PairedResult:
         return min(lo, self.diff), max(hi, self.diff)
 
     def non_inferiority_ci(self, level: float = 0.95) -> tuple[float, float]:
-        """Two-sided interval at `level` whose lower endpoint inverts
-        `non_inferiority_p` at one-sided alpha/2 = (1 - level) / 2:
-        `lo > -margin` holds iff `non_inferiority_p(self, margin) < (1 - level) / 2`.
+        """Two-sided interval at `level` whose endpoints invert
+        `non_inferiority_p` and `inferiority_p` at one-sided alpha/2 = (1 - level) / 2:
+        `lo > -margin` holds iff `non_inferiority_p(self, margin) < (1 - level) / 2`,
+        and `hi < -margin` holds iff `inferiority_p(self, margin) < (1 - level) / 2`.
 
-        Pure-loss/tie binary panels (wins == 0, including identical 100%
-        models with diff_se == 0) use the exact binomial Clopper-Pearson
-        upper bound on the loss rate so small decks never borrow certainty;
-        general panels use the smoothed `robust_se` normal interval."""
+        Binary panels use the exact Clopper-Pearson bound when one discordant
+        side is empty and Tango's (1998) continuity-corrected constrained-null
+        score interval otherwise; continuous panels use the Student-t interval on
+        `robust_se` with `df = n - 1`."""
         if self.n == 0:
             return (-1.0, 1.0)
-        z = NormalDist().inv_cdf(0.5 + level / 2)
-        if self.binary and self.wins == 0:
-            lo = max(-1.0, -clopper_pearson(self.losses, self.n, level)[1])
-        else:
-            lo = max(-1.0, self.diff - z * self.robust_se)
-        if self.binary and self.losses == 0:
-            hi = min(1.0, clopper_pearson(self.wins, self.n, level)[1])
-        else:
-            hi = min(1.0, self.diff + z * self.robust_se)
+        if self.binary:
+            lo = _binary_ni_lower(self.wins, self.losses, self.n, level)
+            hi = -_binary_ni_lower(self.losses, self.wins, self.n, level)
+            return min(lo, self.diff), max(hi, self.diff)
+        if self.n == 1:
+            return (-1.0, 1.0)
+        t_crit = _t_inv(0.5 + level / 2, self.n - 1)
+        lo = max(-1.0, self.diff - t_crit * self.robust_se)
+        hi = min(1.0, self.diff + t_crit * self.robust_se)
         return min(lo, self.diff), max(hi, self.diff)
 
     @property
@@ -331,6 +332,133 @@ def below_target_p(measure: PairedResult, target: float) -> float:
     return 1 - NormalDist().cdf(z)
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1.0 / d
+    h = d
+    for m in range(1, 200):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-12:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _t_sf(t_val: float, df: int) -> float:
+    """One-sided upper tail P(T >= t_val) for Student-t with `df` degrees of freedom."""
+    if df <= 0:
+        return 1.0
+    if t_val == 0.0:
+        return 0.5
+    x = df / (df + t_val * t_val)
+    half_two_tail = 0.5 * _betainc(0.5 * df, 0.5, x)
+    return half_two_tail if t_val > 0 else 1.0 - half_two_tail
+
+
+def _t_inv(prob: float, df: int) -> float:
+    """Inverse CDF of Student-t(df) for prob in (0.5, 1.0)."""
+    lo, hi = 0.0, 1.0
+    while 1.0 - _t_sf(hi, df) < prob:
+        hi *= 2.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if 1.0 - _t_sf(mid, df) < prob:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _tango_z(wins: int, losses: int, n: int, theta: float) -> float:
+    """Tango (1998) constrained-null paired risk-difference score statistic for
+    H0: p_win - p_loss <= theta vs H1: p_win - p_loss > theta, with a full-unit
+    continuity correction (wins - losses steps by 2 when ties == 0)."""
+    if theta >= 0.0:
+        a = 2.0 * n
+        b = 2.0 * (n - wins) * theta - (wins + losses) * (1.0 - theta)
+        c = -losses * theta * (1.0 - theta)
+        disc = max(0.0, b * b - 4.0 * a * c)
+        q = max(0.0, min((1.0 - theta) / 2.0, (-b + math.sqrt(disc)) / (2.0 * a)))
+        var_i = 2.0 * q + theta * (1.0 - theta)
+    else:
+        d = -theta
+        a = 2.0 * n
+        b = 2.0 * (n - losses) * d - (wins + losses) * (1.0 - d)
+        c = -wins * d * (1.0 - d)
+        disc = max(0.0, b * b - 4.0 * a * c)
+        u = max(0.0, min((1.0 - d) / 2.0, (-b + math.sqrt(disc)) / (2.0 * a)))
+        var_i = 2.0 * u + d * (1.0 - d)
+    if var_i <= 0.0:
+        return 0.0
+    return ((wins - losses) - n * theta - 1.0) / math.sqrt(n * var_i)
+
+
+def _binary_ni_p(wins: int, losses: int, n: int, theta: float) -> float:
+    """One-sided p for H0: p_win - p_loss <= theta vs H1: p_win - p_loss > theta."""
+    if theta <= -1.0:
+        return 0.0
+    if theta >= 1.0:
+        return 1.0
+    if wins == 0 and theta < 0.0:
+        return max(0.0, 1.0 - _binom_tail_ge(losses + 1, n, -theta))
+    if wins == 0:
+        return 1.0
+    return 1.0 - NormalDist().cdf(_tango_z(wins, losses, n, theta))
+
+
+def _binary_ni_lower(wins: int, losses: int, n: int, level: float) -> float:
+    """Exact inversion of `_binary_ni_p`: largest theta in [-1, 1] such that
+    `_binary_ni_p(wins, losses, n, theta) < (1 - level) / 2`."""
+    if wins == 0:
+        return max(-1.0, -clopper_pearson(losses, n, level)[1])
+    z_crit = NormalDist().inv_cdf(0.5 + level / 2.0)
+    if _tango_z(wins, losses, n, -1.0 + 1e-12) <= z_crit:
+        return -1.0
+    lo, hi = -1.0 + 1e-12, (wins - losses) / n
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _tango_z(wins, losses, n, mid) > z_crit:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 def non_inferiority_p(measure: PairedResult, margin: float) -> float:
     """One-sided p for H0 `true diff <= -margin` against `true diff > -margin`.
     Small (< alpha / 2) certifies non-inferiority at two-sided level 1 - alpha
@@ -339,10 +467,27 @@ def non_inferiority_p(measure: PairedResult, margin: float) -> float:
         return 1.0
     if margin >= 1.0:
         return 0.0
-    if measure.binary and measure.wins == 0:
-        return max(0.0, 1.0 - _binom_tail_ge(measure.losses + 1, measure.n, margin))
-    z = (measure.diff + margin) / measure.robust_se
-    return 1 - NormalDist().cdf(z)
+    if measure.binary:
+        return _binary_ni_p(measure.wins, measure.losses, measure.n, -margin)
+    if measure.n == 1:
+        return 1.0
+    return _t_sf((measure.diff + margin) / measure.robust_se, measure.n - 1)
+
+
+def inferiority_p(measure: PairedResult, margin: float) -> float:
+    """One-sided p for H0 `true diff >= -margin` against `true diff < -margin`.
+    Small (< alpha / 2) certifies regression beyond `-margin` at two-sided
+    level 1 - alpha and matches `measure.non_inferiority_ci(1 - alpha)[1] < -margin`
+    exactly."""
+    if measure.n == 0 or margin <= 0:
+        return 1.0
+    if margin >= 1.0:
+        return 1.0
+    if measure.binary:
+        return _binary_ni_p(measure.losses, measure.wins, measure.n, margin)
+    if measure.n == 1:
+        return 1.0
+    return _t_sf((-margin - measure.diff) / measure.robust_se, measure.n - 1)
 
 
 def non_inferiority_needed(

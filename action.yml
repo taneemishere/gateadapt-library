@@ -250,14 +250,16 @@ runs:
         GA_COMMENT_ID: ${{ inputs.comment-id }}
       run: |
         python3 - <<'PY'
-        import json, os, subprocess, sys, tempfile
+        import json, os, secrets, subprocess, sys, tempfile
         from pathlib import Path
 
         def env(name: str) -> str:
             return os.environ.get(name, "").strip()
 
         mode = env("GA_MODE") or "compare"
-        md_path = Path(tempfile.gettempdir()) / f"gateadapt-report-{env('GA_COMMENT_ID') or 'default'}.md"
+        run_tag = f"{os.getpid()}-{secrets.token_hex(6)}"
+        md_path = Path(tempfile.gettempdir()) / f"gateadapt-report-{run_tag}.md"
+        json_path = Path(tempfile.gettempdir()) / f"gateadapt-verdict-{run_tag}.json"
         argv = [sys.executable, "-m", "gateadapt", mode]
 
         if mode == "compare":
@@ -324,7 +326,7 @@ runs:
             if rule:
                 argv += ["--zero-tolerance", rule]
 
-        argv += ["--json", "--summary-file", str(md_path)]
+        argv += ["--json", "--json-out", str(json_path), "--summary-file", str(md_path)]
         if env("GA_JUNIT_PATH"):
             argv += ["--junit", env("GA_JUNIT_PATH")]
 
@@ -332,39 +334,59 @@ runs:
         if proc.stderr:
             sys.stderr.write(proc.stderr)
 
+        rc = proc.returncode
         verdict = "error"
         diff = ""
         p_val = ""
-        if proc.stdout.strip():
+        parse_error = ""
+        raw_json = ""
+        if json_path.is_file():
+            raw_json = json_path.read_text(encoding="utf-8").strip()
+        elif proc.stdout.strip():
+            raw_json = proc.stdout.strip()
+
+        if raw_json:
             try:
-                data = json.loads(proc.stdout)
-                verdict = str(data.get("verdict", "error"))
+                data = json.loads(raw_json)
+                if not isinstance(data, dict) or not data.get("verdict"):
+                    raise ValueError("missing 'verdict' field in GateAdapt JSON output")
+                verdict = str(data["verdict"])
                 det = data.get("detail") or {}
                 if "diff" in det:
                     diff = f"{det['diff']:+.4f}"
                 if "p" in det:
                     p_val = f"{det['p']:.4f}"
-            except ValueError:
-                pass
+            except ValueError as exc:
+                parse_error = f"could not parse GateAdapt decision JSON: {exc}"
+        elif rc in (0, 1, 3):
+            parse_error = "GateAdapt exited with a verdict code but produced no decision JSON"
 
-        if md_path.is_file():
-            md = md_path.read_text(encoding="utf-8")
-            print(md)
-            summary = env("GITHUB_STEP_SUMMARY")
-            if summary:
-                with open(summary, "a", encoding="utf-8") as fh:
-                    fh.write(md + "\n")
-        else:
+        if parse_error and rc in (0, 1, 3):
+            print(f"::error::{parse_error}", file=sys.stderr)
+            verdict = "error"
+            rc = 2
             md_path.write_text(
-                f"### GateAdapt Error (exit {proc.returncode})\n\n```\n{proc.stderr.strip()}\n```\n",
+                f"### GateAdapt Tooling Error\n\n{parse_error}\n\n```\n{proc.stderr.strip()}\n```\n",
                 encoding="utf-8",
             )
+        elif not md_path.is_file():
+            md_path.write_text(
+                f"### GateAdapt Error (exit {rc})\n\n```\n{proc.stderr.strip()}\n```\n",
+                encoding="utf-8",
+            )
+
+        md = md_path.read_text(encoding="utf-8")
+        print(md)
+        summary = env("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as fh:
+                fh.write(md + "\n")
 
         out_file = env("GITHUB_OUTPUT")
         if out_file:
             with open(out_file, "a", encoding="utf-8") as fh:
                 fh.write(f"verdict={verdict}\n")
-                fh.write(f"exit_code={proc.returncode}\n")
+                fh.write(f"exit_code={rc}\n")
                 fh.write(f"diff={diff}\n")
                 fh.write(f"p_value={p_val}\n")
                 fh.write(f"markdown_path={md_path}\n")
@@ -384,12 +406,21 @@ runs:
           const { owner, repo } = context.repo;
           const issue_number = context.payload.pull_request.number;
           try {
+            let botLogin = "github-actions[bot]";
+            try {
+              const me = await github.rest.users.getAuthenticated();
+              if (me && me.data && me.data.login) botLogin = me.data.login;
+            } catch (_) {
+              // Installation tokens (default GITHUB_TOKEN) cannot call /user
+            }
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
             });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = comments.find(
+              (c) => c.body && c.body.includes(marker) && c.user && c.user.login === botLogin
+            );
             if (existing) {
               await github.rest.issues.updateComment({
                 owner,

@@ -306,3 +306,107 @@ def test_github_action_yaml_and_runner_script(tmp_path):
     assert Path(out_kv["markdown_path"]).is_file()
     assert "**COMMIT**" in gh_sum.read_text(encoding="utf-8")
     assert ET.fromstring(junit_out.read_text(encoding="utf-8")).find("testsuite").attrib["failures"] == "0"
+
+    # Second run with same comment-id but missing mutation must NOT reuse the
+    # previous COMMIT report and MUST write the error report to GITHUB_STEP_SUMMARY
+    gh_out2 = tmp_path / "gh_out2.txt"
+    gh_sum2 = tmp_path / "gh_sum2.md"
+    env2 = dict(
+        os.environ,
+        GA_MODE="admit",
+        GA_MUTATION=str(tmp_path / "missing.yaml"),
+        GA_CONFIG=str(EX / "config.yaml"),
+        GA_TASKS=str(EX / "tasks_dev.jsonl"),
+        GA_RUN=f"{EX / 'toy_agent.py'}:run",
+        GA_COMMENT_ID="test-cid",
+        GITHUB_OUTPUT=str(gh_out2),
+        GITHUB_STEP_SUMMARY=str(gh_sum2),
+    )
+    env2["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env2.get("PYTHONPATH", "")
+    proc2 = subprocess.run([sys.executable, "-c", py_code], env=env2, capture_output=True, text=True, encoding="utf-8")
+    assert proc2.returncode == 0, proc2.stderr
+    out_kv2 = dict(line.split("=", 1) for line in gh_out2.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert out_kv2["verdict"] == "error"
+    assert out_kv2["exit_code"] == "2"
+    assert out_kv2["markdown_path"] != out_kv["markdown_path"]
+    sum2_text = gh_sum2.read_text(encoding="utf-8")
+    assert "GateAdapt Error" in sum2_text
+    assert "**COMMIT**" not in sum2_text
+
+
+def test_noisy_agent_stdout_does_not_corrupt_json_or_action(tmp_path, capsys):
+    """A live Python runner that prints progress to stdout must not corrupt
+    --json, --json-out, or the GitHub Action verdict parsing."""
+    noisy = tmp_path / "noisy_agent.py"
+    noisy.write_text(
+        "def run(task, cfg):\n"
+        "    print('toy runner progress', task.id)\n"
+        "    return 1.0 if cfg.get('always_answer') else 0.0\n",
+        encoding="utf-8",
+    )
+    json_out = tmp_path / "out.json"
+    rc = main([
+        "admit", str(EX / "mutations/always_answer.yaml"),
+        "--config", str(EX / "config.yaml"),
+        "--tasks", str(EX / "tasks_dev.jsonl"),
+        "--run", f"{noisy}:run",
+        "--draws", "1", "--workers", "4",
+        "--json", "--json-out", str(json_out),
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["verdict"] == "commit"
+    assert "toy runner progress" in captured.err
+    assert json.loads(json_out.read_text(encoding="utf-8"))["verdict"] == "commit"
+
+
+def test_parallel_worker_error_flushes_completed_in_flight_episodes(tmp_path):
+    """When one worker raises early under --workers > 1, completed episodes
+    from in-flight peer workers must be flushed to the cache on disk."""
+    from gateadapt.cache import EpisodeCache
+    from gateadapt.errors import AgentError
+
+    cache_file = tmp_path / "ep.json"
+    tasks = [Task(id=f"t{i}") for i in range(12)]
+    calls = 0
+    lock = threading.Lock()
+
+    def flaky_run(task, cfg):
+        nonlocal calls
+        with lock:
+            calls += 1
+        if task.id == "t0":
+            raise RuntimeError("early boom")
+        time.sleep(0.05)
+        return 1.0
+
+    g = Gate(
+        run=flaky_run,
+        dev=tasks,
+        draws=1,
+        workers=4,
+        cache_path=str(cache_file),
+        name="flaky",
+    )
+    with pytest.raises(AgentError, match="early boom"):
+        g.admit({}, Mutation(id="m", patch={"x": 1}, scope="all"))
+
+    reopened = EpisodeCache(str(cache_file))
+    assert len(reopened._data) >= 2, f"expected peer episodes flushed, got {len(reopened._data)}"
+
+
+def test_junit_sanitizes_xml_invalid_control_chars():
+    """Artifact IDs or messages containing XML 1.0-illegal control characters
+    (e.g. U+000B) must still produce well-formed JUnit XML."""
+    from gateadapt import Decision
+
+    d = Decision(
+        artifact_id="art\x0bwith\x00ctrl",
+        verdict=Verdict.COMMIT,
+        detail={"region_n": 10, "dev_n": 10, "diff": 0.5, "p": 0.01, "wins": 5, "losses": 0},
+    )
+    xml_str = format_junit(d, suite_name="suite\x0bname")
+    root = ET.fromstring(xml_str)
+    tc = root.find(".//testcase")
+    assert tc is not None and "\x0b" not in tc.attrib["name"] and "\x00" not in tc.attrib["name"]

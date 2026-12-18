@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -37,7 +39,7 @@ from typing import Any
 from .decks import load_tasks
 from .errors import AgentError, InputError
 from .gate import Gate
-from .guardrails import Guardrails, normalize_telemetry
+from .guardrails import Guardrails, normalize_telemetry, validate_telemetry_completeness
 from .models import Decision, Mutation, Task
 
 SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf")
@@ -166,16 +168,34 @@ def _coerce_csv_tag(raw: str) -> Any:
     return s
 
 
+_HARBOR_HASH_RE = re.compile(r"^[A-Za-z0-9]{6,12}$")
+
+
 def _strip_harbor_trial_suffix(name: str) -> str:
-    """Harbor trial dirs are `<task_name>__<short_hash>`; strip the suffix so
-    baseline and candidate runs pair on the task name."""
+    """Harbor trial dirs are `<task_name>__<short_hash>`; strip only genuine
+    short alphanumeric trial hashes so task names containing `__` (like
+    `suite__task_a`) are preserved intact."""
     head, sep, tail = name.rpartition("__")
-    return head if sep and head and tail else name
+    if not (sep and head and tail):
+        return name
+    if _HARBOR_HASH_RE.match(tail) and (
+        any(c.isdigit() for c in tail)
+        or (any(c.isupper() for c in tail) and any(c.islower() for c in tail))
+    ):
+        return head
+    return name
+
+
+def _read_text(path: Path, encoding: str = "utf-8") -> str:
+    try:
+        return path.read_text(encoding=encoding)
+    except UnicodeDecodeError as e:
+        raise InputError(f"{path}: file is not valid UTF-8 ({e})") from e
 
 
 def _read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(_read_text(path))
     except ValueError as e:
         raise InputError(f"{path}: not valid JSON ({e})") from e
 
@@ -200,7 +220,7 @@ def detect_format(path: str | Path) -> str:
     if head == b"PK\x03\x04":
         return "inspect"
     if suf in (".jsonl", ".ndjson"):
-        for line in p.read_text(encoding="utf-8").splitlines():
+        for line in _read_text(p).splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -236,7 +256,7 @@ def detect_format(path: str | Path) -> str:
 
 
 def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
-    text = path.read_text(encoding="utf-8").strip()
+    text = _read_text(path).strip()
     if not text:
         return {}
     rows: list[tuple[str, Any]] = []
@@ -335,7 +355,7 @@ def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
 
 
 def _load_csv(path: Path, scorer: str | None) -> dict[str, EvalScore]:
-    with open(path, encoding="utf-8-sig", newline="") as fh:
+    with io.StringIO(_read_text(path, encoding="utf-8-sig"), newline="") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames:
             return {}
@@ -526,7 +546,7 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
 def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     rows: list[tuple[str, Any]] = []
     if path.suffix.lower() in (".jsonl", ".ndjson"):
-        for ln, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for ln, line in enumerate(_read_text(path).splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
@@ -597,13 +617,13 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             elif gr.get("score") is not None:
                 raw_score = gr["score"]
             elif row.get("success") is not None:
-                raw_score = bool(row["success"])
+                raw_score = row["success"]
             elif row.get("pass") is not None:
-                raw_score = bool(row["pass"])
+                raw_score = row["pass"]
             else:
                 raise InputError(f"{where}: task {tid!r} has no score or pass/success field")
 
-        score = _coerce_score(raw_score, f"{where} (task {tid!r})")
+        score = _coerce_score(raw_score, f"{where} (task {tid!r})", allow_bool_strings=True)
         tags: dict[str, Any] = {}
         tags.update(_scalar_tags(row.get("vars")))
         tags.update(_scalar_tags(row.get("metadata")))
@@ -707,12 +727,12 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
                 raise InputError(
                     f"{vdir / 'reward.txt'}: plain reward.txt has no named metric {scorer!r}"
                 )
-            txt = (vdir / "reward.txt").read_text(encoding="utf-8").strip()
+            txt = _read_text(vdir / "reward.txt").strip()
             if not txt:
                 raise InputError(f"{vdir / 'reward.txt'}: empty reward file")
             score = _coerce_score(txt, str(vdir / "reward.txt"))
         elif score is None and (vdir / "ctrf.json").is_file():
-            tests = _load_ctrf(vdir / "ctrf.json")
+            tests = _load_ctrf(vdir / "ctrf.json", scorer=scorer)
             if not tests:
                 raise InputError(f"{vdir / 'ctrf.json'}: no executed tests")
             score = sum(t.score for t in tests.values()) / len(tests)
@@ -757,6 +777,7 @@ def _load_harbor_summary(path: Path, scorer: str | None) -> dict[str, EvalScore]
         raise InputError(f"{path}: not a Harbor job result.json (missing stats.evals)")
 
     by_id: dict[str, list[float]] = {}
+    seen_eval: dict[str, str] = {}
     for eval_name, block in evals.items():
         rstats = block.get("reward_stats") if isinstance(block, Mapping) else None
         if not isinstance(rstats, Mapping) or not rstats:
@@ -778,13 +799,22 @@ def _load_harbor_summary(path: Path, scorer: str | None) -> dict[str, EvalScore]
             )
         if not isinstance(bucket_map, Mapping):
             raise InputError(f"{path}: malformed reward_stats buckets")
+        block_ids: set[str] = set()
         for score_str, trials in bucket_map.items():
             val = _coerce_score(score_str, f"{path} (reward_stats)")
             if not isinstance(trials, list):
                 raise InputError(f"{path}: reward_stats[{score_str!r}] must be a list of trial names")
             for trial_name in trials:
                 tid = _strip_harbor_trial_suffix(str(trial_name))
+                if tid in seen_eval and seen_eval[tid] != eval_name:
+                    raise InputError(
+                        f"{path}: task {tid!r} appears in multiple stats.evals blocks "
+                        f"({seen_eval[tid]!r} and {eval_name!r}); export one eval per file"
+                    )
+                block_ids.add(tid)
                 by_id.setdefault(tid, []).append(val)
+        for tid in block_ids:
+            seen_eval[tid] = str(eval_name)
 
     return {tid: EvalScore(id=tid, score=sum(vals) / len(vals)) for tid, vals in by_id.items()}
 
@@ -795,7 +825,9 @@ def _load_harbor(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     return _load_harbor_summary(path, scorer)
 
 
-def _load_ctrf(path: Path) -> dict[str, EvalScore]:
+def _load_ctrf(path: Path, scorer: str | None = None) -> dict[str, EvalScore]:
+    if scorer is not None:
+        raise InputError(f"{path}: CTRF format does not support --scorer ({scorer!r})")
     raw = _read_json(path)
     tests = (raw.get("results") or {}).get("tests") if isinstance(raw, Mapping) else None
     if not isinstance(tests, list):
@@ -871,7 +903,7 @@ def load_eval_run(
     if resolved == "harbor":
         return _load_harbor(p, scorer)
     if resolved == "ctrf":
-        return _load_ctrf(p)
+        return _load_ctrf(p, scorer=scorer)
     raise InputError(f"unsupported format {resolved!r}")
 
 
@@ -1020,19 +1052,21 @@ def compare_runs(
     )
 
     probe_tasks: list[Task] | None = None
+    probe_meta: dict[str, int] | None = None
     if probe_base is not None and probe_cand is not None:
         pb = _normalize_run_input(probe_base, fmt, scorer, "probe baseline")
         pc = _normalize_run_input(probe_cand, fmt, scorer, "probe candidate")
-        probe_tasks, probe_scores, _ = _pair_deck(
+        probe_tasks, probe_scores, probe_meta = _pair_deck(
             pb, pc, tag_map, label="probe", intersect=intersect
         )
         score_table.update(probe_scores)
 
     reserve_tasks: list[Task] | None = None
+    reserve_meta: dict[str, int] | None = None
     if reserve_base is not None and reserve_cand is not None:
         rb = _normalize_run_input(reserve_base, fmt, scorer, "reserve baseline")
         rc = _normalize_run_input(reserve_cand, fmt, scorer, "reserve candidate")
-        reserve_tasks, reserve_scores, _ = _pair_deck(
+        reserve_tasks, reserve_scores, reserve_meta = _pair_deck(
             rb, rc, tag_map, label="reserve", intersect=intersect
         )
         score_table.update(reserve_scores)
@@ -1053,6 +1087,31 @@ def compare_runs(
         scope=scope,
         family=family,
     )
+
+    if guardrails is not None and guardrails.active:
+        def _ev_meta(ev: EvalScore) -> dict[str, Any]:
+            m: dict[str, Any] = {}
+            if ev.cost_usd is not None:
+                m["cost_usd"] = ev.cost_usd
+            if ev.latency_ms is not None:
+                m["latency_ms"] = ev.latency_ms
+            if ev.violations:
+                m["violations"] = list(ev.violations)
+            return m
+
+        for stage_name, stage_tasks in (
+            ("dev", dev_tasks),
+            ("probe", probe_tasks),
+            ("reserve", reserve_tasks),
+        ):
+            if not stage_tasks:
+                continue
+            in_scope = [t for t in stage_tasks if mut.fires(t)]
+            stage_pairs = [
+                (t.id, _ev_meta(score_table[t.id][0]), _ev_meta(score_table[t.id][1]))
+                for t in in_scope
+            ]
+            validate_telemetry_completeness(guardrails, stage_pairs, stage=stage_name)
 
     gate = Gate(
         run=offline_run,
@@ -1079,8 +1138,16 @@ def compare_runs(
     gate.deferred = []
 
     decision = gate.admit({}, mut)
-    if intersect and (dev_meta["only_base"] or dev_meta["only_cand"]):
-        decision.detail["pairing"] = dev_meta
+    if intersect:
+        probe_dropped = bool(probe_meta and (probe_meta["only_base"] or probe_meta["only_cand"]))
+        res_dropped = bool(reserve_meta and (reserve_meta["only_base"] or reserve_meta["only_cand"]))
+        if dev_meta["only_base"] or dev_meta["only_cand"] or probe_dropped or res_dropped:
+            pairing: dict[str, Any] = dict(dev_meta)
+            if probe_dropped:
+                pairing["probe"] = probe_meta
+            if res_dropped:
+                pairing["reserve"] = reserve_meta
+            decision.detail["pairing"] = pairing
     return decision
 
 
@@ -1153,7 +1220,10 @@ def command_run(
     output raises ``AgentError`` (CLI exit 4), never masquerading as REJECT.
     """
     if isinstance(cmd, str):
-        raw_argv = shlex.split(cmd, posix=(os.name != "nt"))
+        try:
+            raw_argv = shlex.split(cmd, posix=(os.name != "nt"))
+        except ValueError as e:
+            raise InputError(f"invalid --cmd syntax: {e}") from e
         argv = [
             a[1:-1] if os.name == "nt" and len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'" else a
             for a in raw_argv

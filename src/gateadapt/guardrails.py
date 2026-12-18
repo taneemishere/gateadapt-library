@@ -81,6 +81,100 @@ class Guardrails:
             )
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_cost_usd": self.max_cost_usd,
+            "max_p95_latency_ms": self.max_p95_latency_ms,
+            "max_cost_increase_pct": self.max_cost_increase_pct,
+            "max_latency_increase_pct": self.max_latency_increase_pct,
+            "zero_tolerance": list(self.zero_tolerance),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> Guardrails | None:
+        if not data:
+            return None
+        g = cls(
+            max_cost_usd=data.get("max_cost_usd"),
+            max_p95_latency_ms=data.get("max_p95_latency_ms"),
+            max_cost_increase_pct=data.get("max_cost_increase_pct"),
+            max_latency_increase_pct=data.get("max_latency_increase_pct"),
+            zero_tolerance=tuple(data.get("zero_tolerance") or ()),
+        )
+        return g if g.active else None
+
+
+def _valid_nonneg(val: Any) -> float | None:
+    """Return finite non-negative float or None (missing / NaN / inf / negative)."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
+def _fmt_task_ids(tids: Sequence[str], limit: int = 5) -> str:
+    shown = ", ".join(repr(t) for t in tids[:limit])
+    if len(tids) > limit:
+        return f"{shown} (+{len(tids) - limit} more)"
+    return shown
+
+
+def validate_telemetry_completeness(
+    policy: Guardrails | None,
+    pairs: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]],
+    *,
+    stage: str = "dev",
+) -> None:
+    """Require 100% valid finite non-negative telemetry on both arms for every
+    applicable task whenever a cost or latency guardrail is configured.
+    NaN, inf, and negative values count as missing."""
+    if policy is None or not pairs:
+        return
+    need_cost = (
+        policy.max_cost_usd is not None or policy.max_cost_increase_pct is not None
+    )
+    need_lat = (
+        policy.max_p95_latency_ms is not None or policy.max_latency_increase_pct is not None
+    )
+    if not (need_cost or need_lat):
+        return
+
+    problems: list[str] = []
+    n = len(pairs)
+    if need_cost:
+        miss_base = [tid for tid, b, _ in pairs if _valid_nonneg(b.get("cost_usd")) is None]
+        miss_cand = [tid for tid, _, c in pairs if _valid_nonneg(c.get("cost_usd")) is None]
+        if miss_base:
+            problems.append(
+                f"baseline missing valid cost_usd on {len(miss_base)}/{n} {stage} task(s): "
+                f"{_fmt_task_ids(miss_base)}"
+            )
+        if miss_cand:
+            problems.append(
+                f"candidate missing valid cost_usd on {len(miss_cand)}/{n} {stage} task(s): "
+                f"{_fmt_task_ids(miss_cand)}"
+            )
+    if need_lat:
+        miss_base = [tid for tid, b, _ in pairs if _valid_nonneg(b.get("latency_ms")) is None]
+        miss_cand = [tid for tid, _, c in pairs if _valid_nonneg(c.get("latency_ms")) is None]
+        if miss_base:
+            problems.append(
+                f"baseline missing valid latency_ms on {len(miss_base)}/{n} {stage} task(s): "
+                f"{_fmt_task_ids(miss_base)}"
+            )
+        if miss_cand:
+            problems.append(
+                f"candidate missing valid latency_ms on {len(miss_cand)}/{n} {stage} task(s): "
+                f"{_fmt_task_ids(miss_cand)}"
+            )
+    if problems:
+        raise InputError("incomplete guardrail telemetry: " + "; ".join(problems))
+
 
 def normalize_telemetry(
     obj: Mapping[str, Any],
@@ -170,6 +264,8 @@ def evaluate_guardrails(
     cost or latency guardrail is configured but no task supplied that metric
     (a guardrail must never pass silently on missing telemetry).
     """
+    validate_telemetry_completeness(policy, pairs, stage=stage)
+
     cand_costs: list[float] = []
     paired_costs: list[tuple[float, float]] = []
     cand_lats: list[float] = []
@@ -178,18 +274,18 @@ def evaluate_guardrails(
     base_viols: dict[str, int] = {}
 
     for tid, bmeta, cmeta in pairs:
-        bc = bmeta.get("cost_usd")
-        cc = cmeta.get("cost_usd")
+        bc = _valid_nonneg(bmeta.get("cost_usd"))
+        cc = _valid_nonneg(cmeta.get("cost_usd"))
         if cc is not None:
-            cand_costs.append(float(cc))
+            cand_costs.append(cc)
             if bc is not None:
-                paired_costs.append((float(bc), float(cc)))
-        bl = bmeta.get("latency_ms")
-        cl = cmeta.get("latency_ms")
+                paired_costs.append((bc, cc))
+        bl = _valid_nonneg(bmeta.get("latency_ms"))
+        cl = _valid_nonneg(cmeta.get("latency_ms"))
         if cl is not None:
-            cand_lats.append(float(cl))
+            cand_lats.append(cl)
             if bl is not None:
-                paired_lats.append((float(bl), float(cl)))
+                paired_lats.append((bl, cl))
         for v in cmeta.get("violations") or ():
             cand_viols.setdefault(str(v), []).append(tid)
         for v in bmeta.get("violations") or ():
@@ -204,25 +300,23 @@ def evaluate_guardrails(
     if cand_costs:
         c_mean = sum(cand_costs) / len(cand_costs)
         cinfo: dict[str, Any] = {"cand_mean": c_mean, "n": len(cand_costs)}
-        if paired_costs:
+        if paired_costs and len(paired_costs) == len(cand_costs):
             b_mean = sum(b for b, _ in paired_costs) / len(paired_costs)
-            pc_mean = sum(c for _, c in paired_costs) / len(paired_costs)
             cinfo["base_mean"] = b_mean
-            cinfo["delta"] = pc_mean - b_mean
+            cinfo["delta"] = c_mean - b_mean
             if b_mean > 0:
-                cinfo["pct_change"] = ((pc_mean - b_mean) / b_mean) * 100.0
+                cinfo["pct_change"] = ((c_mean - b_mean) / b_mean) * 100.0
         metrics["cost_usd"] = cinfo
 
     if cand_lats:
         c_p95 = p95(cand_lats)
         linfo: dict[str, Any] = {"cand_p95": c_p95, "n": len(cand_lats)}
-        if paired_lats:
+        if paired_lats and len(paired_lats) == len(cand_lats):
             b_p95 = p95([b for b, _ in paired_lats])
-            pc_p95 = p95([c for _, c in paired_lats])
             linfo["base_p95"] = b_p95
-            linfo["delta"] = pc_p95 - b_p95
+            linfo["delta"] = c_p95 - b_p95
             if b_p95 > 0:
-                linfo["pct_change"] = ((pc_p95 - b_p95) / b_p95) * 100.0
+                linfo["pct_change"] = ((c_p95 - b_p95) / b_p95) * 100.0
         metrics["p95_latency_ms"] = linfo
 
     if cand_viols or base_viols:
@@ -235,10 +329,6 @@ def evaluate_guardrails(
     breaches: list[dict[str, Any]] = []
     if active and policy is not None and pairs:
         if policy.max_cost_usd is not None:
-            if not cand_costs:
-                raise InputError(
-                    f"cost guardrail (--max-cost) configured, but no {stage} tasks reported cost_usd"
-                )
             c_mean = metrics["cost_usd"]["cand_mean"]
             if c_mean > policy.max_cost_usd + 1e-12:
                 breaches.append(
@@ -251,10 +341,6 @@ def evaluate_guardrails(
                 )
 
         if policy.max_cost_increase_pct is not None:
-            if not paired_costs:
-                raise InputError(
-                    f"cost increase guardrail configured, but no paired {stage} tasks reported cost_usd"
-                )
             b_mean = sum(b for b, _ in paired_costs) / len(paired_costs)
             c_mean = sum(c for _, c in paired_costs) / len(paired_costs)
             limit_val = b_mean * (1.0 + policy.max_cost_increase_pct / 100.0)
@@ -275,11 +361,6 @@ def evaluate_guardrails(
                 )
 
         if policy.max_p95_latency_ms is not None:
-            if not cand_lats:
-                raise InputError(
-                    f"latency guardrail (--max-p95-latency-ms) configured, "
-                    f"but no {stage} tasks reported latency_ms"
-                )
             c_p95 = metrics["p95_latency_ms"]["cand_p95"]
             if c_p95 > policy.max_p95_latency_ms + 1e-12:
                 breaches.append(
@@ -292,11 +373,6 @@ def evaluate_guardrails(
                 )
 
         if policy.max_latency_increase_pct is not None:
-            if not paired_lats:
-                raise InputError(
-                    f"latency increase guardrail configured, "
-                    f"but no paired {stage} tasks reported latency_ms"
-                )
             b_p95 = p95([b for b, _ in paired_lats])
             c_p95 = p95([c for _, c in paired_lats])
             limit_val = b_p95 * (1.0 + policy.max_latency_increase_pct / 100.0)

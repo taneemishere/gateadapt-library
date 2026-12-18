@@ -287,7 +287,7 @@ def test_harbor_job_dir_and_summary_and_ctrf(tmp_path):
                     "evals": {
                         "demo": {
                             "reward_stats": {
-                                "reward": {"1.0": ["t1__aaa"], "0.0": ["t2__bbb"]},
+                                "reward": {"1.0": ["t1__a1b2c3d"], "0.0": ["t2__e4f5g6h"]},
                             }
                         }
                     }
@@ -629,6 +629,113 @@ def test_cli_cmd_runner_admit_cache_and_errors(tmp_path, capsys, monkeypatch):
         ])
     assert exc.value.code == 2
 
+    # Unclosed quote in --cmd exits 2 (InputError), never 1 (reject)
+    rc_quote = main([
+        "admit",
+        str(EX / "mutations/always_answer.yaml"),
+        "--config", str(EX / "config.yaml"),
+        "--tasks", str(EX / "tasks_dev.jsonl"),
+        "--cmd", 'python "unclosed',
+    ])
+    assert rc_quote == 2
+    assert "invalid --cmd syntax" in capsys.readouterr().err
+
+
+def test_adapter_edge_cases_utf8_promptfoo_harbor_ctrf_intersect(tmp_path, capsys):
+    """Regression pins for Phase 3 adapter fixes:
+    - non-UTF-8 JSONL/CSV/JSON exit 2 (InputError), never 1
+    - promptfoo string 'false' scores 0.0, not 1.0
+    - Harbor preserves __ task names and refuses multi-eval task overlap
+    - CTRF rejects --scorer with InputError
+    - --intersect records dropped probe/reserve counts in detail['pairing']
+    """
+    # 1. Non-UTF-8 files raise InputError (CLI exit 2)
+    bad_jl = tmp_path / "bad.jsonl"
+    bad_jl.write_bytes(b"\xff\xfe\x80\x81\n")
+    with pytest.raises(InputError, match="not valid UTF-8"):
+        load_eval_run(bad_jl)
+    assert main(["compare", str(bad_jl), str(bad_jl)]) == 2
+    assert "not valid UTF-8" in capsys.readouterr().err
+
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_bytes(b"id,score\nt1,\xff\xfe\n")
+    with pytest.raises(InputError, match="not valid UTF-8"):
+        load_eval_run(bad_csv)
+
+    # 2. promptfoo string "false" / "true"
+    pf = _write_promptfoo_json(
+        tmp_path / "pf_str.json",
+        [
+            {"testIdx": 0, "success": "false"},
+            {"testIdx": 1, "pass": "false"},
+            {"testIdx": 2, "success": "true"},
+        ],
+    )
+    got_pf = load_eval_run(pf)
+    assert got_pf["test-0"].score == 0.0
+    assert got_pf["test-1"].score == 0.0
+    assert got_pf["test-2"].score == 1.0
+
+    # 3. Harbor __ task names preserved; genuine trial hashes still stripped
+    harbor_sum = tmp_path / "result.json"
+    harbor_sum.write_text(
+        json.dumps(
+            {
+                "stats": {
+                    "evals": {
+                        "ev1": {
+                            "reward_stats": {
+                                "reward": {
+                                    "1.0": ["suite__task_a", "suite__task_b", "plain__AbC123"],
+                                    "0.0": ["suite__task_c"],
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    got_h = load_eval_run(harbor_sum)
+    assert set(got_h) == {"suite__task_a", "suite__task_b", "suite__task_c", "plain"}
+
+    # Harbor multi-eval overlap refused instead of silently averaged
+    harbor_dup = tmp_path / "dup_result.json"
+    harbor_dup.write_text(
+        json.dumps(
+            {
+                "stats": {
+                    "evals": {
+                        "ev1": {"reward_stats": {"reward": {"1.0": ["t1__AbC123"]}}},
+                        "ev2": {"reward_stats": {"reward": {"0.0": ["t1__XyZ789"]}}},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="multiple stats.evals blocks"):
+        load_eval_run(harbor_dup)
+
+    # 4. CTRF rejects --scorer
+    ctrf = tmp_path / "ctrf.json"
+    ctrf.write_text(
+        json.dumps({"results": {"tests": [{"name": "a", "status": "passed"}]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="CTRF format does not support --scorer"):
+        load_eval_run(ctrf, scorer="accuracy")
+
+    # 5. --intersect records dropped probe counts in detail['pairing']
+    dev_b = {f"d{i}": 0.0 for i in range(16)}
+    dev_c = {f"d{i}": 1.0 for i in range(16)}
+    pr_b = {f"p{i}": 0.0 for i in range(12)}
+    pr_c = {f"p{i}": 1.0 for i in range(10)}  # 2 probe tasks missing in cand
+    d = compare_runs(dev_b, dev_c, probe_base=pr_b, probe_cand=pr_c, intersect=True)
+    assert d.verdict == Verdict.COMMIT
+    assert d.detail["pairing"]["probe"] == {"paired": 10, "only_base": 2, "only_cand": 0}
+
 
 def test_compare_cli_scope_probe_and_intersect_output(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("GATEADAPT_DEBUG", raising=False)
@@ -669,7 +776,7 @@ def test_adapter_extra_edge_cases(tmp_path):
     # Harbor: --scorer picks named metric; errored trial with no reward raises InputError
     job = _write_harbor_job(
         tmp_path / "h_named",
-        [("task-1__abc", {"accuracy": 0.8, "reward": 0.2}, "reward_json")],
+        [("task-1__AbC1234", {"accuracy": 0.8, "reward": 0.2}, "reward_json")],
     )
     assert load_eval_run(job, scorer="accuracy")["task-1"].score == 0.8
 

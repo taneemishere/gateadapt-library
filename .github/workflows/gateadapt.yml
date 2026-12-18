@@ -6,6 +6,7 @@ on:
       - "src/**"
       - "tests/**"
       - "examples/**"
+      - "action.yml"
       - "pyproject.toml"
       - ".github/workflows/gateadapt.yml"
   push:
@@ -14,6 +15,7 @@ on:
       - "src/**"
       - "tests/**"
       - "examples/**"
+      - "action.yml"
       - "pyproject.toml"
       - ".github/workflows/gateadapt.yml"
 

@@ -129,6 +129,28 @@ def pools_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
     return pools
 
 
+def policies_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
+    """Rebuild the admission policy stored for each currently committed
+    artifact (mode, margin, guardrails). Old ledger entries without a stored
+    policy are omitted so `Gate.audit()` knows to fall back with a warning."""
+    policies: dict[str, dict[str, Any]] = {}
+    for ev in read_ledger(path):
+        kind = ev.get("event")
+        if kind == "verdict":
+            verdict = ev.get("verdict")
+            art = ev.get("artifact") or {}
+            aid = art.get("id", "")
+            if verdict in ("commit", "scope_correct") and aid:
+                pol = ev.get("policy")
+                if isinstance(pol, dict):
+                    policies[aid] = pol
+                else:
+                    policies.pop(aid, None)
+        elif kind == "revoke":
+            policies.pop(ev.get("artifact_id", ""), None)
+    return policies
+
+
 def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
     """Rebuild the G3 lifecycle sets the way committed_from_ledger rebuilds
     the committed set: promoted partners, recorded interactions, revocations,

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import sys
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -36,6 +37,7 @@ from .ledger import (
     committed_from_ledger,
     ledger_lock,
     lifecycle_from_ledger,
+    policies_from_ledger,
     pools_from_ledger,
 )
 from .models import (
@@ -59,6 +61,7 @@ from .stats import (
     eval_pair,
     fisher_p,
     gap_p,
+    inferiority_p,
     non_inferiority_needed,
     non_inferiority_p,
     sign_needed,
@@ -178,7 +181,10 @@ class Gate:
             raise InputError(
                 f"unknown mode {mode!r}; expected 'superiority' or 'non_inferior'"
             )
-        margin_f = float(margin)
+        try:
+            margin_f = float(margin)
+        except (TypeError, ValueError) as e:
+            raise InputError(f"non-inferiority margin must be a number in (0, 1), got {margin!r}") from e
         if norm_mode == "non_inferior" and not (0.0 < margin_f < 1.0):
             raise InputError(f"non-inferiority margin must be in (0, 1), got {margin!r}")
         self.workers = int(workers)
@@ -220,6 +226,9 @@ class Gate:
         # so stacked admission works across processes, not just CLI sessions
         self.committed: list[Mutation] = (
             committed_from_ledger(ledger_path) if ledger_path else []
+        )
+        self._artifact_policies: dict[str, dict[str, Any]] = (
+            policies_from_ledger(ledger_path) if ledger_path else {}
         )
         self._pools: dict[str, AlphaPool] = {}
         if ledger_path:
@@ -267,11 +276,23 @@ class Gate:
                 ids |= {t.id for t in d.items}
         return ids
 
+    def _current_policy(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "margin": self.margin,
+            "guardrails": (
+                self.guardrails.to_dict()
+                if self.guardrails is not None and self.guardrails.active
+                else None
+            ),
+        }
+
     def _admit_committed(self, mutation: Mutation) -> None:
         """Append to the committed set, replacing any prior same-id entry.
         The ledger rebuild dedupes by id, so the live set must too."""
         self.committed = [c for c in self.committed if c.id != mutation.id]
         self.committed.append(mutation)
+        self._artifact_policies[mutation.id] = self._current_policy()
 
     def artifact_state(self, artifact_id: str) -> dict[str, Any]:
         """Current lifecycle state of an artifact, derived from the
@@ -369,13 +390,19 @@ class Gate:
         cfgs_a = [cfg_a(it) for it in items]
         cfgs_b = [cfg_b(it) for it in items]
         if self.workers > 1 and len(items) > 1:
-            with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
-                pairs = list(
-                    pool.map(
-                        lambda args: self.surface.pair_at(*args),
-                        zip(items, cfgs_a, cfgs_b, slots, strict=True),
+            try:
+                with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
+                    pairs = list(
+                        pool.map(
+                            lambda args: self.surface.pair_at(*args),
+                            zip(items, cfgs_a, cfgs_b, slots, strict=True),
+                        )
                     )
-                )
+            except Exception:
+                # ThreadPoolExecutor.__exit__ already waited for in-flight peers
+                # to finish; flush now so every completed paid episode persists
+                self.surface.flush()
+                raise
             it_pairs = iter(pairs)
             res = eval_pair(items, lambda _it: next(it_pairs))
         else:
@@ -451,8 +478,8 @@ class Gate:
             if m.n >= self.min_n:
                 if ci[0] > -self.margin:
                     return Verdict.COMMIT, p_ni, ci
-                if m.diff <= -self.margin and m.p < alpha_look:
-                    return Verdict.REJECT, m.p, ci
+                if ci[1] < -self.margin:
+                    return Verdict.REJECT, inferiority_p(m, self.margin), ci
             return None, p_ni, ci
 
         ci = m.ci(level=level)
@@ -471,33 +498,33 @@ class Gate:
         scope_fn: Callable[[Task], bool],
         rng: random.Random,
         dev_diff: float,
-    ) -> tuple[bool, PairedResult | None, str | None]:
+    ) -> tuple[bool, PairedResult | None, str | None, dict[str, Any] | None]:
         """Pre-COMMIT check on fresh probe items. Pass when there is no probe
-        deck or nothing to measure. Fail on significant harm, or (in
+        deck or nothing to measure. Enforces all active guardrails (cost,
+        latency, zero-tolerance safety), and fails on significant harm or (in
         superiority mode) when the probe sits significantly below
         _TRANSFER_RETENTION of the dev gain."""
         if self.probe is None:
-            return True, None, None
+            return True, None, None, None
         m, probe_meta = self._region_measure_with_meta(
             self.probe.items, base_config, committed, candidate, scope_fn, rng
         )
-        if self.guardrails is not None and self.guardrails.zero_tolerance and probe_meta:
-            # Zero-tolerance safety rules apply on fresh probe items too
-            zt_only = Guardrails(zero_tolerance=self.guardrails.zero_tolerance)
-            gr_probe = evaluate_guardrails(zt_only, probe_meta, stage="probe")
+        gr_probe: dict[str, Any] | None = None
+        if self.guardrails is not None and self.guardrails.active and probe_meta:
+            gr_probe = evaluate_guardrails(self.guardrails, probe_meta, stage="probe")
             if gr_probe is not None and not gr_probe["passed"]:
-                return False, m, "guardrail_violation"
+                return False, m, "guardrail_violation", gr_probe
         if m.n < 4:
-            return True, m, None
+            return True, m, None, gr_probe
         if self.mode == "non_inferior":
-            if m.diff <= -self.margin and m.p < self.alpha:
-                return False, m, "harm"
-            return True, m, None
+            if m.non_inferiority_ci(level=1 - self.alpha)[1] < -self.margin:
+                return False, m, "harm", gr_probe
+            return True, m, None, gr_probe
         if _harm(m, self.alpha):
-            return False, m, "harm"
+            return False, m, "harm", gr_probe
         if dev_diff > 0 and below_target_p(m, _TRANSFER_RETENTION * dev_diff) < self.alpha:
-            return False, m, "no_transfer"
-        return True, m, None
+            return False, m, "no_transfer", gr_probe
+        return True, m, None, gr_probe
 
     # ---- scope correction ----------------------------------------------------
 
@@ -561,7 +588,7 @@ class Gate:
             if len(inside) < 4 or len(outside) < 4:
                 continue  # a split needs evidence on both sides
             n_tested += 1
-            m_in = self._region_measure(
+            m_in, in_meta = self._region_measure_with_meta(
                 items, base_config, committed, candidate,
                 lambda t, c=cond: evaluate(c, t.features), rng,
             )
@@ -579,7 +606,7 @@ class Gate:
                 and gap_p(m_in, m_out) < alpha
             )
             if concentrated:
-                out.append({"cond": cond, "in": m_in, "out": m_out})
+                out.append({"cond": cond, "in": m_in, "out": m_out, "in_meta": in_meta})
         out.sort(key=lambda c: c["in"].p)
         return {"cands": out, "n_tested": n_tested}
 
@@ -604,6 +631,11 @@ class Gate:
             # the inside-vs-outside difference carries the same correction
             if gap_p(m_in, cand["out"]) >= alpha / n_tested:
                 continue
+            gr_in = evaluate_guardrails(
+                self.guardrails, cand.get("in_meta") or [], stage="scope_correct"
+            )
+            if gr_in is not None and not gr_in["passed"]:
+                continue
             narrowed = Mutation(
                 id=candidate.id,
                 kind=candidate.kind,
@@ -621,7 +653,7 @@ class Gate:
                     self.probe.items, base_config, committed, narrowed, narrowed.fires, rng
                 )
                 probe_p = pm.p
-                ok, _, _ = self._transfer_probe(
+                ok, _, _, _ = self._transfer_probe(
                     base_config, committed, narrowed, narrowed.fires, rng, m_in.diff
                 )
                 probe_ok = ok and (pm.n < 4 or fisher_p(m_in.p, pm.p) < alpha / n_tested)
@@ -632,6 +664,7 @@ class Gate:
                     "m_out": cand["out"],
                     "probe_p": probe_p,
                     "n_tested": n_tested,
+                    "guardrails": gr_in,
                 }
         return None
 
@@ -773,10 +806,14 @@ class Gate:
                 break
             self.dev.add(fresh)
             test_pool.extend(fresh[len(fresh) // 2 :])
-            m, meta_pairs = self._region_measure_with_meta(
-                test_pool, base_config, committed, resolved, resolved.fires, rng
-            )
-            gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="synthesis")
+            try:
+                m, meta_pairs = self._region_measure_with_meta(
+                    test_pool, base_config, committed, resolved, resolved.fires, rng
+                )
+                gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="synthesis")
+            except InputError:
+                self._refund(pool, resolved.family_name, alpha_k)
+                raise
             v, p_val, _ci = self._decide_measure(m, alpha_k)
             if gr is not None and not gr["passed"]:
                 v = Verdict.REJECT
@@ -798,6 +835,54 @@ class Gate:
 
     # ---- G3: lifecycle probe, conditional promotion, drift --------------------
 
+    def _conditional_with_meta(
+        self,
+        items: list[Task],
+        base_config: dict,
+        x: Mutation,
+        y: Mutation,
+        rng: random.Random,
+    ) -> tuple[ConditionalResult, list[tuple[str, dict[str, Any], dict[str, Any]]]]:
+        """4-arm paired interaction estimate plus partner-vs-joint telemetry
+        pairs `(task_id, partner_meta, joint_meta)` at the shared draw slot."""
+        others = [c for c in self.committed if c is not x and c.id != y.id]
+        slots = [rng.randrange(self.surface.draws) for _ in items]
+        cfgs_y = [effective_config(base_config, others + [y], t) for t in items]
+        cfgs_xy = [apply_mutation(cy, x, t) for t, cy in zip(items, cfgs_y, strict=True)]
+
+        def quad_at(t: Task, idx: int, cy: dict, cxy: dict) -> tuple[float, float, float, float]:
+            cfg_base = effective_config(base_config, others, t)
+            cfg_x = apply_mutation(cfg_base, x, t)
+            return (
+                self.surface.draw(t, cfg_base, idx),
+                self.surface.draw(t, cy, idx),
+                self.surface.draw(t, cfg_x, idx),
+                self.surface.draw(t, cxy, idx),
+            )
+
+        if self.workers > 1 and len(items) > 1:
+            try:
+                with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
+                    quads = list(
+                        pool.map(
+                            lambda args: quad_at(*args),
+                            zip(items, slots, cfgs_y, cfgs_xy, strict=True),
+                        )
+                    )
+            except Exception:
+                self.surface.flush()
+                raise
+            it_quads = iter(quads)
+            res = eval_conditional(items, lambda _it: next(it_quads))
+        else:
+            it_args = iter(zip(slots, cfgs_y, cfgs_xy, strict=True))
+            res = eval_conditional(items, lambda it: quad_at(it, *next(it_args)))
+        meta_pairs = [
+            (it.id, *self.surface.pair_meta_at(it, cy, cxy, s))
+            for it, cy, cxy, s in zip(items, cfgs_y, cfgs_xy, slots, strict=True)
+        ]
+        return res, meta_pairs
+
     def _conditional(
         self,
         items: list[Task],
@@ -809,28 +894,8 @@ class Gate:
         """4-arm paired interaction estimate: x's marginal with partner y vs
         without, minus y's own marginal. One slot drives all four configs,
         base (committed minus the pair), y alone, x alone, joint."""
-        others = [c for c in self.committed if c is not x and c.id != y.id]
-        slots = [rng.randrange(self.surface.draws) for _ in items]
-
-        def quad_at(t: Task, idx: int) -> tuple[float, float, float, float]:
-            cfg_base = effective_config(base_config, others, t)
-            cfg_y = effective_config(base_config, others + [y], t)
-            cfg_x = apply_mutation(cfg_base, x, t)
-            cfg_xy = apply_mutation(cfg_y, x, t)
-            return (
-                self.surface.draw(t, cfg_base, idx),
-                self.surface.draw(t, cfg_y, idx),
-                self.surface.draw(t, cfg_x, idx),
-                self.surface.draw(t, cfg_xy, idx),
-            )
-
-        if self.workers > 1 and len(items) > 1:
-            with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
-                quads = list(pool.map(lambda item_slot: quad_at(item_slot[0], item_slot[1]), zip(items, slots, strict=True)))
-            it_quads = iter(quads)
-            return eval_conditional(items, lambda _it: next(it_quads))
-        it_slots = iter(slots)
-        return eval_conditional(items, lambda it: quad_at(it, next(it_slots)))
+        res, _ = self._conditional_with_meta(items, base_config, x, y, rng)
+        return res
 
     def _revoke(
         self, mutation: Mutation, reason: str, detail: dict | None = None
@@ -839,6 +904,7 @@ class Gate:
         is an event, not a deletion, the artifact stays on the record."""
         self.committed = [c for c in self.committed if c is not mutation]
         self.promoted_via.pop(mutation.id, None)
+        self._artifact_policies.pop(mutation.id, None)
         if mutation.id not in self.revoked:
             self.revoked.append(mutation.id)
         ev = {"event": "revoke", "artifact_id": mutation.id, "reason": reason}
@@ -941,12 +1007,24 @@ class Gate:
                 if len(region) < self.min_n:
                     continue
                 probed = True
-                res = self._conditional(region, base_config, m, b, rng)
+                res, meta_pairs = self._conditional_with_meta(region, base_config, m, b, rng)
                 if (
                     res.gain >= self.pairwise_min_gain
                     and res.joint_diff > 0
                     and sign_test_p(res.pos, res.neg) < _SIGN_TAIL
                 ):
+                    gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="promotion")
+                    if gr is not None and not gr["passed"]:
+                        events.append(
+                            {
+                                "event": "promotion_blocked",
+                                "artifact_id": m.id,
+                                "partner": b.id,
+                                "reason": "guardrail_violation",
+                                "guardrails": gr,
+                            }
+                        )
+                        continue
                     # promotion is conditional on b. The artifact's commit is
                     # valid only while b stays committed
                     m.partner = m.partner or b.id
@@ -962,7 +1040,7 @@ class Gate:
                         "gain": res.gain,
                     }
                     events.append(ev)
-                    detail = {
+                    detail: dict[str, Any] = {
                         "via_deferred": True,
                         "partner": b.id,
                         "gain": res.gain,
@@ -970,6 +1048,8 @@ class Gate:
                         "region_n": res.n,
                         "state_after": LifecycleState.CONDITIONAL.value,
                     }
+                    if gr is not None:
+                        detail["guardrails"] = gr
                     if self.ledger_path:
                         append_event(
                             self.ledger_path,
@@ -980,6 +1060,7 @@ class Gate:
                                 "detail": detail,
                                 "declared_scope": m.scope_text,
                                 "episodes": self.surface.episodes,
+                                "policy": self._current_policy(),
                             },
                         )
                     events += self._lifecycle_probe(base_config, rng)
@@ -1083,7 +1164,11 @@ class Gate:
             base_detail["flipped"] = flipped
         base_detail["ci95"] = base_detail["ci"]  # deprecated alias, same interval
 
-        gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
+        try:
+            gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
+        except InputError:
+            self._refund(pool, mutation.family_name, alpha1)
+            raise
         if gr is not None:
             base_detail["guardrails"] = gr
             if not gr["passed"]:
@@ -1095,16 +1180,26 @@ class Gate:
             if self.mode == "superiority":
                 # heterogeneity guard. If the effect concentrates in a subregion,
                 # the correct verdict is a commit on the narrowed scope.
-                corrected = self._scope_correct(base_config, self.committed, mutation, alpha1, rng)
+                try:
+                    corrected = self._scope_correct(
+                        base_config, self.committed, mutation, alpha1, rng
+                    )
+                except InputError:
+                    self._refund(pool, mutation.family_name, alpha1)
+                    raise
                 if corrected is not None:
                     self._refund(pool, mutation.family_name, alpha1)
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
-            ok, probe_m, why = self._transfer_probe(
-                base_config, self.committed, mutation, mutation.fires, rng, m.diff
-            )
+            try:
+                ok, probe_m, why, gr_probe = self._transfer_probe(
+                    base_config, self.committed, mutation, mutation.fires, rng, m.diff
+                )
+            except InputError:
+                self._refund(pool, mutation.family_name, alpha1)
+                raise
             if not ok:
                 self._refund(pool, mutation.family_name, alpha1)
-                self._note_probe_failure(base_detail, probe_m, why)
+                self._note_probe_failure(base_detail, probe_m, why, gr_probe)
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
             self._refund(pool, mutation.family_name, alpha1)
             base_detail["transfer_probe"] = (
@@ -1114,7 +1209,13 @@ class Gate:
 
         if v1 == Verdict.REJECT:
             if self.mode == "superiority":
-                corrected = self._scope_correct(base_config, self.committed, mutation, alpha1, rng)
+                try:
+                    corrected = self._scope_correct(
+                        base_config, self.committed, mutation, alpha1, rng
+                    )
+                except InputError:
+                    self._refund(pool, mutation.family_name, alpha1)
+                    raise
                 if corrected is not None:
                     self._refund(pool, mutation.family_name, alpha1)
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
@@ -1126,8 +1227,16 @@ class Gate:
         scan: dict[str, Any] = {"cands": []}
         resolved = mutation
         if self.mode == "superiority":
-            scan = self._scope_scan(self.dev.items, base_config, self.committed, mutation, rng, alpha1)
-            corrected = self._accept_correction(scan, base_config, self.committed, mutation, alpha1, rng)
+            try:
+                scan = self._scope_scan(
+                    self.dev.items, base_config, self.committed, mutation, rng, alpha1
+                )
+                corrected = self._accept_correction(
+                    scan, base_config, self.committed, mutation, alpha1, rng
+                )
+            except InputError:
+                self._refund(pool, mutation.family_name, alpha1)
+                raise
             if corrected is not None:
                 self._refund(pool, mutation.family_name, alpha1)
                 return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
@@ -1180,7 +1289,7 @@ class Gate:
                     if not gr2["passed"]:
                         base_detail["caught_by"] = "guardrails"
             if v2 == Verdict.COMMIT:
-                ok, probe_m, why = self._transfer_probe(
+                ok, probe_m, why, gr_probe = self._transfer_probe(
                     base_config, self.committed, resolved, resolved.fires, rng, m2.diff
                 )
                 if ok:
@@ -1194,7 +1303,7 @@ class Gate:
                             base_config,
                         )
                     return self._commit(mutation, base_detail, rng, base_config)
-                self._note_probe_failure(base_detail, probe_m, why)
+                self._note_probe_failure(base_detail, probe_m, why, gr_probe)
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
             if v2 == Verdict.REJECT:
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
@@ -1241,9 +1350,14 @@ class Gate:
     # ---- verdict writers ------------------------------------------------------
 
     @staticmethod
-    def _note_probe_failure(detail: dict, probe_m: PairedResult, why: str | None) -> None:
+    def _note_probe_failure(
+        detail: dict,
+        probe_m: PairedResult,
+        why: str | None,
+        gr_probe: dict[str, Any] | None = None,
+    ) -> None:
         detail["caught_by"] = "transfer_probe"
-        detail["probe"] = {
+        probe_info: dict[str, Any] = {
             "n": probe_m.n,
             "diff": probe_m.diff,
             "wins": probe_m.wins,
@@ -1251,6 +1365,11 @@ class Gate:
             "p": probe_m.p,
             "reason": why,
         }
+        if gr_probe is not None:
+            probe_info["guardrails"] = gr_probe
+            if gr_probe.get("breaches"):
+                probe_info["breaches"] = gr_probe["breaches"]
+        detail["probe"] = probe_info
 
     def _commit(self, mutation: Mutation, detail: dict, rng: random.Random, base_config: dict) -> Decision:
         self._admit_committed(mutation)
@@ -1273,6 +1392,8 @@ class Gate:
             "diff_out": corrected["m_out"].diff,
             "n_out": corrected["m_out"].n,
         }
+        if corrected.get("guardrails") is not None:
+            detail["guardrails"] = corrected["guardrails"]
         decision = self._record(narrowed, Verdict.SCOPE_CORRECT, detail, rng, original=mutation)
         events = self._after_commit(base_config, rng)
         self.surface.flush()
@@ -1296,41 +1417,96 @@ class Gate:
         decision = Decision(artifact_id=mutation.id, verdict=verdict, detail=detail)
         self.surface.flush()
         if self.ledger_path:
-            append_event(
-                self.ledger_path,
-                {
-                    "event": "verdict",
-                    "artifact": mutation.to_dict(),
-                    "verdict": verdict.value,
-                    "detail": detail,
-                    "declared_scope": (original or mutation).scope_text,
-                    "episodes": self.surface.episodes,
-                },
-            )
+            event: dict[str, Any] = {
+                "event": "verdict",
+                "artifact": mutation.to_dict(),
+                "verdict": verdict.value,
+                "detail": detail,
+                "declared_scope": (original or mutation).scope_text,
+                "episodes": self.surface.episodes,
+            }
+            if verdict in (Verdict.COMMIT, Verdict.SCOPE_CORRECT):
+                event["policy"] = self._current_policy()
+            append_event(self.ledger_path, event)
         return decision
 
     # ---- lifecycle: re-audit committed mutations ------------------------------
 
     def audit(self, base_config: dict, tasks: list[Task] | None = None) -> list[Decision]:
         """Re-measure every committed mutation's marginal effect (committed set
-        vs committed-minus-it) on its region. Measured harm revokes; a starved
-        region keeps but records. Each revocation is a ledger event."""
+        vs committed-minus-it) on its region, judged under the admission policy
+        stored in the ledger (falling back to the current Gate policy with a
+        warning for older ledger entries). Measured harm or guardrail breach
+        revokes; a starved region keeps but records."""
         pool = tasks or self.dev.items
         decisions: list[Decision] = []
         for m in list(self.committed):
             rng = self._rng(f"reaudit-{m.id}")
             others = [c for c in self.committed if c is not m]
-            res = self._region_measure(pool, base_config, others, m, m.fires, rng)
-            detail = {
+            stored = self._artifact_policies.get(m.id)
+            fallback = stored is None
+            if stored is not None:
+                pol_mode = str(stored.get("mode", "superiority"))
+                pol_margin = float(stored.get("margin", 0.02))
+                pol_gr = Guardrails.from_dict(stored.get("guardrails"))
+            else:
+                pol_mode = self.mode
+                pol_margin = self.margin
+                pol_gr = self.guardrails
+                print(
+                    f"gateadapt: warning: artifact {m.id!r} has no stored admission policy "
+                    f"in ledger; falling back to Gate policy (mode={pol_mode})",
+                    file=sys.stderr,
+                )
+
+            res, meta_pairs = self._region_measure_with_meta(
+                pool, base_config, others, m, m.fires, rng
+            )
+            gr = (
+                evaluate_guardrails(pol_gr, meta_pairs, stage="audit")
+                if res.n > 0
+                else None
+            )
+            detail: dict[str, Any] = {
                 "n": res.n,
                 "diff": res.diff,
                 "wins": res.wins,
                 "losses": res.losses,
                 "p": res.p,
-                "revoke_rule": f"diff <= -{_HARM_FLOOR} and p < {self.alpha}",
+                "mode": pol_mode,
             }
-            if res.n < self.min_n:
+            if fallback:
+                detail["policy_fallback"] = True
+            if pol_mode == "non_inferior":
+                ci_ni = res.non_inferiority_ci(level=1 - self.alpha)
+                detail["margin"] = pol_margin
+                detail["ci"] = list(ci_ni)
+                detail["ci_level"] = 1 - self.alpha
+                detail["p"] = non_inferiority_p(res, pol_margin)
+                detail["revoke_rule"] = (
+                    f"ci_lo < -{pol_margin:g} at {(1 - self.alpha) * 100:g}% level"
+                )
+            else:
+                detail["revoke_rule"] = f"diff <= -{_HARM_FLOOR} and p < {self.alpha}"
+            if gr is not None:
+                detail["guardrails"] = gr
+
+            if gr is not None and not gr["passed"]:
+                self._revoke(m, "guardrail_violation", {"guardrails": gr})
+                detail["status"] = "revoked"
+                detail["caught_by"] = "guardrails"
+            elif res.n < self.min_n:
                 detail["status"] = "kept_scope_starved"
+            elif pol_mode == "non_inferior":
+                if detail["ci"][0] < -pol_margin:
+                    self._revoke(
+                        m,
+                        "ni_margin_breach",
+                        {"diff": res.diff, "ci_lo": detail["ci"][0], "margin": pol_margin},
+                    )
+                    detail["status"] = "revoked"
+                else:
+                    detail["status"] = "kept"
             elif _harm(res, self.alpha):
                 self._revoke(m, "drift_harm", {"diff": res.diff})
                 detail["status"] = "revoked"
