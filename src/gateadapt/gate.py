@@ -1392,12 +1392,6 @@ class Gate:
         base_detail["reason"] = (
             "inconclusive" if m.n >= self.min_n else "region_too_small"
         )
-        # a family-exhausted abstain is terminal (the family can't afford
-        # another look); any other abstain waits on the deferred queue,
-        # a later commit may reveal it as a conditional interaction
-        if base_detail["reason"] != "family_budget_exhausted":
-            self.deferred.append([mutation, 0])
-            self._deferred_policies[mutation.id] = self._current_policy()
         return self._record(mutation, Verdict.ABSTAIN_WITH_RECORD, base_detail, rng)
 
     # ---- verdict writers ------------------------------------------------------
@@ -1507,6 +1501,24 @@ class Gate:
         self.surface.flush()
         return decision
 
+    def _publish_non_commit(
+        self, mutation: Mutation, verdict: Verdict, detail: dict[str, Any]
+    ) -> None:
+        """Apply REJECT or non-exhausted ABSTAIN_WITH_RECORD to in-memory
+        lifecycle state only after any ledger alpha check has succeeded, so a
+        budget-denied retry never erases prior state for the same ID."""
+        if verdict == Verdict.REJECT:
+            self._rejected.add(mutation.id)
+            self.deferred = [d for d in self.deferred if d[0].id != mutation.id]
+            self._deferred_policies.pop(mutation.id, None)
+        elif (
+            verdict == Verdict.ABSTAIN_WITH_RECORD
+            and detail.get("reason") != "family_budget_exhausted"
+        ):
+            self.deferred = [d for d in self.deferred if d[0].id != mutation.id]
+            self.deferred.append([mutation, 0])
+            self._deferred_policies[mutation.id] = self._current_policy()
+
     def _record(
         self,
         mutation: Mutation,
@@ -1518,8 +1530,6 @@ class Gate:
     ) -> Decision:
         pending_alpha = self._pending_alpha
         self._pending_alpha = []
-        if verdict == Verdict.REJECT:
-            self._rejected.add(mutation.id)
         self.surface.flush()
         if self.ledger_path:
             with ledger_lock(self.ledger_path):
@@ -1549,14 +1559,10 @@ class Gate:
                             pool._look_index = st["looks"] if st is not None else 0
                         if pre_commit_snap is not None:
                             self._restore_lifecycle(pre_commit_snap)
-                        if verdict == Verdict.REJECT:
-                            self._rejected.discard(mutation.id)
-                        if verdict == Verdict.ABSTAIN_WITH_RECORD:
-                            self.deferred = [d for d in self.deferred if d[0].id != mutation.id]
-                            self._deferred_policies.pop(mutation.id, None)
                         verdict = Verdict.ABSTAIN_WITH_RECORD
                         detail = {"reason": "family_budget_exhausted", "family": fam}
                         pending_alpha = []
+                self._publish_non_commit(mutation, verdict, detail)
                 for ev in pending_alpha:
                     _append(self.ledger_path, ev)
                 detail["state_after"] = self.artifact_state(mutation.id)["state"].value
@@ -1576,6 +1582,7 @@ class Gate:
                     event["policy"] = self._current_policy()
                 _append(self.ledger_path, event)
         else:
+            self._publish_non_commit(mutation, verdict, detail)
             detail["state_after"] = self.artifact_state(mutation.id)["state"].value
         return Decision(artifact_id=mutation.id, verdict=verdict, detail=detail)
 

@@ -453,3 +453,20 @@ def test_action_report_write_failure_does_not_export_commit_verdict(tmp_path):
     assert out_kv["exit_code"] == "2"
     assert out_kv["diff"] == ""
     assert out_kv["p_value"] == ""
+
+
+def test_unpaired_surrogate_mutation_id_exits_2(tmp_path):
+    """A mutation JSON whose id contains an unpaired Unicode surrogate (U+D800)
+    must fail cleanly as an InputError (CLI exit 2), never traceback/exit 1."""
+    mut_p = tmp_path / "bad_id.json"
+    mut_p.write_text('{"id": "\\ud800", "patch": {"always_answer": true}, "scope": "all"}\n', encoding="utf-8")
+    rc = main([
+        "admit", str(mut_p),
+        "--config", str(EX / "config.yaml"),
+        "--tasks", str(EX / "tasks_dev.jsonl"),
+        "--run", f"{EX / 'toy_agent.py'}:run",
+        "--draws", "1",
+        "--json",
+        "--junit", str(tmp_path / "out.xml"),
+    ])
+    assert rc == 2

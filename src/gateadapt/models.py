@@ -114,6 +114,16 @@ class Mutation:
     partner: str | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id:
+            from .errors import InputError
+
+            raise InputError("mutation 'id' must be a non-empty string")
+        try:
+            self.id.encode("utf-8")
+        except UnicodeEncodeError as e:
+            from .errors import InputError
+
+            raise InputError("mutation 'id' must be valid UTF-8 (no unpaired surrogates)") from e
         from .scope import parse  # local import to avoid a cycle
 
         if isinstance(self.scope, str):

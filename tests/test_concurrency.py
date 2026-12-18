@@ -168,3 +168,91 @@ def test_budget_denied_promotion_does_not_mutate_deferred_partner(tmp_path):
     assert g_reused.revoked == [] and g_reopen.revoked == []
     assert g_reused.artifact_state("first") == g_reopen.artifact_state("first")
     assert g_reused.artifact_state("first")["partner"] == "partner_ok"
+
+
+def test_budget_denied_retry_preserves_prior_rejected_and_deferred_state(tmp_path):
+    """A budget-denied retry of an ID that was already REJECTED or DEFERRED must
+    NOT erase its prior state from the running Gate (matching a reopened Gate
+    and keeping `sequence` exit code consistent)."""
+    from gateadapt import Gate, LifecycleState, Mutation, Task, Verdict
+    from gateadapt.cli import _exit_code
+    from gateadapt.ledger import append_event
+
+    dev = [Task(id=f"d{i}") for i in range(16)]
+    probe = [Task(id=f"p{i}") for i in range(16)]
+
+    # Case A: REJECT for ID 'x', then budget-denied retry of 'x' -> stays REJECTED (exit 1)
+    led_a = tmp_path / "retry_reject.jsonl"
+    calls = 0
+
+    def run_harm(task, cfg):
+        nonlocal calls
+        if cfg.get("bad"):
+            calls += 1
+            if calls == 17:
+                # Drain family budget mid-flight during the retry
+                append_event(led_a, {"event": "look_spend", "family": "fx", "alpha": 0.10})
+            return 0.0
+        return 1.0
+
+    mx = Mutation(id="x", patch={"bad": True}, scope="all", family="fx")
+    mx2 = Mutation(id="x", patch={"bad": True, "retry": 2}, scope="all", family="fx")
+    ga = Gate(run=run_harm, dev=dev, draws=1, ledger_path=str(led_a))
+    d1 = ga.admit({}, mx)
+    assert d1.verdict == Verdict.REJECT
+    d2 = ga.admit({}, mx2)
+    assert d2.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d2.detail.get("reason") == "family_budget_exhausted"
+    assert ga.artifact_state("x")["state"] == LifecycleState.REJECTED
+    final_map = {
+        LifecycleState.COMMITTED: Verdict.COMMIT,
+        LifecycleState.CONDITIONAL: Verdict.COMMIT,
+        LifecycleState.REJECTED: Verdict.REJECT,
+        LifecycleState.REVOKED: Verdict.REJECT,
+    }
+    assert _exit_code([final_map.get(ga.artifact_state("x")["state"], Verdict.ABSTAIN_WITH_RECORD)], False) == 1
+    ga_reopen = Gate(run=run_harm, dev=dev, draws=1, ledger_path=str(led_a))
+    assert ga_reopen.artifact_state("x") == ga.artifact_state("x")
+
+    # Case B: DEFERRED for ID 'y', then budget-denied retry of 'y', then partner commit -> promoted
+    led_b = tmp_path / "retry_defer.jsonl"
+    retry_drained = False
+    second_pass = False
+
+    def run_defer(task, cfg):
+        nonlocal retry_drained
+        a = bool(cfg.get("y"))
+        b = bool(cfg.get("partner"))
+        if second_pass and a and not b and not retry_drained:
+            retry_drained = True
+            append_event(led_b, {"event": "look_spend", "family": "fy", "alpha": 0.10})
+        if a and b:
+            return 1.0
+        if b:
+            return 0.75
+        return 0.0
+
+    my = Mutation(id="y", patch={"y": True}, scope="all", family="fy")
+    my2 = Mutation(id="y", patch={"y": True, "retry": 2}, scope="all", family="fy")
+    mp = Mutation(id="partner", patch={"partner": True}, scope="all", family="fp")
+    gb = Gate(run=run_defer, dev=dev, probe=probe, draws=1, ledger_path=str(led_b))
+    assert gb.admit({}, my).verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert gb.artifact_state("y")["state"] == LifecycleState.DEFERRED
+
+    second_pass = True
+    d_retry = gb.admit({}, my2)
+    assert d_retry.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d_retry.detail.get("reason") == "family_budget_exhausted"
+    assert gb.artifact_state("y")["state"] == LifecycleState.DEFERRED
+
+    led_b_copy = tmp_path / "retry_defer_reopen.jsonl"
+    led_b_copy.write_text(led_b.read_text(encoding="utf-8"), encoding="utf-8")
+
+    dp_reused = gb.admit({}, mp)
+    gb_reopen = Gate(run=run_defer, dev=dev, probe=probe, draws=1, ledger_path=str(led_b_copy))
+    dp_reopen = gb_reopen.admit({}, mp)
+
+    assert dp_reused.verdict == Verdict.COMMIT and dp_reopen.verdict == Verdict.COMMIT
+    assert gb.artifact_state("y") == gb_reopen.artifact_state("y")
+    assert gb.artifact_state("y")["state"] == LifecycleState.CONDITIONAL
+    assert gb.artifact_state("y")["partner"] == "partner"
