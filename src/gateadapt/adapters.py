@@ -1185,16 +1185,24 @@ def _parse_cmd_output(stdout: str, task_id: str) -> float | dict[str, Any]:
             err_cls=AgentError,
         )
 
+    parsed: Any = None
+    have_json = False
     try:
-        return _from_obj(json.loads(text))
-    except ValueError:
+        parsed = json.loads(text)
+        have_json = True
+    except json.JSONDecodeError:
         pass
+    if have_json:
+        return _from_obj(parsed)
     # Tools sometimes print logs before a final JSON/score line; try the last line.
     last = text.splitlines()[-1].strip()
     try:
-        return _from_obj(json.loads(last))
-    except ValueError:
+        parsed = json.loads(last)
+        have_json = True
+    except json.JSONDecodeError:
         pass
+    if have_json:
+        return _from_obj(parsed)
     return _coerce_score(
         last,
         f"command output on task {task_id!r}",

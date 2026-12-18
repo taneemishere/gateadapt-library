@@ -103,6 +103,30 @@ class Guardrails:
         )
         return g if g.active else None
 
+    @classmethod
+    def combine(cls, a: Guardrails | None, b: Guardrails | None) -> Guardrails | None:
+        """Combine two Guardrails policies into the strictest union enforced by both."""
+        if a is None or not a.active:
+            return b if (b is not None and b.active) else None
+        if b is None or not b.active:
+            return a
+
+        def _min(x: float | None, y: float | None) -> float | None:
+            if x is None:
+                return y
+            if y is None:
+                return x
+            return min(x, y)
+
+        zt = tuple(dict.fromkeys((*a.zero_tolerance, *b.zero_tolerance)))
+        return cls(
+            max_cost_usd=_min(a.max_cost_usd, b.max_cost_usd),
+            max_p95_latency_ms=_min(a.max_p95_latency_ms, b.max_p95_latency_ms),
+            max_cost_increase_pct=_min(a.max_cost_increase_pct, b.max_cost_increase_pct),
+            max_latency_increase_pct=_min(a.max_latency_increase_pct, b.max_latency_increase_pct),
+            zero_tolerance=zt,
+        )
+
 
 def _valid_nonneg(val: Any) -> float | None:
     """Return finite non-negative float or None (missing / NaN / inf / negative)."""

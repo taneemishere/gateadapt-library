@@ -746,6 +746,73 @@ def test_g3_deferred_policy_persists_across_ledger_reopen(tmp_path):
         ge2.admit({}, m_partner)
     assert committed_from_ledger(ledger_err) == []
 
+    # Promoted artifact under a promoting Gate's guardrails must retain those
+    # guardrails in the ledger so subsequent audit() enforces them
+    ledger_prom = tmp_path / "g3_prom_audit.jsonl"
+    cost_mult = 1.0
+
+    def run_prom(task, cfg):
+        a = bool(cfg.get("first"))
+        b = bool(cfg.get("partner"))
+        if a and b:
+            return {"score": 1.0, "cost_usd": 0.01 * cost_mult}
+        if b:
+            return {"score": 0.75, "cost_usd": 0.01}
+        if a:
+            return {"score": 0.0, "cost_usd": 0.01 * cost_mult}
+        return {"score": 0.0, "cost_usd": 0.01}
+
+    # First admit defers with NO guardrails
+    gp1 = Gate(run=run_prom, dev=dev, probe=probe, draws=1, ledger_path=str(ledger_prom))
+    assert gp1.admit({}, m_first).verdict == Verdict.ABSTAIN_WITH_RECORD
+    # Partner admit promotes under max_cost_increase_pct=0
+    gp2 = Gate(
+        run=run_prom,
+        dev=dev,
+        probe=probe,
+        draws=1,
+        ledger_path=str(ledger_prom),
+        guardrails=Guardrails(max_cost_increase_pct=0.0),
+    )
+    dp2 = gp2.admit({}, m_partner)
+    assert dp2.verdict == Verdict.COMMIT
+    assert {m.id for m in gp2.committed} == {"partner", "first"}
+    # Double joint cost, reopen default Gate, audit must revoke 'first' under stored guardrail
+    cost_mult = 2.0
+    gp3 = Gate(run=run_prom, dev=dev, probe=probe, draws=1, ledger_path=str(ledger_prom))
+    aud = {d.artifact_id: d for d in gp3.audit({})}
+    assert aud["first"].detail["status"] == "revoked"
+    assert aud["first"].detail["caught_by"] == "guardrails"
+
+
+def test_cmd_negative_telemetry_exits_2_not_4(tmp_path):
+    """--cmd returning negative cost_usd must raise InputError (CLI exit 2),
+    never be swallowed into AgentError (exit 4)."""
+    script = tmp_path / "neg_cmd.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'score': 0.9, 'cost_usd': -1}))\n",
+        encoding="utf-8",
+    )
+    tasks_p = tmp_path / "tasks.jsonl"
+    tasks_p.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "tags": {}}) for i in range(8)) + "\n",
+        encoding="utf-8",
+    )
+    cfg_p = tmp_path / "cfg.yaml"
+    cfg_p.write_text("x: 0\n", encoding="utf-8")
+    mut_p = tmp_path / "mut.yaml"
+    mut_p.write_text("id: m\npatch: {x: 1}\nscope: all\n", encoding="utf-8")
+    rc = main([
+        "admit", str(mut_p),
+        "--config", str(cfg_p),
+        "--tasks", str(tasks_p),
+        "--cmd", f"{sys.executable} {script}",
+        "--draws", "1",
+    ])
+    assert rc == 2
+
 
 def test_synthesis_scope_correct_cannot_bypass_dev_cost_cap():
     """An inconclusive dev with a winning $0.30 subregion plus a cheap $0.001

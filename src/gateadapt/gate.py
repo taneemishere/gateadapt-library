@@ -1058,13 +1058,10 @@ class Gate:
                     self.promoted_via[m.id] = b.id
                     self._admit_committed(m)
                     eff_policy = dict(stored_pol) if stored_pol is not None else self._current_policy()
-                    if (
-                        stored_pol is not None
-                        and "guardrails" not in eff_policy
-                        and self.guardrails is not None
-                        and self.guardrails.active
-                    ):
-                        eff_policy["guardrails"] = self.guardrails.to_dict()
+                    combined_gr = Guardrails.combine(stored_gr, self.guardrails)
+                    eff_policy["guardrails"] = (
+                        combined_gr.to_dict() if combined_gr is not None else None
+                    )
                     self._artifact_policies[m.id] = eff_policy
                     self._deferred_policies.pop(m.id, None)
                     pair = "+".join(sorted((m.id, b.id)))
@@ -1527,12 +1524,22 @@ class Gate:
                     fam = mutation.family_name
                     st = pools_from_ledger(self.ledger_path).get(fam)
                     live_spent = st["spent"] if st is not None else 0.0
-                    first_spend = next(
-                        (e["alpha"] for e in pending_alpha if e["event"] == "look_spend"),
-                        0.0,
-                    )
-                    if first_spend > 0 and self.wealth - live_spent < first_spend - 1e-12:
-                        # A concurrent process consumed the last share while we measured.
+                    # Replay the full pending spend/refund trace against the
+                    # latest ledger balance so concurrent multi-look admissions
+                    # can never overspend the family budget.
+                    sim_spent = live_spent
+                    fits = True
+                    for ev in pending_alpha:
+                        alpha_ev = float(ev["alpha"])
+                        if ev["event"] == "look_spend":
+                            if self.wealth - sim_spent < alpha_ev - 1e-12:
+                                fits = False
+                                break
+                            sim_spent += alpha_ev
+                        elif ev["event"] == "look_refund":
+                            sim_spent = max(0.0, sim_spent - alpha_ev)
+                    if not fits:
+                        # A concurrent process consumed budget while we measured.
                         pool = self._pools.get(fam)
                         if pool is not None:
                             pool._spent = live_spent
