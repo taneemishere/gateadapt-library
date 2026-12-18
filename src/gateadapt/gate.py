@@ -25,6 +25,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 from .cache import EpisodeCache
@@ -1053,23 +1054,25 @@ class Gate:
                         continue
                     gr = gr_checks[0] if gr_checks else None
                     # promotion is conditional on b. The artifact's commit is
-                    # valid only while b stays committed
-                    m.partner = m.partner or b.id
-                    self.promoted_via[m.id] = b.id
-                    self._admit_committed(m)
+                    # valid only while b stays committed. Copy m instead of
+                    # mutating in place so a budget/error rollback never leaves
+                    # a stale partner on the still-deferred Mutation object.
+                    promoted_m = replace(m, partner=m.partner or b.id)
+                    self.promoted_via[promoted_m.id] = b.id
+                    self._admit_committed(promoted_m)
                     eff_policy = dict(stored_pol) if stored_pol is not None else self._current_policy()
                     combined_gr = Guardrails.combine(stored_gr, self.guardrails)
                     eff_policy["guardrails"] = (
                         combined_gr.to_dict() if combined_gr is not None else None
                     )
-                    self._artifact_policies[m.id] = eff_policy
-                    self._deferred_policies.pop(m.id, None)
-                    pair = "+".join(sorted((m.id, b.id)))
+                    self._artifact_policies[promoted_m.id] = eff_policy
+                    self._deferred_policies.pop(promoted_m.id, None)
+                    pair = "+".join(sorted((promoted_m.id, b.id)))
                     if pair not in self.interactions:
                         self.interactions.append(pair)
                     ev = {
                         "event": "promote",
-                        "artifact_id": m.id,
+                        "artifact_id": promoted_m.id,
                         "partner": b.id,
                         "gain": res.gain,
                     }
@@ -1087,10 +1090,10 @@ class Gate:
                     self._emit_ledger(
                         {
                             "event": "verdict",
-                            "artifact": m.to_dict(),
+                            "artifact": promoted_m.to_dict(),
                             "verdict": Verdict.COMMIT.value,
                             "detail": detail,
-                            "declared_scope": m.scope_text,
+                            "declared_scope": promoted_m.scope_text,
                             "episodes": self.surface.episodes,
                             "policy": eff_policy,
                         }
