@@ -1,0 +1,31 @@
+name: Smoke test Action v0.7.0
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate sample paired logs
+        run: |
+          python3 -c '
+          import json
+          for name, cost in (("base.jsonl", 0.02), ("cand.jsonl", 0.002)):
+              with open(name, "w") as f:
+                  for i in range(200):
+                      f.write(json.dumps({"id": f"t{i}", "score": 1.0, "cost_usd": cost, "latency_ms": 200}) + "\n")
+          '
+      - uses: taneemishere/gateadapt-library@v0.7.0
+        with:
+          mode: compare
+          baseline: base.jsonl
+          candidate: cand.jsonl
+          test-mode: non-inferior
+          margin: "0.02"
+          max-cost: "0.005"
+          junit-path: gateadapt-junit.xml
