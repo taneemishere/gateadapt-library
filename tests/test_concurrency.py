@@ -256,3 +256,46 @@ def test_budget_denied_retry_preserves_prior_rejected_and_deferred_state(tmp_pat
     assert gb.artifact_state("y") == gb_reopen.artifact_state("y")
     assert gb.artifact_state("y")["state"] == LifecycleState.CONDITIONAL
     assert gb.artifact_state("y")["partner"] == "partner"
+
+
+def test_retried_deferred_id_keeps_queue_slot_matching_ledger_replay(tmp_path):
+    """Retrying a deferred ID ('a' after 'b' was also deferred) must replace
+    'a' in its existing queue slot so a reused Gate and a reopened Gate
+    promote the exact same candidate when a partner arrives."""
+    from gateadapt import Gate, Mutation, Task, Verdict
+
+    dev = [Task(id=f"d{i}") for i in range(16)]
+    probe = [Task(id=f"p{i}") for i in range(16)]
+    ledger = tmp_path / "retry_order.jsonl"
+
+    def run(task, cfg):
+        a = bool(cfg.get("a"))
+        b = bool(cfg.get("b"))
+        p = bool(cfg.get("p"))
+        if p and (a or b) and not (a and b):
+            return 1.0
+        if p and a and b:
+            return 0.75  # mutually exclusive: whichever promotes first wins
+        if p:
+            return 0.75
+        return 0.0
+
+    ma1 = Mutation(id="a", patch={"a": 1}, scope="all", family="fa")
+    mb = Mutation(id="b", patch={"b": 1}, scope="all", family="fb")
+    ma2 = Mutation(id="a", patch={"a": 2}, scope="all", family="fa2")
+    mp = Mutation(id="p", patch={"p": 1}, scope="all", family="fp")
+
+    g_reused = Gate(run=run, dev=dev, probe=probe, draws=1, ledger_path=str(ledger))
+    assert g_reused.admit({}, ma1).verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert g_reused.admit({}, mb).verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert g_reused.admit({}, ma2).verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert [m.id for m, _ in g_reused.deferred] == ["a", "b"]
+
+    ledger_copy = tmp_path / "retry_order_reopen.jsonl"
+    ledger_copy.write_text(ledger.read_text(encoding="utf-8"), encoding="utf-8")
+
+    assert g_reused.admit({}, mp).verdict == Verdict.COMMIT
+    g_reopen = Gate(run=run, dev=dev, probe=probe, draws=1, ledger_path=str(ledger_copy))
+    assert g_reopen.admit({}, mp).verdict == Verdict.COMMIT
+
+    assert [m.id for m in g_reused.committed] == [m.id for m in g_reopen.committed] == ["p", "a"]

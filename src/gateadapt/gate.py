@@ -1515,8 +1515,12 @@ class Gate:
             verdict == Verdict.ABSTAIN_WITH_RECORD
             and detail.get("reason") != "family_budget_exhausted"
         ):
-            self.deferred = [d for d in self.deferred if d[0].id != mutation.id]
-            self.deferred.append([mutation, 0])
+            for idx, entry in enumerate(self.deferred):
+                if entry[0].id == mutation.id:
+                    self.deferred[idx] = [mutation, 0]
+                    break
+            else:
+                self.deferred.append([mutation, 0])
             self._deferred_policies[mutation.id] = self._current_policy()
 
     def _record(
