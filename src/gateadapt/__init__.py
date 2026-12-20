@@ -21,7 +21,16 @@ from .adapters import (
 from .decks import Deck, HonestyViolation, dump_tasks, load_tasks
 from .gate import Gate, g0_check
 from .guardrails import Guardrails, evaluate_guardrails
-from .ledger import committed_from_ledger, read_ledger
+from .ledger import (
+    build_fragment,
+    committed_from_ledger,
+    fragment_filename,
+    fragment_key,
+    merge_fragments,
+    read_fragment,
+    read_ledger,
+    write_fragment,
+)
 from .live import contains, exact_match, live_run, llm_generate, llm_judge, predicate
 from .models import (
     ArtifactKind,
@@ -40,9 +49,14 @@ from .stats import (
     ConditionalResult,
     PairedResult,
     eval_pair,
+    eval_pair_trials,
     inferiority_p,
     non_inferiority_needed,
     non_inferiority_p,
+    pass_at_k,
+    pass_power_k,
+    sign_flip_ci,
+    sign_flip_p,
     sign_needed,
     sign_test_p,
     tasks_needed,
@@ -76,6 +90,11 @@ __all__ = [
     "validate",
     "infer_spec",
     "eval_pair",
+    "eval_pair_trials",
+    "sign_flip_p",
+    "sign_flip_ci",
+    "pass_at_k",
+    "pass_power_k",
     "inferiority_p",
     "non_inferiority_p",
     "non_inferiority_needed",
@@ -86,6 +105,12 @@ __all__ = [
     "evaluate_guardrails",
     "read_ledger",
     "committed_from_ledger",
+    "fragment_key",
+    "fragment_filename",
+    "build_fragment",
+    "write_fragment",
+    "read_fragment",
+    "merge_fragments",
     "live_run",
     "exact_match",
     "contains",

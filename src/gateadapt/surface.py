@@ -69,11 +69,22 @@ class RunSurface:
         draws: int = 3,
         name: str | None = None,
         cache: EpisodeCache | None = None,
+        budget_usd: float | None = None,
     ):
+        if budget_usd is not None:
+            try:
+                bf = float(budget_usd)
+            except (TypeError, ValueError) as e:
+                raise InputError(f"budget_usd must be a finite number >= 0, got {budget_usd!r}") from e
+            if not math.isfinite(bf) or bf < 0.0:
+                raise InputError(f"budget_usd must be a finite number >= 0, got {budget_usd!r}")
+            budget_usd = bf
         self.run = run
         self.draws = max(1, int(draws))
         self.name = name or default_run_name(run)
         self.cache = cache if cache is not None else EpisodeCache()
+        self.budget_usd = budget_usd
+        self.spent_usd = 0.0  # cumulative cost_usd of fresh run() calls this session
         self.episodes = 0  # fresh run() calls this session
         self._lock = threading.Lock()
 
@@ -90,11 +101,21 @@ class RunSurface:
         key = self.cache.key(self.name, task.fingerprint, config)
         slot = min(idx, self.draws - 1)
         while True:
+            budget_exceeded: str | None = None
             with self._lock:
-                scores = self.cache._data.setdefault(key, [])
+                scores = self.cache._data.get(key, ())
                 if len(scores) > slot:
                     return scores[slot]
-                self.episodes += 1
+                if self.budget_usd is not None and self.spent_usd >= self.budget_usd:
+                    budget_exceeded = (
+                        f"budget cap exceeded before task {task.id!r}: "
+                        f"spent ${self.spent_usd:.4f} >= --budget-usd ${self.budget_usd:.4f}"
+                    )
+                else:
+                    self.episodes += 1
+            if budget_exceeded is not None:
+                self.flush()
+                raise AgentError(budget_exceeded)
             try:
                 raw = self.run(task, config)
             except (AgentError, InputError):
@@ -143,6 +164,8 @@ class RunSurface:
                     f"run() returned {score} on task {task.id!r}; scores must be in [0, 1]"
                 )
             with self._lock:
+                if meta and "cost_usd" in meta:
+                    self.spent_usd += float(meta["cost_usd"])
                 self.cache.append(key, score, meta=meta)
 
     def get_meta(self, task: Task, config: dict, idx: int) -> dict[str, Any]:

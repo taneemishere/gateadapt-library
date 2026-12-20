@@ -120,7 +120,10 @@ def format_markdown(
 
     for d in items:
         det = d.detail
-        verdict = f"**{_verdict_label(d)}**"
+        label = _verdict_label(d)
+        if det.get("provisional"):
+            label = f"{label} (PROVISIONAL)"
+        verdict = f"**{label}**"
         if "region_n" in det:
             region = (
                 f"fresh pool ({det['region_n']})"
@@ -166,6 +169,13 @@ def format_markdown(
                 for c in (f"`{d.artifact_id}`", verdict, region, diff_s, ci_s, p_s, wl_s, probe_s)
             )
             + " |"
+        )
+
+    if any(d.detail.get("provisional") for d in items):
+        lines.append("")
+        lines.append(
+            "> **Provisional PR verdict** — evaluated read-only against `ledger.jsonl`. "
+            "Final alpha budget check runs on merge to `main`."
         )
 
     # Per-artifact actionable details (narrowing, hints, flipped tasks, lifecycle)
@@ -243,6 +253,21 @@ def format_markdown(
                 details.append(f"{prefix}guardrails: " + ", ".join(gparts))
             for b in gr.get("breaches") or []:
                 details.append(f"{prefix}**guardrail breach** (`{b['rule']}`): {b['message']}")
+        if "trials" in det:
+            tr = det["trials"]
+            t_range = (
+                f"{tr['min_trials']}"
+                if tr["min_trials"] == tr["max_trials"]
+                else f"{tr['min_trials']}-{tr['max_trials']}"
+            )
+            tparts = [f"{t_range} trials/task ({tr['total_trials']} total, task-clustered)"]
+            if "pass_at_k" in tr:
+                pk = tr["pass_at_k"]
+                tparts.append(f"pass@{pk['k']} `{pk['cand']:.3f}` vs `{pk['base']:.3f}`")
+            if "pass_power_k" in tr:
+                pp = tr["pass_power_k"]
+                tparts.append(f"pass^{pp['k']} `{pp['cand']:.3f}` vs `{pp['base']:.3f}`")
+            details.append(f"{prefix}trials: " + ", ".join(tparts))
         if "pairing" in det:
             pr = det["pairing"]
             details.append(

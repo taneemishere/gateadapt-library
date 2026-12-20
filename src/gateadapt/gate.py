@@ -35,6 +35,7 @@ from .guardrails import Guardrails, evaluate_guardrails
 from .ledger import (
     _append,
     append_event,
+    build_fragment,
     committed_from_ledger,
     ledger_lock,
     lifecycle_from_ledger,
@@ -60,6 +61,7 @@ from .stats import (
     below_target_p,
     eval_conditional,
     eval_pair,
+    eval_pair_trials,
     fisher_p,
     gap_p,
     inferiority_p,
@@ -174,9 +176,15 @@ class Gate:
         mode: str = "superiority",
         margin: float = 0.02,
         guardrails: Guardrails | None = None,
+        trials: int = 1,
+        budget_usd: float | None = None,
+        task_trials: Mapping[str, int] | None = None,
+        ledger_read_only: bool = False,
     ):
         if int(workers) < 1:
             raise InputError(f"workers must be >= 1, got {workers}")
+        if int(trials) < 1:
+            raise InputError(f"trials must be >= 1, got {trials}")
         norm_mode = str(mode).strip().lower().replace("-", "_")
         if norm_mode not in ("superiority", "non_inferior"):
             raise InputError(
@@ -189,6 +197,11 @@ class Gate:
         if norm_mode == "non_inferior" and not (0.0 < margin_f < 1.0):
             raise InputError(f"non-inferiority margin must be in (0, 1), got {margin!r}")
         self.workers = int(workers)
+        self.trials = int(trials)
+        self.budget_usd = budget_usd
+        self._task_trials: dict[str, int] = (
+            {str(k): max(1, int(v)) for k, v in task_trials.items()} if task_trials else {}
+        )
         self.mode = norm_mode
         self.margin = margin_f
         self.guardrails = guardrails
@@ -222,7 +235,17 @@ class Gate:
         self.min_n = min_n
         self.seed = seed
         self.ledger_path = ledger_path
-        self.surface = RunSurface(run, draws=draws, name=name, cache=EpisodeCache(cache_path))
+        self.ledger_read_only = bool(ledger_read_only)
+        self.last_fragment: dict[str, Any] | None = None
+        self.fragments: list[dict[str, Any]] = []
+        max_t = max([self.trials, *self._task_trials.values()])
+        self.surface = RunSurface(
+            run,
+            draws=max(draws, max_t),
+            name=name,
+            cache=EpisodeCache(cache_path),
+            budget_usd=budget_usd,
+        )
         # a ledger path is load-bearing: the committed set rebuilds from it,
         # so stacked admission works across processes, not just CLI sessions
         self.committed: list[Mutation] = (
@@ -350,17 +373,20 @@ class Gate:
     def _emit_ledger(self, event: dict[str, Any]) -> None:
         if self._ledger_buffer is not None:
             self._ledger_buffer.append(event)
-        elif self.ledger_path:
+        elif self.ledger_path and not self.ledger_read_only:
             append_event(self.ledger_path, event)
 
     def _sync_pool_from_ledger(self, pool: AlphaPool, family: str) -> None:
         if not self.ledger_path:
             return
-        with ledger_lock(self.ledger_path):
+        if self.ledger_read_only:
             st = pools_from_ledger(self.ledger_path).get(family)
-            if st is not None:
-                pool._spent = st["spent"]
-                pool._look_index = st["looks"]
+        else:
+            with ledger_lock(self.ledger_path):
+                st = pools_from_ledger(self.ledger_path).get(family)
+        if st is not None:
+            pool._spent = st["spent"]
+            pool._look_index = st["looks"]
 
     def _reserve_look(self, pool: AlphaPool, family: str) -> float:
         """Allocate and spend the next look in memory and buffer the ledger
@@ -395,35 +421,80 @@ class Gate:
     ) -> tuple[PairedResult, list[tuple[str, dict[str, Any], dict[str, Any]]]]:
         # Draw slots synchronously in item order so --workers N gives the
         # exact same slot assignments and verdict as --workers 1.
-        slots = [rng.randrange(self.surface.draws) for _ in items]
         cfgs_a = [cfg_a(it) for it in items]
         cfgs_b = [cfg_b(it) for it in items]
-        if self.workers > 1 and len(items) > 1:
-            try:
-                with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
-                    pairs = list(
-                        pool.map(
-                            lambda args: self.surface.pair_at(*args),
-                            zip(items, cfgs_a, cfgs_b, slots, strict=True),
+        multi = self.trials > 1 or any(self._task_trials.get(it.id, 1) > 1 for it in items)
+        if not multi:
+            slots = [rng.randrange(self.surface.draws) for _ in items]
+            if self.workers > 1 and len(items) > 1:
+                try:
+                    with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
+                        pairs = list(
+                            pool.map(
+                                lambda args: self.surface.pair_at(*args),
+                                zip(items, cfgs_a, cfgs_b, slots, strict=True),
+                            )
                         )
-                    )
+                except Exception:
+                    # ThreadPoolExecutor.__exit__ already waited for in-flight peers
+                    # to finish; flush now so every completed paid episode persists
+                    self.surface.flush()
+                    raise
+                it_pairs = iter(pairs)
+                res = eval_pair(items, lambda _it: next(it_pairs))
+            else:
+                it_args = iter(zip(cfgs_a, cfgs_b, slots, strict=True))
+                res = eval_pair(
+                    items,
+                    lambda it: self.surface.pair_at(it, *next(it_args)),
+                )
+            meta_pairs = [
+                (it.id, *self.surface.pair_meta_at(it, ca, cb, s))
+                for it, ca, cb, s in zip(items, cfgs_a, cfgs_b, slots, strict=True)
+            ]
+            return res, meta_pairs
+
+        # Multi-trial per case: sample k_it distinct draw slots per task, keeping
+        # the task as the paired statistical unit (n == len(items), never trials).
+        slot_lists: list[list[int]] = []
+        for it in items:
+            k_it = self._task_trials.get(it.id, self.trials)
+            if self.surface.draws > k_it and not self._task_trials:
+                slot_lists.append(sorted(rng.sample(range(self.surface.draws), k_it)))
+            else:
+                slot_lists.append(list(range(k_it)))
+        flat_args: list[tuple[Task, dict, dict, int]] = [
+            (it, ca, cb, s)
+            for it, ca, cb, sl in zip(items, cfgs_a, cfgs_b, slot_lists, strict=True)
+            for s in sl
+        ]
+        if self.workers > 1 and len(flat_args) > 1:
+            try:
+                with ThreadPoolExecutor(max_workers=min(self.workers, len(flat_args))) as pool:
+                    flat_pairs = list(pool.map(lambda args: self.surface.pair_at(*args), flat_args))
             except Exception:
-                # ThreadPoolExecutor.__exit__ already waited for in-flight peers
-                # to finish; flush now so every completed paid episode persists
                 self.surface.flush()
                 raise
-            it_pairs = iter(pairs)
-            res = eval_pair(items, lambda _it: next(it_pairs))
         else:
-            it_args = iter(zip(cfgs_a, cfgs_b, slots, strict=True))
-            res = eval_pair(
-                items,
-                lambda it: self.surface.pair_at(it, *next(it_args)),
-            )
-        meta_pairs = [
-            (it.id, *self.surface.pair_meta_at(it, ca, cb, s))
-            for it, ca, cb, s in zip(items, cfgs_a, cfgs_b, slots, strict=True)
-        ]
+            flat_pairs = [self.surface.pair_at(*args) for args in flat_args]
+
+        grouped: list[tuple[list[float], list[float]]] = []
+        meta_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        pos = 0
+        for it, ca, cb, sl in zip(items, cfgs_a, cfgs_b, slot_lists, strict=True):
+            b_scores: list[float] = []
+            m_scores: list[float] = []
+            for j, s in enumerate(sl):
+                b_sc, m_sc = flat_pairs[pos]
+                pos += 1
+                b_scores.append(b_sc)
+                m_scores.append(m_sc)
+                bm, mm = self.surface.pair_meta_at(it, ca, cb, s)
+                meta_pairs.append((f"{it.id}#t{j + 1}", bm, mm))
+            grouped.append((b_scores, m_scores))
+        it_grouped = iter(grouped)
+        k_report = self.trials if self.trials > 1 else None
+        res = eval_pair_trials(items, lambda _it: next(it_grouped), k=k_report)
         return res, meta_pairs
 
     def _measure(
@@ -1215,6 +1286,8 @@ class Gate:
         if self.mode == "non_inferior":
             base_detail["mode"] = "non_inferior"
             base_detail["margin"] = self.margin
+        if m.trials_info is not None:
+            base_detail["trials"] = m.trials_info
         flipped = _flipped_summary(m)
         if flipped:
             base_detail["flipped"] = flipped
@@ -1332,6 +1405,8 @@ class Gate:
                 else:
                     base_detail.pop("flipped", None)
                 base_detail["ci95"] = base_detail["ci"]
+                if m2.trials_info is not None:
+                    base_detail["trials"] = m2.trials_info
                 if gr2 is not None:
                     base_detail["guardrails"] = gr2
                     if not gr2["passed"]:
@@ -1457,7 +1532,9 @@ class Gate:
         self._ledger_buffer = None
         decision = self._record(mutation, Verdict.COMMIT, detail, rng, pre_commit_snap=snap)
         if decision.verdict == Verdict.COMMIT:
-            if self.ledger_path and after_ledger:
+            if self.ledger_read_only and after_ledger and self.last_fragment is not None:
+                self.last_fragment["events"].extend(after_ledger)
+            elif self.ledger_path and not self.ledger_read_only and after_ledger:
                 with ledger_lock(self.ledger_path):
                     for ev in after_ledger:
                         _append(self.ledger_path, ev)
@@ -1492,7 +1569,9 @@ class Gate:
             narrowed, Verdict.SCOPE_CORRECT, detail, rng, original=mutation, pre_commit_snap=snap
         )
         if decision.verdict == Verdict.SCOPE_CORRECT:
-            if self.ledger_path and after_ledger:
+            if self.ledger_read_only and after_ledger and self.last_fragment is not None:
+                self.last_fragment["events"].extend(after_ledger)
+            elif self.ledger_path and not self.ledger_read_only and after_ledger:
                 with ledger_lock(self.ledger_path):
                     for ev in after_ledger:
                         _append(self.ledger_path, ev)
@@ -1535,7 +1614,7 @@ class Gate:
         pending_alpha = self._pending_alpha
         self._pending_alpha = []
         self.surface.flush()
-        if self.ledger_path:
+        if self.ledger_path and not self.ledger_read_only:
             with ledger_lock(self.ledger_path):
                 if pending_alpha:
                     fam = mutation.family_name
@@ -1588,6 +1667,29 @@ class Gate:
         else:
             self._publish_non_commit(mutation, verdict, detail)
             detail["state_after"] = self.artifact_state(mutation.id)["state"].value
+            if self.ledger_read_only:
+                detail["provisional"] = True
+            event_ro: dict[str, Any] = {
+                "event": "verdict",
+                "artifact": mutation.to_dict(),
+                "verdict": verdict.value,
+                "detail": {k: v for k, v in detail.items() if k != "provisional"},
+                "declared_scope": (original or mutation).scope_text,
+                "episodes": self.surface.episodes,
+            }
+            if verdict in (
+                Verdict.COMMIT,
+                Verdict.SCOPE_CORRECT,
+                Verdict.ABSTAIN_WITH_RECORD,
+            ):
+                event_ro["policy"] = self._current_policy()
+            self.last_fragment = build_fragment(
+                mutation_id=mutation.id,
+                family=mutation.family_name,
+                wealth=self.wealth,
+                events=[*pending_alpha, event_ro],
+            )
+            self.fragments.append(self.last_fragment)
         return Decision(artifact_id=mutation.id, verdict=verdict, detail=detail)
 
     # ---- lifecycle: re-audit committed mutations ------------------------------

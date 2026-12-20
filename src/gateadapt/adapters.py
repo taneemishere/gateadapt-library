@@ -78,11 +78,13 @@ class EvalScore:
     cost_usd: float | None = None
     latency_ms: float | None = None
     violations: tuple[str, ...] = ()
+    trials: tuple[float, ...] = ()
 
-    def to_run_value(self) -> float | dict[str, Any]:
+    def to_run_value(self, score_override: float | None = None) -> float | dict[str, Any]:
+        sc = self.score if score_override is None else score_override
         if self.cost_usd is None and self.latency_ms is None and not self.violations:
-            return self.score
-        out: dict[str, Any] = {"score": self.score}
+            return sc
+        out: dict[str, Any] = {"score": sc}
         if self.cost_usd is not None:
             out["cost_usd"] = self.cost_usd
         if self.latency_ms is not None:
@@ -312,27 +314,39 @@ def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
                 )
                 hint = f" (available: {', '.join(avail)})" if avail else ""
                 raise InputError(f"{where}: task {tid!r} has no scorer {scorer!r}{hint}")
+        trials_tuple: tuple[float, ...] = ()
+        if scorer is None and isinstance(obj.get("trials"), list):
+            raw_trials = obj["trials"]
+            if not raw_trials:
+                raise InputError(f"{where}: task {tid!r} has an empty 'trials' list")
+            t_vals = [
+                _coerce_score(tv, f"{where} (task {tid!r}, trial {ti})", allow_bool_strings=True)
+                for ti, tv in enumerate(raw_trials)
+            ]
+            trials_tuple = tuple(t_vals) if len(t_vals) > 1 else ()
+            score = sum(t_vals) / len(t_vals)
         else:
-            for key in ("score", "reward", "passed", "pass", "success"):
-                if key in obj and obj[key] is not None:
-                    raw_score = obj[key]
-                    found = True
-                    break
-            if not found and isinstance(obj.get("scores"), Mapping):
-                bag = obj["scores"]
-                if len(bag) == 1:
-                    raw_score = next(iter(bag.values()))
-                    found = True
-                elif len(bag) > 1:
-                    raise InputError(
-                        f"{where}: multiple scorers ({', '.join(sorted(bag))}); pass --scorer"
-                    )
             if not found:
-                raise InputError(f"{where}: task {tid!r} has no 'score' or 'passed' field")
+                for key in ("score", "reward", "passed", "pass", "success"):
+                    if key in obj and obj[key] is not None:
+                        raw_score = obj[key]
+                        found = True
+                        break
+                if not found and isinstance(obj.get("scores"), Mapping):
+                    bag = obj["scores"]
+                    if len(bag) == 1:
+                        raw_score = next(iter(bag.values()))
+                        found = True
+                    elif len(bag) > 1:
+                        raise InputError(
+                            f"{where}: multiple scorers ({', '.join(sorted(bag))}); pass --scorer"
+                        )
+                if not found:
+                    raise InputError(f"{where}: task {tid!r} has no 'score' or 'passed' field")
 
-        if isinstance(raw_score, Mapping) and "value" in raw_score:
-            raw_score = raw_score["value"]
-        score = _coerce_score(raw_score, f"{where} (task {tid!r})", allow_bool_strings=True)
+            if isinstance(raw_score, Mapping) and "value" in raw_score:
+                raw_score = raw_score["value"]
+            score = _coerce_score(raw_score, f"{where} (task {tid!r})", allow_bool_strings=True)
 
         tags: dict[str, Any] = {}
         for tkey in ("tags", "features"):
@@ -350,6 +364,7 @@ def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             cost_usd=meta.get("cost_usd"),
             latency_ms=meta.get("latency_ms"),
             violations=tuple(meta.get("violations") or ()),
+            trials=trials_tuple,
         )
     return out
 
@@ -538,6 +553,7 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
             latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
             violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
+            trials=tuple(vals) if len(vals) > 1 else (),
         )
         for tid, vals in by_id.items()
     }
@@ -765,6 +781,7 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
             latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
             violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
+            trials=tuple(vals) if len(vals) > 1 else (),
         )
         for tid, vals in by_id.items()
     }
@@ -924,6 +941,9 @@ def _normalize_run_input(
             tid = str(k)
             if isinstance(v, EvalScore):
                 score = _coerce_score(v.score, f"{label} (task {tid!r})")
+                t_vals = tuple(
+                    _coerce_score(tv, f"{label} (task {tid!r})") for tv in v.trials
+                ) if len(v.trials) > 1 else ()
                 out[tid] = EvalScore(
                     id=tid,
                     score=score,
@@ -931,15 +951,27 @@ def _normalize_run_input(
                     cost_usd=v.cost_usd,
                     latency_ms=v.latency_ms,
                     violations=tuple(v.violations),
+                    trials=t_vals,
                 )
             elif isinstance(v, Mapping):
-                raw_s = next(
-                    (v[key] for key in ("score", "reward", "passed", "pass", "success") if key in v and v[key] is not None),
-                    None,
-                )
-                if raw_s is None:
-                    raise InputError(f"{label} (task {tid!r}): mapping has no 'score' or 'passed' field")
-                score = _coerce_score(raw_s, f"{label} (task {tid!r})", allow_bool_strings=True)
+                t_vals = ()
+                if isinstance(v.get("trials"), list):
+                    if not v["trials"]:
+                        raise InputError(f"{label} (task {tid!r}): 'trials' must be non-empty")
+                    coerced = [
+                        _coerce_score(tv, f"{label} (task {tid!r})", allow_bool_strings=True)
+                        for tv in v["trials"]
+                    ]
+                    t_vals = tuple(coerced) if len(coerced) > 1 else ()
+                    score = sum(coerced) / len(coerced)
+                else:
+                    raw_s = next(
+                        (v[key] for key in ("score", "reward", "passed", "pass", "success") if key in v and v[key] is not None),
+                        None,
+                    )
+                    if raw_s is None:
+                        raise InputError(f"{label} (task {tid!r}): mapping has no 'score' or 'passed' field")
+                    score = _coerce_score(raw_s, f"{label} (task {tid!r})", allow_bool_strings=True)
                 tel = normalize_telemetry(v, f"{label} (task {tid!r})")
                 out[tid] = EvalScore(
                     id=tid,
@@ -948,6 +980,7 @@ def _normalize_run_input(
                     cost_usd=tel.get("cost_usd"),
                     latency_ms=tel.get("latency_ms"),
                     violations=tuple(tel.get("violations") or ()),
+                    trials=t_vals,
                 )
             else:
                 score = _coerce_score(v, f"{label} (task {tid!r})")
@@ -1024,6 +1057,8 @@ def compare_runs(
     min_n: int = 8,
     seed: int = 0,
     ledger_path: str | Path | None = None,
+    ledger_read_only: bool = False,
+    fragment_out: dict[str, Any] | None = None,
     intersect: bool = False,
 ) -> Decision:
     """Gate two pre-recorded eval runs through GateAdapt's statistical core.
@@ -1071,9 +1106,28 @@ def compare_runs(
         )
         score_table.update(reserve_scores)
 
+    task_trials_map: dict[str, int] = {}
+    for tid, (b_ev, c_ev) in score_table.items():
+        b_len = len(b_ev.trials) if b_ev.trials else 1
+        c_len = len(c_ev.trials) if c_ev.trials else 1
+        k_t = min(b_len, c_len)
+        if k_t > 1:
+            task_trials_map[tid] = k_t
+
+    call_idx: dict[tuple[str, bool], int] = {}
+
     def offline_run(task: Task, config: dict) -> float | dict[str, Any]:
         b_ev, c_ev = score_table[task.id]
-        return (c_ev if config.get("__gateadapt_compare__") else b_ev).to_run_value()
+        is_cand = bool(config.get("__gateadapt_compare__"))
+        ev = c_ev if is_cand else b_ev
+        if task.id in task_trials_map:
+            key = (task.id, is_cand)
+            idx = call_idx.get(key, 0)
+            call_idx[key] = idx + 1
+            t_seq = ev.trials if ev.trials else (ev.score,)
+            sc = t_seq[min(idx, len(t_seq) - 1)]
+            return ev.to_run_value(score_override=sc)
+        return ev.to_run_value()
 
     cid = artifact_id
     if not cid:
@@ -1126,9 +1180,11 @@ def compare_runs(
         min_n=min_n,
         seed=seed,
         ledger_path=str(ledger_path) if ledger_path else None,
+        ledger_read_only=ledger_read_only,
         mode=mode,
         margin=margin,
         guardrails=guardrails,
+        task_trials=task_trials_map or None,
     )
     # Offline score files only carry two arms for THIS (base, cand) pair; they
     # cannot re-run hypothetical 4-arm combinations against earlier unrelated
@@ -1138,6 +1194,9 @@ def compare_runs(
     gate.deferred = []
 
     decision = gate.admit({}, mut)
+    if fragment_out is not None and gate.last_fragment is not None:
+        fragment_out.clear()
+        fragment_out.update(gate.last_fragment)
     if intersect:
         probe_dropped = bool(probe_meta and (probe_meta["only_base"] or probe_meta["only_cand"]))
         res_dropped = bool(reserve_meta and (reserve_meta["only_base"] or reserve_meta["only_cand"]))

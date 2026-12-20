@@ -6,9 +6,11 @@ an event, not a deletion).
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -212,3 +214,266 @@ def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
     out["deferred"] = list(deferred.values())
     out["deferred_policies"] = deferred_policies
     return out
+
+
+# ---------------------------------------------------------------------------
+# Cross-PR ledger fragments (keyed by PR number + mutation ID, replayed on main)
+# ---------------------------------------------------------------------------
+
+FRAGMENT_SCHEMA_VERSION = 1
+
+
+def _validate_pr_number(pr_number: int | str) -> int:
+    if isinstance(pr_number, bool):
+        raise InputError(f"pr_number must be a positive integer, got {pr_number!r}")
+    try:
+        num = int(str(pr_number).strip())
+    except ValueError as e:
+        raise InputError(f"pr_number must be a positive integer, got {pr_number!r}") from e
+    if num <= 0:
+        raise InputError(f"pr_number must be a positive integer, got {pr_number!r}")
+    return num
+
+
+def fragment_key(pr_number: int | str, mutation_id: str) -> str:
+    """Stable identity for a PR ledger fragment: PR number + mutation ID
+    (never commit SHA, which changes on rebase or force-push)."""
+    num = _validate_pr_number(pr_number)
+    if not isinstance(mutation_id, str) or not mutation_id.strip():
+        raise InputError(f"mutation_id must be a non-empty string, got {mutation_id!r}")
+    return f"pr-{num}:{mutation_id}"
+
+
+def fragment_filename(pr_number: int | str, mutation_id: str) -> str:
+    """Deterministic, filesystem-safe filename for a PR fragment keyed by
+    PR number + mutation ID. Rebasing or force-pushing the same PR overwrites
+    the same fragment file instead of creating duplicates."""
+    num = _validate_pr_number(pr_number)
+    if not isinstance(mutation_id, str) or not mutation_id.strip():
+        raise InputError(f"mutation_id must be a non-empty string, got {mutation_id!r}")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", mutation_id.strip()).strip("._-") or "mut"
+    slug = slug[:40]
+    digest = hashlib.sha256(mutation_id.encode("utf-8")).hexdigest()[:8]
+    return f"pr-{num}-{slug}-{digest}.json"
+
+
+def build_fragment(
+    *,
+    mutation_id: str,
+    family: str,
+    wealth: float,
+    events: list[dict[str, Any]],
+    pr_number: int | str | None = None,
+) -> dict[str, Any]:
+    """Construct a serializable cross-PR ledger fragment."""
+    frag: dict[str, Any] = {
+        "schema_version": FRAGMENT_SCHEMA_VERSION,
+        "mutation_id": mutation_id,
+        "family": family,
+        "wealth": float(wealth),
+        "created_at": round(time.time(), 3),
+        "events": events,
+    }
+    if pr_number is not None:
+        num = _validate_pr_number(pr_number)
+        frag["pr_number"] = num
+        frag["fragment_key"] = fragment_key(num, mutation_id)
+    return frag
+
+
+def write_fragment(
+    dest: str | Path,
+    fragment: dict[str, Any],
+    *,
+    is_dir: bool = False,
+) -> Path:
+    """Write a PR ledger fragment JSON to a file path or auto-named inside a directory."""
+    p = Path(dest)
+    if is_dir or (p.exists() and p.is_dir()):
+        pr_num = fragment.get("pr_number")
+        if pr_num is None:
+            raise InputError("--pr-number is required when writing to a fragment directory")
+        mid = str(fragment.get("mutation_id", ""))
+        p.mkdir(parents=True, exist_ok=True)
+        out_path = p / fragment_filename(pr_num, mid)
+    else:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        out_path = p
+    out_path.write_text(json.dumps(fragment, indent=2) + "\n", encoding="utf-8")
+    return out_path
+
+
+def read_fragment(path: str | Path) -> dict[str, Any]:
+    p = Path(path)
+    if not p.is_file():
+        raise InputError(f"fragment {p}: no such file")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise InputError(f"fragment {p}: invalid JSON ({e})") from e
+    if not isinstance(data, dict):
+        raise InputError(f"fragment {p}: expected a JSON object")
+    if data.get("schema_version") != FRAGMENT_SCHEMA_VERSION:
+        raise InputError(
+            f"fragment {p}: unsupported schema_version {data.get('schema_version')!r}"
+        )
+    if not isinstance(data.get("events"), list):
+        raise InputError(f"fragment {p}: missing 'events' list")
+    if not isinstance(data.get("family"), str) or not data["family"]:
+        raise InputError(f"fragment {p}: missing 'family'")
+    if "wealth" not in data:
+        raise InputError(f"fragment {p}: missing 'wealth'")
+    try:
+        w = float(data["wealth"])
+    except (TypeError, ValueError) as e:
+        raise InputError(f"fragment {p}: invalid 'wealth' ({data['wealth']!r})") from e
+    if w <= 0.0:
+        raise InputError(f"fragment {p}: 'wealth' must be > 0, got {w}")
+    return data
+
+
+def _expand_fragment_paths(sources: Sequence[str | Path]) -> list[Path]:
+    paths: list[Path] = []
+    for src in sources:
+        p = Path(src)
+        if p.is_dir():
+            dir_files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix == ".json")
+            # Sort directory fragments deterministically by (pr_number, filename)
+            def _sort_key(fp: Path) -> tuple[int, str]:
+                m = re.match(r"^pr-(\d+)-", fp.name)
+                return (int(m.group(1)) if m else 10**9, fp.name)
+
+            paths.extend(sorted(dir_files, key=_sort_key))
+        elif p.is_file():
+            paths.append(p)
+        else:
+            raise InputError(f"fragment path not found: {p}")
+    return paths
+
+
+def merge_fragments(
+    ledger_path: str | Path,
+    sources: Sequence[str | Path],
+    *,
+    wealth: float | None = None,
+    delete_merged: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Replay PR ledger fragments into `ledger_path` in merge order under
+    `ledger_lock`.
+
+    Two PRs evaluated in read-only mode against the same main ledger can both
+    see the same remaining alpha. Replaying fragments in merge order catches
+    that race: if a fragment's spend/refund trace no longer fits the remaining
+    family budget, it is REFUSED without writing any of its events.
+    """
+    frag_paths = _expand_fragment_paths(sources)
+    loaded = [(fp, read_fragment(fp)) for fp in frag_paths]
+
+    merged: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    with ledger_lock(ledger_path):
+        existing_events = read_ledger(ledger_path)
+        already_keys: set[str] = {
+            str(ev["fragment_key"])
+            for ev in existing_events
+            if ev.get("fragment_key")
+        }
+        pools: dict[str, dict[str, Any]] = {}
+        for ev in existing_events:
+            kind = ev.get("event")
+            if kind not in ("look_spend", "look_refund"):
+                continue
+            st = pools.setdefault(ev["family"], {"spent": 0.0, "looks": 0})
+            if kind == "look_spend":
+                st["spent"] += float(ev["alpha"])
+                st["looks"] += 1
+            else:
+                st["spent"] = max(0.0, st["spent"] - float(ev["alpha"]))
+
+        for fp, frag in loaded:
+            fam = frag["family"]
+            mid = str(frag.get("mutation_id", ""))
+            pr_num = frag.get("pr_number")
+            fkey = frag.get("fragment_key") or (
+                fragment_key(pr_num, mid) if pr_num is not None and mid else None
+            )
+            if fkey and fkey in already_keys:
+                skipped.append({
+                    "path": str(fp),
+                    "pr_number": pr_num,
+                    "mutation_id": mid,
+                    "family": fam,
+                    "reason": "already_merged",
+                })
+                continue
+
+            eff_wealth = float(wealth) if wealth is not None else float(frag["wealth"])
+            st = pools.setdefault(fam, {"spent": 0.0, "looks": 0})
+            sim_spent = float(st["spent"])
+            sim_looks = int(st["looks"])
+            fits = True
+            failed_needed = 0.0
+            failed_remaining = 0.0
+
+            for ev in frag["events"]:
+                kind = ev.get("event")
+                if kind == "look_spend":
+                    alpha_ev = float(ev["alpha"])
+                    rem = eff_wealth - sim_spent
+                    if rem < alpha_ev - 1e-12:
+                        fits = False
+                        failed_needed = alpha_ev
+                        failed_remaining = max(0.0, rem)
+                        break
+                    sim_spent += alpha_ev
+                    sim_looks += 1
+                elif kind == "look_refund":
+                    sim_spent = max(0.0, sim_spent - float(ev["alpha"]))
+
+            if not fits:
+                refused.append({
+                    "path": str(fp),
+                    "pr_number": pr_num,
+                    "mutation_id": mid,
+                    "family": fam,
+                    "reason": "family_budget_exhausted",
+                    "remaining": round(failed_remaining, 6),
+                    "needed": round(failed_needed, 6),
+                    "wealth": eff_wealth,
+                })
+                continue
+
+            verdict_val = ""
+            for ev in frag["events"]:
+                ev_copy = dict(ev)
+                if ev_copy.get("event") == "verdict":
+                    verdict_val = str(ev_copy.get("verdict", ""))
+                    if isinstance(ev_copy.get("detail"), dict):
+                        det = dict(ev_copy["detail"])
+                        det.pop("provisional", None)
+                        ev_copy["detail"] = det
+                    if pr_num is not None:
+                        ev_copy["pr_number"] = pr_num
+                    if fkey:
+                        ev_copy["fragment_key"] = fkey
+                _append(ledger_path, ev_copy)
+
+            st["spent"] = sim_spent
+            st["looks"] = sim_looks
+            if fkey:
+                already_keys.add(fkey)
+            merged.append({
+                "path": str(fp),
+                "pr_number": pr_num,
+                "mutation_id": mid,
+                "family": fam,
+                "verdict": verdict_val,
+            })
+
+    if delete_merged:
+        for item in merged:
+            Path(item["path"]).unlink(missing_ok=True)
+
+    return {"merged": merged, "refused": refused, "skipped": skipped}

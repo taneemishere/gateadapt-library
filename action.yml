@@ -99,6 +99,14 @@ inputs:
     description: "Draw slots per item (admit mode)"
     required: false
     default: "3"
+  trials:
+    description: "Paired trials per task, clustered by case (admit mode)"
+    required: false
+    default: "1"
+  budget-usd:
+    description: "Hard cumulative spend cap in USD (admit mode; exits 4 and flushes cache on stop)"
+    required: false
+    default: ""
   workers:
     description: "Parallel worker threads for task execution (admit mode)"
     required: false
@@ -110,6 +118,22 @@ inputs:
     default: ""
   ledger:
     description: "Ledger JSONL path"
+    required: false
+    default: ""
+  ledger-read-only:
+    description: "Read ledger.jsonl without writing and mark PR verdict provisional (true/false)"
+    required: false
+    default: "false"
+  fragment-dir:
+    description: "Directory to write PR ledger fragment keyed by PR number + mutation ID"
+    required: false
+    default: ""
+  write-fragment:
+    description: "Explicit file path to write PR ledger fragment JSON"
+    required: false
+    default: ""
+  pr-number:
+    description: "PR number for fragment identity (defaults to github.event.pull_request.number)"
     required: false
     default: ""
   alpha:
@@ -234,9 +258,15 @@ runs:
         GA_CACHE: ${{ inputs.cache }}
         GA_CODE: ${{ inputs.code }}
         GA_DRAWS: ${{ inputs.draws }}
+        GA_TRIALS: ${{ inputs.trials }}
+        GA_BUDGET_USD: ${{ inputs.budget-usd }}
         GA_WORKERS: ${{ inputs.workers }}
         GA_TASKS: ${{ inputs.tasks }}
         GA_LEDGER: ${{ inputs.ledger }}
+        GA_LEDGER_READ_ONLY: ${{ inputs.ledger-read-only }}
+        GA_FRAGMENT_DIR: ${{ inputs.fragment-dir }}
+        GA_WRITE_FRAGMENT: ${{ inputs.write-fragment }}
+        GA_PR_NUMBER: ${{ inputs.pr-number || github.event.pull_request.number }}
         GA_ALPHA: ${{ inputs.alpha }}
         GA_MIN_N: ${{ inputs.min-n }}
         GA_SEED: ${{ inputs.seed }}
@@ -299,6 +329,8 @@ runs:
                 ("--code", "GA_CODE"),
                 ("--ledger", "GA_LEDGER"),
                 ("--draws", "GA_DRAWS"),
+                ("--trials", "GA_TRIALS"),
+                ("--budget-usd", "GA_BUDGET_USD"),
                 ("--workers", "GA_WORKERS"),
                 ("--alpha", "GA_ALPHA"),
                 ("--min-n", "GA_MIN_N"),
@@ -318,10 +350,16 @@ runs:
             ("--max-cost-increase-pct", "GA_MAX_COST_INCREASE_PCT"),
             ("--max-p95-latency-ms", "GA_MAX_P95_LATENCY_MS"),
             ("--max-latency-increase-pct", "GA_MAX_LATENCY_INCREASE_PCT"),
+            ("--fragment-dir", "GA_FRAGMENT_DIR"),
+            ("--write-fragment", "GA_WRITE_FRAGMENT"),
         ):
             val = env(key)
             if val:
                 argv += [flag, val]
+        if env("GA_LEDGER_READ_ONLY").lower() == "true":
+            argv.append("--ledger-read-only")
+        if env("GA_PR_NUMBER") and (env("GA_FRAGMENT_DIR") or env("GA_WRITE_FRAGMENT")):
+            argv += ["--pr-number", env("GA_PR_NUMBER")]
         for rule in env("GA_ZERO_TOLERANCE").split(","):
             rule = rule.strip()
             if rule:

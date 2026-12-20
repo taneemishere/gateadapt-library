@@ -9,8 +9,11 @@ paired z-test, with the sign test as the small-count fallback.
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 import math
-from collections.abc import Callable
+import random
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Any
@@ -30,6 +33,12 @@ class PairedResult:
     # every score in {0, 1}: the panel is a 2x2 table and exact McNemar
     # (the sign test on discordant pairs) is the valid test at any size
     binary: bool = False
+    # True when any task has > 1 paired trial: the task remains the paired unit
+    # and superiority uses an exact sign-flip permutation test on per-task mean diffs
+    clustered: bool = False
+    # Informational multi-trial summary (trials per task, unbiased pass@k / pass^k);
+    # never used in verdict decisions.
+    trials_info: dict[str, Any] | None = None
 
     @property
     def base_mean(self) -> float:
@@ -71,6 +80,10 @@ class PairedResult:
         """
         if self.n == 0:
             return (-1.0, 1.0)
+        if self.clustered:
+            diffs = [r["diff"] for r in self.per_item]
+            lo, hi = sign_flip_ci(diffs, level=level)
+            return min(lo, self.diff), max(hi, self.diff)
         z = NormalDist().inv_cdf(0.5 + level / 2)
         if not self.decides_by_sign_test:
             half = z * self.diff_se
@@ -142,7 +155,10 @@ class PairedResult:
         """Whether `p` is the exact sign test: always for binary scores
         (the z-test drifts above nominal on discrete diffs, ~6% at a 5%
         alpha on 100 items), otherwise below _MIN_DISCORDANT discordant
-        pairs or on a degenerate diff distribution."""
+        pairs or on a degenerate diff distribution. Multi-trial clustered
+        panels decide by the exact sign-flip permutation test instead."""
+        if self.clustered:
+            return False
         discordant = self.wins + self.losses
         return (
             self.binary
@@ -153,11 +169,12 @@ class PairedResult:
 
     @property
     def p(self) -> float:
-        """Two-sided normal p on the paired diff. With fewer than
-        _MIN_DISCORDANT discordant pairs the z tail reads anti-
-        conservative (a handful of wins or losses looks like a tight se),
-        so the exact sign test, the McNemar statistic, is the bound. The
-        same fallback covers a degenerate diff distribution."""
+        """Two-sided p on the paired diff. Multi-trial clustered panels use
+        the exact sign-flip permutation test on per-task mean diffs; single-trial
+        binary or low-discordant panels use the exact McNemar sign test;
+        remaining continuous panels use the paired z-test."""
+        if self.clustered:
+            return sign_flip_p([r["diff"] for r in self.per_item])
         if self.decides_by_sign_test:
             return sign_test_p(self.wins, self.losses)
         z = abs(self.diff) / self.diff_se
@@ -192,6 +209,279 @@ def eval_pair(
         se = math.sqrt(var / n)
     binary = all(r["base"] in (0.0, 1.0) and r["mut"] in (0.0, 1.0) for r in rows)
     return PairedResult(n, wins, losses, diff, se, rows, binary)
+
+
+_SIGN_FLIP_EXACT_MAX = 20
+_SIGN_FLIP_MC_SAMPLES = 10_000
+
+
+def _signed_sums(vals: Sequence[float]) -> list[float]:
+    sums = [0.0]
+    for v in vals:
+        sums = [s + v for s in sums] + [s - v for s in sums]
+    return sums
+
+
+def _sign_flip_seed(n: int) -> int:
+    return int.from_bytes(hashlib.sha256(f"gateadapt-sign-flip-{n}".encode()).digest()[:8], "big")
+
+
+def _sign_flip_one_sided_p(
+    diffs: Sequence[float],
+    *,
+    mc_signs: list[list[int]] | None = None,
+) -> float:
+    """One-sided upper tail P(sum(s_i * d_i) >= sum(d_i)) under uniform random
+    sign flips s_i in {-1, +1}. Exact via meet-in-the-middle for <= 20 non-zero
+    diffs; deterministic Phipson-Smyth Monte Carlo for larger panels."""
+    nz = [float(d) for d in diffs if abs(d) > 1e-12]
+    m = len(nz)
+    if m == 0:
+        return 1.0
+    obs = sum(nz)
+    if m <= _SIGN_FLIP_EXACT_MAX:
+        half = m // 2
+        left = _signed_sums(nz[:half])
+        right = sorted(_signed_sums(nz[half:]))
+        n_r = len(right)
+        ge = sum(n_r - bisect.bisect_left(right, obs - 1e-12 - s_l) for s_l in left)
+        return ge / (1 << m)
+    if mc_signs is None:
+        rng = random.Random(_sign_flip_seed(m))
+        ge = 0
+        for _ in range(_SIGN_FLIP_MC_SAMPLES):
+            s = sum(d if rng.getrandbits(1) else -d for d in nz)
+            if s >= obs - 1e-12:
+                ge += 1
+        return (ge + 1) / (_SIGN_FLIP_MC_SAMPLES + 1)
+    # When mc_signs is provided (CI bisection), rows correspond to all len(diffs) items
+    obs_all = sum(diffs)
+    ge = 0
+    for signs in mc_signs:
+        s = sum(sg * d for sg, d in zip(signs, diffs, strict=True))
+        if s >= obs_all - 1e-12:
+            ge += 1
+    return (ge + 1) / (len(mc_signs) + 1)
+
+
+def sign_flip_p(diffs: Sequence[float]) -> float:
+    """Exact two-sided sign-flip permutation p-value on per-task mean diffs.
+    The task is the paired unit, so k trials per task never inflate n."""
+    nz = [float(d) for d in diffs if abs(d) > 1e-12]
+    if not nz:
+        return 1.0
+    obs = sum(nz)
+    if abs(obs) <= 1e-12:
+        return 1.0
+    tail = _sign_flip_one_sided_p(nz if obs > 0 else [-d for d in nz])
+    return min(1.0, 2.0 * tail)
+
+
+def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, float]:
+    """Two-sided confidence interval inverting `sign_flip_p` at `level`:
+    `lo > 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) > 0`,
+    `hi < 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) < 0`."""
+    n = len(diffs)
+    if n == 0:
+        return (-1.0, 1.0)
+    mean_d = sum(diffs) / n
+    alpha_half = (1.0 - level) / 2.0
+    if n <= _SIGN_FLIP_EXACT_MAX:
+        mc_signs = None
+    else:
+        rng = random.Random(_sign_flip_seed(n))
+        # Use 2000 shared sign vectors for fast, monotone CI inversion,
+        # pinned at theta=0 to match sign_flip_p's decision boundary exactly.
+        mc_signs = [[1 if rng.getrandbits(1) else -1 for _ in range(n)] for _ in range(2000)]
+
+    def _p_lower(theta: float) -> float:
+        if abs(theta) <= 1e-15:
+            nz = [float(d) for d in diffs if abs(d) > 1e-12]
+            return _sign_flip_one_sided_p(nz) if nz else 1.0
+        shifted = [d - theta for d in diffs]
+        if len(shifted) <= _SIGN_FLIP_EXACT_MAX:
+            return _sign_flip_one_sided_p(shifted)
+        return _sign_flip_one_sided_p(shifted, mc_signs=mc_signs)
+
+    def _p_upper(theta: float) -> float:
+        if abs(theta) <= 1e-15:
+            nz = [-float(d) for d in diffs if abs(d) > 1e-12]
+            return _sign_flip_one_sided_p(nz) if nz else 1.0
+        shifted = [theta - d for d in diffs]
+        if len(shifted) <= _SIGN_FLIP_EXACT_MAX:
+            return _sign_flip_one_sided_p(shifted)
+        return _sign_flip_one_sided_p(shifted, mc_signs=mc_signs)
+
+    # Lower bound: largest theta in [-1, mean_d] with _p_lower(theta) < alpha_half
+    if _p_lower(-1.0) >= alpha_half:
+        lo = -1.0
+    else:
+        a, b = -1.0, mean_d
+        for _ in range(28):
+            mid = 0.5 * (a + b)
+            if _p_lower(mid) < alpha_half:
+                a = mid
+            else:
+                b = mid
+        lo = a
+
+    # Upper bound: smallest theta in [mean_d, 1] with _p_upper(theta) < alpha_half
+    if _p_upper(1.0) >= alpha_half:
+        hi = 1.0
+    else:
+        a, b = mean_d, 1.0
+        for _ in range(28):
+            mid = 0.5 * (a + b)
+            if _p_upper(mid) < alpha_half:
+                b = mid
+            else:
+                a = mid
+        hi = b
+
+    # Pin sign agreement at 0 so Monte Carlo variance never disagrees with sign_flip_p
+    p0 = sign_flip_p(diffs)
+    if p0 >= 1.0 - level:
+        lo = min(lo, 0.0)
+        hi = max(hi, 0.0)
+    elif mean_d > 0:
+        lo = max(lo, 1e-9)
+    elif mean_d < 0:
+        hi = min(hi, -1e-9)
+    return max(-1.0, min(lo, mean_d)), min(1.0, max(hi, mean_d))
+
+
+def pass_at_k(trials_per_task: Sequence[Sequence[float]], k: int) -> tuple[float | None, int]:
+    """Unbiased Chen et al. (2021) pass@k estimator averaged over tasks that
+    have at least `k` binary ({0, 1}) trials. Returns (estimate_or_None, eligible_tasks)."""
+    if k < 1:
+        return None, 0
+    vals: list[float] = []
+    for scores in trials_per_task:
+        n = len(scores)
+        if n < k or not all(s in (0.0, 1.0) for s in scores):
+            continue
+        c = sum(1 for s in scores if s == 1.0)
+        vals.append(1.0 - math.comb(n - c, k) / math.comb(n, k))
+    if not vals:
+        return None, 0
+    return sum(vals) / len(vals), len(vals)
+
+
+def pass_power_k(trials_per_task: Sequence[Sequence[float]], k: int) -> tuple[float | None, int]:
+    """Unbiased pass^k (all k trials pass) estimator averaged over tasks that
+    have at least `k` binary ({0, 1}) trials. Returns (estimate_or_None, eligible_tasks)."""
+    if k < 1:
+        return None, 0
+    vals: list[float] = []
+    for scores in trials_per_task:
+        n = len(scores)
+        if n < k or not all(s in (0.0, 1.0) for s in scores):
+            continue
+        c = sum(1 for s in scores if s == 1.0)
+        vals.append(math.comb(c, k) / math.comb(n, k))
+    if not vals:
+        return None, 0
+    return sum(vals) / len(vals), len(vals)
+
+
+def summarize_trials(
+    base_trials: Sequence[Sequence[float]],
+    cand_trials: Sequence[Sequence[float]],
+    *,
+    k: int | None = None,
+) -> dict[str, Any]:
+    """Informational multi-trial summary (trial counts + unbiased pass@k and
+    pass^k when tasks have >= k binary trials). Never affects verdicts."""
+    counts = [min(len(b), len(c)) for b, c in zip(base_trials, cand_trials, strict=True)]
+    if not counts:
+        return {"tasks": 0, "min_trials": 0, "max_trials": 0, "total_trials": 0}
+    target_k = k if k is not None else min(counts)
+    info: dict[str, Any] = {
+        "tasks": len(counts),
+        "min_trials": min(counts),
+        "max_trials": max(counts),
+        "total_trials": sum(counts),
+    }
+    if target_k >= 2:
+        info["k"] = target_k
+        b_at, n_b = pass_at_k(base_trials, target_k)
+        c_at, n_c = pass_at_k(cand_trials, target_k)
+        b_pow, _ = pass_power_k(base_trials, target_k)
+        c_pow, _ = pass_power_k(cand_trials, target_k)
+        if b_at is not None and c_at is not None:
+            info["pass_at_k"] = {
+                "k": target_k,
+                "base": b_at,
+                "cand": c_at,
+                "eligible_tasks": min(n_b, n_c),
+            }
+        if b_pow is not None and c_pow is not None:
+            info["pass_power_k"] = {
+                "k": target_k,
+                "base": b_pow,
+                "cand": c_pow,
+                "eligible_tasks": min(n_b, n_c),
+            }
+    return info
+
+
+def eval_pair_trials(
+    items: list[Any],
+    outcome_trials: Callable[[Any], tuple[Sequence[float], Sequence[float]]],
+    *,
+    k: int | None = None,
+) -> PairedResult:
+    """Pair base vs mutated with k >= 1 paired trials per task. The task
+    remains the paired unit (n == len(items), never total trials)."""
+    rows: list[dict[str, Any]] = []
+    base_all: list[list[float]] = []
+    mut_all: list[list[float]] = []
+    wins = losses = 0
+    max_t = 0
+    for it in items:
+        b_seq, m_seq = outcome_trials(it)
+        b_list = [float(x) for x in b_seq]
+        m_list = [float(x) for x in m_seq]
+        t_cnt = min(len(b_list), len(m_list))
+        if t_cnt == 0:
+            continue
+        b_list = b_list[:t_cnt]
+        m_list = m_list[:t_cnt]
+        max_t = max(max_t, t_cnt)
+        b_mean = sum(b_list) / t_cnt
+        m_mean = sum(m_list) / t_cnt
+        d = m_mean - b_mean
+        if d > 1e-12:
+            wins += 1
+        elif d < -1e-12:
+            losses += 1
+        row: dict[str, Any] = {
+            "id": getattr(it, "id", str(it)),
+            "base": b_mean,
+            "mut": m_mean,
+            "diff": d,
+        }
+        if t_cnt > 1:
+            row["trials"] = t_cnt
+        rows.append(row)
+        base_all.append(b_list)
+        mut_all.append(m_list)
+    n = len(rows)
+    if not n:
+        return PairedResult(0, 0, 0, 0.0, 0.0, [])
+    diffs = [r["diff"] for r in rows]
+    diff = sum(diffs) / n
+    se = 0.0
+    if n > 1:
+        var = sum((d - diff) ** 2 for d in diffs) / (n - 1)
+        se = math.sqrt(var / n)
+    if max_t <= 1:
+        binary = all(r["base"] in (0.0, 1.0) and r["mut"] in (0.0, 1.0) for r in rows)
+        return PairedResult(n, wins, losses, diff, se, rows, binary)
+    trials_info = summarize_trials(base_all, mut_all, k=k)
+    return PairedResult(
+        n, wins, losses, diff, se, rows, binary=False, clustered=True, trials_info=trials_info
+    )
 
 
 @dataclass

@@ -24,6 +24,7 @@ from .decks import Deck, DeckRole, load_tasks
 from .errors import AgentError, InputError
 from .gate import Gate
 from .guardrails import Guardrails
+from .ledger import fragment_key, merge_fragments, write_fragment
 from .models import LifecycleState, Mutation, Verdict
 from .replay import format_replay, replay
 from .report import format_json, format_junit, format_markdown
@@ -155,17 +156,49 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         seed=args.seed,
         cache_path=getattr(args, "cache", None),
         ledger_path=getattr(args, "ledger", None),
+        ledger_read_only=_is_ledger_read_only(args),
         name=name,
         workers=getattr(args, "workers", 1),
         mode=getattr(args, "mode", "superiority"),
         margin=getattr(args, "margin", 0.02),
         guardrails=_build_guardrails(args),
+        trials=getattr(args, "trials", 1),
+        budget_usd=getattr(args, "budget_usd", None),
     )
+
+
+def _is_ledger_read_only(args) -> bool:
+    return bool(
+        getattr(args, "ledger_read_only", False)
+        or getattr(args, "write_fragment", None)
+        or getattr(args, "fragment_dir", None)
+    )
+
+
+def _maybe_write_fragment(args, fragment: dict[str, Any] | None) -> Path | None:
+    wf = getattr(args, "write_fragment", None)
+    fdir = getattr(args, "fragment_dir", None)
+    if not wf and not fdir:
+        return None
+    if fragment is None:
+        return None
+    frag = dict(fragment)
+    pr_raw = getattr(args, "pr_number", None) or os.environ.get("GITHUB_PR_NUMBER")
+    if pr_raw is not None and str(pr_raw).strip():
+        from .ledger import _validate_pr_number
+
+        pr_num = _validate_pr_number(pr_raw)
+        frag["pr_number"] = pr_num
+        frag["fragment_key"] = fragment_key(pr_num, str(frag.get("mutation_id", "")))
+    if fdir:
+        return write_fragment(fdir, frag, is_dir=True)
+    return write_fragment(wf, frag, is_dir=False)
 
 
 def _print_verdict(d) -> None:
     det = d.detail
-    print(f"verdict: {d.verdict.value}")
+    prov = " (PROVISIONAL — read-only ledger; replayed on merge)" if det.get("provisional") else ""
+    print(f"verdict: {d.verdict.value}{prov}")
     if "region_n" in det:
         # a synthesis verdict rests on the fresh test pool, not the dev deck,
         # so "n/dev_n" would read as a share of dev items it isn't
@@ -247,6 +280,21 @@ def _print_verdict(d) -> None:
             print("  guardrails: " + " · ".join(gparts))
         for b in gr.get("breaches") or []:
             print(f"  guardrail breach ({b['rule']}): {b['message']}")
+    if "trials" in det:
+        tr = det["trials"]
+        t_range = (
+            f"{tr['min_trials']}"
+            if tr["min_trials"] == tr["max_trials"]
+            else f"{tr['min_trials']}-{tr['max_trials']}"
+        )
+        tparts = [f"{t_range} trials/task ({tr['total_trials']} total, task-clustered)"]
+        if "pass_at_k" in tr:
+            pk = tr["pass_at_k"]
+            tparts.append(f"pass@{pk['k']} {pk['cand']:.3f} vs {pk['base']:.3f}")
+        if "pass_power_k" in tr:
+            pp = tr["pass_power_k"]
+            tparts.append(f"pass^{pp['k']} {pp['cand']:.3f} vs {pp['base']:.3f}")
+        print("  trials: " + " · ".join(tparts))
     if "transfer_probe" in det:
         print(f"  transfer probe: {det['transfer_probe']}")
     if "pairing" in det:
@@ -325,6 +373,7 @@ def cmd_admit(args) -> int:
         mut = _load_mutation(args.mutation)
         gate = _build_gate(args)
         d = gate.admit(cfg, mut)
+        _maybe_write_fragment(args, gate.last_fragment)
         _emit_single(
             args, d, suite_name="gateadapt.admit", title=f"GateAdapt: {d.artifact_id}", out=out
         )
@@ -333,6 +382,7 @@ def cmd_admit(args) -> int:
 
 def cmd_compare(args) -> int:
     with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
+        frag_box: dict[str, Any] = {}
         d = compare_runs(
             args.baseline,
             args.candidate,
@@ -357,8 +407,11 @@ def cmd_compare(args) -> int:
             min_n=args.min_n,
             seed=args.seed,
             ledger_path=args.ledger,
+            ledger_read_only=_is_ledger_read_only(args),
+            fragment_out=frag_box,
             intersect=args.intersect,
         )
+        _maybe_write_fragment(args, frag_box or None)
         _emit_single(
             args, d, suite_name="gateadapt.compare", title=f"GateAdapt: {d.artifact_id}", out=out
         )
@@ -470,9 +523,14 @@ def cmd_sequence(args) -> int:
         decisions = []
         # order is the experiment: a deferred artifact can only promote when its
         # partner arrives later, so the paths run exactly as given
+        if getattr(args, "write_fragment", None) and len(args.mutations) > 1:
+            raise InputError(
+                "--write-fragment supports a single mutation; use --fragment-dir with sequence"
+            )
         for path in args.mutations:
             mut = _load_mutation(path)
             d = gate.admit(cfg, mut)
+            _maybe_write_fragment(args, gate.last_fragment)
             decisions.append(d)
             ids.append(mut.id)
             if not args.json and not args.markdown:
@@ -654,6 +712,56 @@ def _add_report_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--summary-file", metavar="PATH", help="write Markdown summary to PATH (overwrites)")
 
 
+def _add_pr_ledger_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--ledger-read-only",
+        action="store_true",
+        help="read --ledger without writing and mark verdict provisional (for PR jobs)",
+    )
+    frag_g = p.add_mutually_exclusive_group()
+    frag_g.add_argument(
+        "--write-fragment",
+        metavar="PATH",
+        help="write PR ledger fragment JSON to PATH (implies --ledger-read-only)",
+    )
+    frag_g.add_argument(
+        "--fragment-dir",
+        metavar="DIR",
+        help="write PR ledger fragment into DIR named by PR number + mutation ID (implies --ledger-read-only)",
+    )
+    p.add_argument(
+        "--pr-number",
+        metavar="N",
+        help="PR number used to key the fragment (defaults to $GITHUB_PR_NUMBER)",
+    )
+
+
+def cmd_ledger_merge(args) -> int:
+    res = merge_fragments(
+        args.ledger,
+        args.fragments,
+        wealth=args.wealth,
+        delete_merged=args.delete_merged,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for item in res["merged"]:
+            pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
+            print(f"merged: {pr_s}{item['mutation_id']} ({item['verdict']}, family {item['family']})")
+        for item in res["skipped"]:
+            pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
+            print(f"skipped: {pr_s}{item['mutation_id']} ({item['reason']})")
+        for item in res["refused"]:
+            pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
+            print(
+                f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
+                f"family {item['family']} has {item['remaining']:.4f} remaining, needs {item['needed']:.4f})",
+                file=sys.stderr,
+            )
+    return EXIT_REJECT if res["refused"] else EXIT_PASS
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="gateadapt", description="CI for agent changes")
     from . import __version__
@@ -677,6 +785,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--looks", type=int, default=4, help="looks per family pool (default 4)")
     p.add_argument("--items-per-round", type=int, default=24, help="fresh items per synthesis round")
     p.add_argument("--draws", type=int, default=3)
+    p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
+    p.add_argument("--budget-usd", type=float, metavar="USD",
+                   help="hard cumulative spend cap (USD); checked before each call, flushes cache and exits 4")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
@@ -687,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="extra agent file or dir to hash into the cache key (repeatable)")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_pr_ledger_flags(p)
     _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_admit)
@@ -719,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--intersect", action="store_true",
                    help="pair on shared task ids instead of refusing mismatched sets")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_pr_ledger_flags(p)
     _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_compare)
@@ -738,6 +851,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--looks", type=int, default=4)
     p.add_argument("--items-per-round", type=int, default=24)
     p.add_argument("--draws", type=int, default=3)
+    p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
+    p.add_argument("--budget-usd", type=float, metavar="USD",
+                   help="hard cumulative spend cap (USD); checked before each call, flushes cache and exits 4")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
@@ -747,6 +863,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--code", action="append", metavar="PATH")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    _add_pr_ledger_flags(p)
     _add_policy_flags(p)
     _add_report_flags(p)
     p.set_defaults(fn=cmd_sequence)
@@ -760,6 +877,9 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--cmd", dest="cmd_runner", metavar="CMD")
     p.add_argument("--ledger", help="ledger with committed artifacts (.jsonl)")
     p.add_argument("--draws", type=int, default=3)
+    p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
+    p.add_argument("--budget-usd", type=float, metavar="USD",
+                   help="hard cumulative spend cap (USD); checked before each call, flushes cache and exits 4")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
@@ -798,6 +918,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ledger", required=True, help="ledger to read (.jsonl)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_status)
+
+    p_led = sub.add_parser("ledger", help="cross-PR ledger maintenance commands")
+    led_sub = p_led.add_subparsers(dest="ledger_cmd", required=True)
+    p_m = led_sub.add_parser(
+        "merge",
+        help="replay PR ledger fragments into ledger.jsonl in merge order, refusing alpha overspend",
+    )
+    p_m.add_argument("fragments", nargs="+", help="fragment JSON files (in merge order) or directories")
+    p_m.add_argument("--ledger", required=True, help="target ledger path (.jsonl)")
+    p_m.add_argument("--wealth", type=float, help="override family alpha wealth cap")
+    p_m.add_argument(
+        "--delete-merged",
+        action="store_true",
+        help="delete fragment files that successfully merged",
+    )
+    p_m.add_argument("--json", action="store_true", help="machine-readable merge report")
+    p_m.set_defaults(fn=cmd_ledger_merge)
 
     _safe_stdio()
     args = ap.parse_args(argv)
