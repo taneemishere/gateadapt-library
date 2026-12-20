@@ -104,7 +104,11 @@ inputs:
     required: false
     default: "1"
   budget-usd:
-    description: "Hard cumulative spend cap in USD (admit mode; exits 4 and flushes cache on stop)"
+    description: "Hard pre-dispatch cumulative spend cap in USD (admit mode; exits 4 and flushes cache on stop)"
+    required: false
+    default: ""
+  max-call-cost-usd:
+    description: "Conservative per-call cost ceiling in USD (required with budget-usd for custom run/cmd)"
     required: false
     default: ""
   workers:
@@ -260,6 +264,7 @@ runs:
         GA_DRAWS: ${{ inputs.draws }}
         GA_TRIALS: ${{ inputs.trials }}
         GA_BUDGET_USD: ${{ inputs.budget-usd }}
+        GA_MAX_CALL_COST_USD: ${{ inputs.max-call-cost-usd }}
         GA_WORKERS: ${{ inputs.workers }}
         GA_TASKS: ${{ inputs.tasks }}
         GA_LEDGER: ${{ inputs.ledger }}
@@ -331,6 +336,7 @@ runs:
                 ("--draws", "GA_DRAWS"),
                 ("--trials", "GA_TRIALS"),
                 ("--budget-usd", "GA_BUDGET_USD"),
+                ("--max-call-cost-usd", "GA_MAX_CALL_COST_USD"),
                 ("--workers", "GA_WORKERS"),
                 ("--alpha", "GA_ALPHA"),
                 ("--min-n", "GA_MIN_N"),

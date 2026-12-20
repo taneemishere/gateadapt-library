@@ -148,6 +148,14 @@ class BudgetTracker:
                 f"spent ${spent:.4f} > --budget-usd ${self.cap_usd:.4f}"
             )
 
+    def can_reserve(self, estimated_cost: float) -> bool:
+        with self._cond:
+            if self.cap_usd <= 0.0 or self.spent_usd >= self.cap_usd - 1e-12:
+                return False
+            if estimated_cost > 0.0 and self.spent_usd + self.reserved_usd + estimated_cost > self.cap_usd + 1e-12:
+                return False
+            return True
+
     def abort(self, reserved: float, *, is_request: bool = False) -> None:
         with self._cond:
             self.reserved_usd = max(0.0, self.reserved_usd - reserved)
@@ -197,10 +205,39 @@ class RunSurface:
         name: str | None = None,
         cache: EpisodeCache | None = None,
         budget_usd: float | None = None,
+        max_call_cost_usd: float | None = None,
     ):
         self.budget: BudgetTracker | None = (
             BudgetTracker(budget_usd) if budget_usd is not None else None
         )
+        if max_call_cost_usd is not None:
+            if isinstance(max_call_cost_usd, bool):
+                raise InputError(
+                    f"max_call_cost_usd must be a finite number >= 0, got {max_call_cost_usd!r}"
+                )
+            try:
+                mf = float(max_call_cost_usd)
+            except (TypeError, ValueError) as e:
+                raise InputError(
+                    f"max_call_cost_usd must be a finite number >= 0, got {max_call_cost_usd!r}"
+                ) from e
+            if not math.isfinite(mf) or mf < 0.0:
+                raise InputError(
+                    f"max_call_cost_usd must be a finite number >= 0, got {max_call_cost_usd!r}"
+                )
+            max_call_cost_usd = mf
+        provider_budgeted = bool(getattr(run, "_gateadapt_provider_budgeted", False))
+        if (
+            self.budget is not None
+            and self.budget.cap_usd > 0.0
+            and not provider_budgeted
+            and max_call_cost_usd is None
+        ):
+            raise InputError(
+                "budget_usd with a custom --run/--cmd runner requires --max-call-cost-usd "
+                "(the conservative per-call cost ceiling) to enforce a hard pre-dispatch cap"
+            )
+        self.max_call_cost_usd: float | None = max_call_cost_usd
         self.run = run
         self.draws = max(1, int(draws))
         self.name = name or default_run_name(run)
@@ -235,7 +272,7 @@ class RunSurface:
             reserved = 0.0
             if self.budget is not None and not provider_budgeted:
                 try:
-                    reserved = self.budget.reserve(label)
+                    reserved = self.budget.reserve(label, estimated_cost=self.max_call_cost_usd)
                 except AgentError:
                     self.flush()
                     raise
@@ -256,12 +293,18 @@ class RunSurface:
                     direct_cost = 0.0
             except (AgentError, InputError):
                 if self.budget is not None and not provider_budgeted:
-                    self.budget.abort(reserved)
+                    try:
+                        self.budget.commit(reserved, reserved, f"{label} failed attempt")
+                    except AgentError:
+                        pass
                 self.flush()
                 raise
             except Exception as e:  # noqa: BLE001, the user's agent failed
                 if self.budget is not None and not provider_budgeted:
-                    self.budget.abort(reserved)
+                    try:
+                        self.budget.commit(reserved, reserved, f"{label} failed attempt")
+                    except AgentError:
+                        pass
                 # what was measured so far is real work, keep it
                 self.flush()
                 raise AgentError(

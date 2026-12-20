@@ -73,7 +73,7 @@ def test_budget_usd_zero_cap_blocks_before_first_call():
     assert calls == 0
 
 
-def test_budget_usd_over_cap_single_call_flushes_and_raises(tmp_path: Path):
+def test_budget_usd_over_cap_single_call_blocked_pre_dispatch_and_unbounded_rejected(tmp_path: Path):
     cache_p = tmp_path / "cache.json"
     calls = 0
 
@@ -82,20 +82,25 @@ def test_budget_usd_over_cap_single_call_flushes_and_raises(tmp_path: Path):
         calls += 1
         return {"score": 1.0, "cost_usd": 0.01}
 
+    # Custom runner with positive budget_usd but no max_call_cost_usd -> InputError before any call
+    with pytest.raises(InputError, match="max-call-cost-usd"):
+        Gate(run=metered, dev=_tasks(8), draws=1, budget_usd=0.005)
+    assert calls == 0
+
+    # With max_call_cost_usd=0.01 against budget_usd=0.005 -> blocked PRE-DISPATCH (0 calls!)
     g = Gate(
         run=metered,
         dev=_tasks(8),
         draws=1,
         cache_path=str(cache_p),
         budget_usd=0.005,
+        max_call_cost_usd=0.01,
         name="overcap",
     )
     mut = Mutation(id="m_over", patch={"on": True}, scope="all")
     with pytest.raises(AgentError, match="budget cap exceeded"):
         g.admit({}, mut)
-    assert calls == 1
-    assert cache_p.is_file()
-    assert len(json.loads(cache_p.read_text(encoding="utf-8"))["episodes"]) == 1
+    assert calls == 0
 
 
 def test_budget_usd_parallel_workers_never_overshoot(tmp_path: Path):
@@ -114,12 +119,13 @@ def test_budget_usd_parallel_workers_never_overshoot(tmp_path: Path):
         workers=4,
         cache_path=str(cache_p),
         budget_usd=0.01,
+        max_call_cost_usd=0.01,
         name="par_cap",
     )
     mut = Mutation(id="m_par", patch={"on": True}, scope="all")
     with pytest.raises(AgentError, match="budget cap exceeded"):
         g.admit({}, mut)
-    # Probe call runs once ($0.01); the other 3 workers see cap reached and stop BEFORE calling run()
+    # Only 1 worker can reserve $0.01; the other 3 stop BEFORE calling run()
     assert calls == 1
     assert g.surface.spent_usd == pytest.approx(0.01)
 
@@ -190,10 +196,115 @@ def test_budget_usd_priced_live_run_unaffordable_and_judge_and_synthesis():
         generate=llm_generate(llm3, "qa"),
         draws=1,
         budget_usd=0.017,  # 16 dev calls = $0.016, synthesis needs $0.02 -> blocked before HTTP!
+        max_call_cost_usd=0.001,
     )
     with pytest.raises(AgentError, match="budget cap exceeded"):
         g3.admit({}, Mutation(id="m_syn", patch={"on": True}, scope="all"))
     assert len(calls3) == 0
+
+
+def test_token_priced_preflight_missing_usage_retry_validation_and_no_budget_telemetry(tmp_path: Path):
+    import urllib.error
+
+    # 1. Invalid pricing rates rejected at ChatClient construction before any request
+    with pytest.raises(InputError):
+        ChatClient(api_key="k", model="m", url="http://stub", cost_per_call_usd=float("nan"))
+    with pytest.raises(InputError):
+        ChatClient(api_key="k", model="m", url="http://stub", input_cost_per_1m=-1.0)
+    with pytest.raises(InputError):
+        ChatClient(api_key="k", model="m", url="http://stub", output_cost_per_1m=float("inf"))
+
+    # 2. Token pricing WITHOUT max_tokens refused pre-dispatch under budget_usd (0 calls)
+    opener_nomax, calls_nomax = _fake_opener("4", prompt_tokens=10, completion_tokens=2000)
+    llm_nomax = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_nomax, max_rpm=6000,
+        output_cost_per_1m=10.0,
+    )
+    g_nomax = Gate(run=live_run(llm_nomax, exact_match()), dev=_tasks(8), draws=1, budget_usd=0.015)
+    with pytest.raises(AgentError, match="explicit max_tokens"):
+        g_nomax.admit({}, Mutation(id="m_nomax", patch={"system_prompt": "hi"}, scope="all"))
+    assert len(calls_nomax) == 0
+
+    # 3. Token pricing WITH max_tokens=2000 at $10/1M ($0.020 ceiling) blocked pre-dispatch under $0.015 cap
+    llm_max = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_nomax, max_rpm=6000,
+        max_tokens=2000, output_cost_per_1m=10.0,
+    )
+    g_max = Gate(run=live_run(llm_max, exact_match()), dev=_tasks(8), draws=1, budget_usd=0.015)
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g_max.admit({}, Mutation(id="m_max", patch={"system_prompt": "hi"}, scope="all"))
+    assert len(calls_nomax) == 0
+
+    # 4. Missing usage object retains conservative reservation (never settles at $0)
+    no_usage_calls = 0
+
+    class _NoUsageResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener_no_usage(req, timeout=300):
+        nonlocal no_usage_calls
+        no_usage_calls += 1
+        return _NoUsageResp(json.dumps({"choices": [{"message": {"content": "4"}}]}).encode("utf-8"))
+
+    llm_nu = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_no_usage, max_rpm=6000,
+        max_tokens=1000, output_cost_per_1m=10.0,  # $0.01 ceiling per request
+    )
+    g_nu = Gate(run=live_run(llm_nu, exact_match()), dev=_tasks(8), draws=1, budget_usd=0.015)
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g_nu.admit({}, Mutation(id="m_nu", patch={"system_prompt": "hi"}, scope="all"))
+    assert no_usage_calls == 1
+    assert g_nu.surface.spent_usd == pytest.approx(0.01)
+
+    # 5. Post-dispatch failure retains reservation so retry cannot double-spend a $0.01 cap
+    fail_calls = 0
+
+    def opener_fail(req, timeout=300):
+        nonlocal fail_calls
+        fail_calls += 1
+        raise urllib.error.URLError("connection reset after send")
+
+    llm_fail = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_fail, max_rpm=6000,
+        retries=3, cost_per_call_usd=0.01,
+    )
+    g_fail = Gate(run=live_run(llm_fail, exact_match()), dev=_tasks(8), draws=1, budget_usd=0.01)
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g_fail.admit({}, Mutation(id="m_fail", patch={"system_prompt": "hi"}, scope="all"))
+    assert fail_calls == 1
+    assert g_fail.surface.spent_usd == pytest.approx(0.01)
+
+    # 6. Token-priced telemetry reports actual cost ($0.002) even with NO budget_usd
+    cache_p = tmp_path / "tok_cache.json"
+    opener_tok, _ = _fake_opener("4", prompt_tokens=100, completion_tokens=100)
+    llm_tok = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_tok, max_rpm=6000,
+        input_cost_per_1m=10.0, output_cost_per_1m=10.0,
+    )
+    run_tok = live_run(llm_tok, exact_match())
+    res = run_tok(_tasks(1)[0], {})
+    assert isinstance(res, dict)
+    assert res["cost_usd"] == pytest.approx(0.002)
+    g_tok = Gate(run=run_tok, dev=_tasks(8), draws=1, cache_path=str(cache_p))
+    g_tok.admit({}, Mutation(id="m_tok", patch={"system_prompt": "hi"}, scope="all"))
+    meta_entries = json.loads(cache_p.read_text(encoding="utf-8"))["meta"]
+    first_meta = next(iter(meta_entries.values()))[0]
+    assert first_meta["cost_usd"] == pytest.approx(0.002)
+
+    # 7. Overridden model without model_pricing refused pre-dispatch under budget_usd
+    opener_ov, calls_ov = _fake_opener("4", prompt_tokens=10, completion_tokens=10)
+    llm_ov = ChatClient(
+        api_key="k", model="cheap-model", url="http://stub", opener=opener_ov, max_rpm=6000,
+        max_tokens=100, input_cost_per_1m=1.0, output_cost_per_1m=1.0,
+    )
+    g_ov = Gate(run=live_run(llm_ov, exact_match()), dev=_tasks(8), draws=1, budget_usd=1.0)
+    with pytest.raises(AgentError, match="overridden model"):
+        g_ov.admit({}, Mutation(id="m_ov", patch={"model": "expensive-model"}, scope="all"))
+    assert len(calls_ov) == 1  # baseline ran on cheap-model; candidate blocked BEFORE HTTP on expensive-model
 
 
 # ---------------------------------------------------------------------------

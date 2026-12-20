@@ -58,6 +58,7 @@ def live_run(
     def run(task: Task, config: dict) -> float | dict[str, Any]:
         import time
 
+        from .llm import _LLM_COST_TLS
         from .surface import current_budget
 
         t0 = time.monotonic()
@@ -79,18 +80,29 @@ def live_run(
                 "budget_usd is set, but live_run's LLM client has no pricing configured "
                 "(set input_cost_per_1m/output_cost_per_1m or cost_per_call_usd)"
             )
-        text = llm.chat(messages, **overrides)
-        if postprocess is not None:
-            text = postprocess(text, config)
-        score = float(scorer(task, text))
+        prev_active = getattr(_LLM_COST_TLS, "active", False)
+        prev_cost = getattr(_LLM_COST_TLS, "cost", 0.0)
+        prev_unknown = getattr(_LLM_COST_TLS, "unknown", False)
+        _LLM_COST_TLS.active = True
+        _LLM_COST_TLS.cost = 0.0
+        _LLM_COST_TLS.unknown = False
+        try:
+            text = llm.chat(messages, **overrides)
+            if postprocess is not None:
+                text = postprocess(text, config)
+            score = float(scorer(task, text))
+            ep_cost = float(_LLM_COST_TLS.cost)
+            ep_unknown = bool(_LLM_COST_TLS.unknown)
+        finally:
+            _LLM_COST_TLS.active = prev_active
+            _LLM_COST_TLS.cost = prev_cost
+            _LLM_COST_TLS.unknown = prev_unknown
         if getattr(llm, "has_pricing", False):
             elapsed_ms = (time.monotonic() - t0) * 1000.0
-            cost = float(getattr(llm, "cost_per_call_usd", 0.0) or 0.0)
-            if tracker is not None:
-                from .surface import _BUDGET_TLS
-
-                cost = float(getattr(_BUDGET_TLS, "ep_direct_cost", cost) or cost)
-            return {"score": score, "cost_usd": cost, "latency_ms": elapsed_ms}
+            out: dict[str, Any] = {"score": score, "latency_ms": elapsed_ms}
+            if not ep_unknown:
+                out["cost_usd"] = ep_cost
+            return out
         return score
 
     run._gateadapt_provider_budgeted = True  # type: ignore[attr-defined]

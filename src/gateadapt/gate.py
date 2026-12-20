@@ -178,6 +178,7 @@ class Gate:
         guardrails: Guardrails | None = None,
         trials: int = 1,
         budget_usd: float | None = None,
+        max_call_cost_usd: float | None = None,
         task_trials: Mapping[str, int] | None = None,
         pass_k: int | None = None,
         ledger_read_only: bool = False,
@@ -203,6 +204,7 @@ class Gate:
             raise InputError(f"pass_k must be >= 1, got {pass_k}")
         self.pass_k: int | None = int(pass_k) if pass_k is not None else None
         self.budget_usd = budget_usd
+        self.max_call_cost_usd = max_call_cost_usd
         self._task_trials: dict[str, int] = (
             {str(k): max(1, int(v)) for k, v in task_trials.items()} if task_trials else {}
         )
@@ -249,6 +251,7 @@ class Gate:
             name=name,
             cache=EpisodeCache(cache_path),
             budget_usd=budget_usd,
+            max_call_cost_usd=max_call_cost_usd,
         )
         # a ledger path is load-bearing: the committed set rebuilds from it,
         # so stacked admission works across processes, not just CLI sessions

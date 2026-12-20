@@ -13,6 +13,7 @@ which keeps you under a provider cap without guessing per-request delays.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
@@ -23,8 +24,35 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .errors import AgentError, InputError
+
 NIM_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 NIM_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+
+_LLM_COST_TLS = threading.local()
+
+
+def _validate_rate(val: float | None, name: str) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise InputError(f"{name} must be a finite number >= 0, got {val!r}")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as e:
+        raise InputError(f"{name} must be a finite number >= 0, got {val!r}") from e
+    if not math.isfinite(f) or f < 0.0:
+        raise InputError(f"{name} must be a finite number >= 0, got {val!r}")
+    return f
+
+
+def _record_episode_llm_cost(cost: float | None) -> None:
+    if not getattr(_LLM_COST_TLS, "active", False):
+        return
+    if cost is None:
+        _LLM_COST_TLS.unknown = True
+    else:
+        _LLM_COST_TLS.cost = float(getattr(_LLM_COST_TLS, "cost", 0.0)) + float(cost)
 
 
 class ProviderError(RuntimeError):
@@ -52,7 +80,7 @@ def transient_error(exc: Exception) -> bool:
 @dataclass(frozen=True)
 class LLMResponse:
     content: str
-    usage: dict[str, int]
+    usage: dict[str, int] | None
 
 
 def client_identity(client: Any) -> str:
@@ -121,6 +149,7 @@ class ChatClient:
         input_cost_per_1m: float | None = None,
         output_cost_per_1m: float | None = None,
         cost_per_call_usd: float | None = None,
+        model_pricing: dict[str, dict[str, float]] | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -137,9 +166,20 @@ class ChatClient:
         self.opener = opener
         self.label = label
         self.limiter = RateLimiter(max_rpm)
-        self.input_cost_per_1m = input_cost_per_1m
-        self.output_cost_per_1m = output_cost_per_1m
-        self.cost_per_call_usd = cost_per_call_usd
+        self.input_cost_per_1m = _validate_rate(input_cost_per_1m, "input_cost_per_1m")
+        self.output_cost_per_1m = _validate_rate(output_cost_per_1m, "output_cost_per_1m")
+        self.cost_per_call_usd = _validate_rate(cost_per_call_usd, "cost_per_call_usd")
+        validated_mp: dict[str, dict[str, float | None]] = {}
+        if model_pricing is not None:
+            for m_name, spec in model_pricing.items():
+                if not isinstance(spec, dict):
+                    raise InputError(f"model_pricing[{m_name!r}] must be a dict")
+                validated_mp[str(m_name)] = {
+                    "input_cost_per_1m": _validate_rate(spec.get("input_cost_per_1m"), f"model_pricing[{m_name!r}].input_cost_per_1m"),
+                    "output_cost_per_1m": _validate_rate(spec.get("output_cost_per_1m"), f"model_pricing[{m_name!r}].output_cost_per_1m"),
+                    "cost_per_call_usd": _validate_rate(spec.get("cost_per_call_usd"), f"model_pricing[{m_name!r}].cost_per_call_usd"),
+                }
+        self.model_pricing = validated_mp
 
     @property
     def has_pricing(self) -> bool:
@@ -147,33 +187,67 @@ class ChatClient:
             self.cost_per_call_usd is not None
             or self.input_cost_per_1m is not None
             or self.output_cost_per_1m is not None
+            or bool(self.model_pricing)
         )
+
+    def _rates_for(
+        self, overrides: dict[str, Any], *, strict: bool
+    ) -> tuple[float | None, float | None, float | None]:
+        eff_model = str(overrides.get("model") or self.model)
+        if eff_model in self.model_pricing:
+            spec = self.model_pricing[eff_model]
+            return (
+                spec["cost_per_call_usd"],
+                spec["input_cost_per_1m"],
+                spec["output_cost_per_1m"],
+            )
+        if eff_model != self.model:
+            if strict:
+                raise AgentError(
+                    f"budget_usd is set, but no pricing is configured for overridden model "
+                    f"{eff_model!r} (client model is {self.model!r}; pass model_pricing)"
+                )
+            return (None, None, None)
+        return (self.cost_per_call_usd, self.input_cost_per_1m, self.output_cost_per_1m)
 
     def _estimate_request_cost(
         self, messages: list[dict[str, Any]], overrides: dict[str, Any]
     ) -> float | None:
-        if self.cost_per_call_usd is not None:
-            return float(self.cost_per_call_usd)
-        if self.input_cost_per_1m is None and self.output_cost_per_1m is None:
+        fixed, in_r, out_r = self._rates_for(overrides, strict=True)
+        if fixed is not None:
+            return float(fixed)
+        if in_r is None and out_r is None:
             return None
-        in_rate = float(self.input_cost_per_1m or 0.0)
-        out_rate = float(self.output_cost_per_1m or 0.0)
-        # Conservative upper bound: ~1 token per 3 chars of input + max_tokens output
-        chars = sum(len(str(m.get("content", ""))) for m in messages)
-        est_in = max(1, (chars + 2) // 3)
-        est_out = int(overrides.get("max_tokens") or self.max_tokens or 1024)
+        in_rate = float(in_r or 0.0)
+        out_rate = float(out_r or 0.0)
+        eff_max = overrides["max_tokens"] if "max_tokens" in overrides else self.max_tokens
+        if out_rate > 0.0:
+            if eff_max is None or isinstance(eff_max, bool) or int(eff_max) < 1:
+                raise AgentError(
+                    f"budget_usd with token pricing requires explicit max_tokens >= 1 on "
+                    f"{self.label} client or config so output spend is bounded"
+                )
+            est_out = int(eff_max)
+        else:
+            est_out = int(eff_max) if (eff_max is not None and not isinstance(eff_max, bool)) else 0
+        # Strict UTF-8 byte upper bound + per-message framing overhead:
+        # every BPE token spans >= 1 UTF-8 byte, so this never underestimates.
+        est_in = sum(len(str(m.get("content", "")).encode("utf-8")) + 64 for m in messages)
         return (est_in * in_rate + est_out * out_rate) / 1_000_000.0
 
-    def _actual_request_cost(self, usage: dict[str, int]) -> float | None:
-        if self.cost_per_call_usd is not None:
-            return float(self.cost_per_call_usd)
-        if self.input_cost_per_1m is None and self.output_cost_per_1m is None:
+    def _actual_request_cost(
+        self, usage: dict[str, int] | None, overrides: dict[str, Any]
+    ) -> float | None:
+        fixed, in_r, out_r = self._rates_for(overrides, strict=False)
+        if fixed is not None:
+            return float(fixed)
+        if in_r is None and out_r is None:
             return None
-        in_rate = float(self.input_cost_per_1m or 0.0)
-        out_rate = float(self.output_cost_per_1m or 0.0)
-        p_tok = int(usage.get("prompt_tokens") or 0)
-        c_tok = int(usage.get("completion_tokens") or 0)
-        return (p_tok * in_rate + c_tok * out_rate) / 1_000_000.0
+        if usage is None:
+            return None
+        in_rate = float(in_r or 0.0)
+        out_rate = float(out_r or 0.0)
+        return (usage["prompt_tokens"] * in_rate + usage["completion_tokens"] * out_rate) / 1_000_000.0
 
     _OVERRIDES = ("model", "temperature", "seed", "max_tokens")
 
@@ -218,13 +292,23 @@ class ChatClient:
         choices = raw.get("choices") or []
         message = (choices[0].get("message") or {}) if choices else {}
         content = message.get("content")
-        usage = raw.get("usage") or {}
+        raw_usage = raw.get("usage")
+        parsed_usage: dict[str, int] | None = None
+        if isinstance(raw_usage, dict):
+            pt = raw_usage.get("prompt_tokens")
+            ct = raw_usage.get("completion_tokens")
+            if (
+                isinstance(pt, int)
+                and not isinstance(pt, bool)
+                and pt >= 0
+                and isinstance(ct, int)
+                and not isinstance(ct, bool)
+                and ct >= 0
+            ):
+                parsed_usage = {"prompt_tokens": pt, "completion_tokens": ct}
         return LLMResponse(
             content=content if isinstance(content, str) else "",
-            usage={
-                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                "completion_tokens": int(usage.get("completion_tokens") or 0),
-            },
+            usage=parsed_usage,
         )
 
     def _request_with_deadline(
@@ -281,7 +365,20 @@ class ChatClient:
                 resp = self._request_with_deadline(messages, **overrides)
             except Exception as e:  # noqa: BLE001, provider/network error
                 if tracker is not None:
-                    tracker.abort(reserved, is_request=True)
+                    # Retain the conservative reservation on post-dispatch failure:
+                    # timeouts/5xx/lost responses may still be billed, so a retry
+                    # must never risk a second charge the cap cannot cover.
+                    tracker.commit(
+                        reserved,
+                        reserved,
+                        f"{self.label} failed attempt",
+                        is_request=True,
+                    )
+                    if transient_error(e) and attempt < self.retries - 1 and not tracker.can_reserve(reserved):
+                        raise AgentError(
+                            f"budget cap exceeded before {self.label} retry (attempt {attempt + 2}): "
+                            f"spent ${tracker.spent_usd:.4f} of --budget-usd ${tracker.cap_usd:.4f}"
+                        ) from e
                 last = e
                 if not transient_error(e) or attempt == self.retries - 1:
                     raise
@@ -294,14 +391,20 @@ class ChatClient:
                 )
                 time.sleep(wait)
             else:
+                actual = self._actual_request_cost(resp.usage, overrides)
                 if tracker is not None:
-                    actual = self._actual_request_cost(resp.usage)
+                    # If provider omitted usage on a token-priced call, retain the
+                    # full conservative reservation rather than settling at $0.
+                    settled = reserved if actual is None else actual
+                    _record_episode_llm_cost(settled)
                     tracker.commit(
                         reserved,
-                        actual,
+                        settled,
                         f"{self.label} request",
                         is_request=True,
                     )
+                elif self.has_pricing:
+                    _record_episode_llm_cost(actual)
                 return resp.content
         raise last  # type: ignore[misc]
 

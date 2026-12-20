@@ -507,6 +507,11 @@ jobs:
 
       - run: pip install gateadapt
 
+      - name: Fetch main's authoritative ledger snapshot
+        run: |
+          git fetch origin main --depth=1
+          git show origin/main:eval/ledger.jsonl > /tmp/main-ledger.jsonl 2>/dev/null || : > /tmp/main-ledger.jsonl
+
       - name: Measure the harness change (read-only PR job)
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
@@ -522,32 +527,55 @@ jobs:
             --probe eval/probe.jsonl \
             --reserve eval/reserve.jsonl \
             --run harness/agent.py:run \
-            --draws 1 --ledger eval/ledger.jsonl --ledger-read-only \
+            --draws 1 --ledger /tmp/main-ledger.jsonl --ledger-read-only \
             --fragment-dir eval/ledger.d --pr-number "$GITHUB_PR_NUMBER" \
             --cache episodes.json --markdown > gateadapt-summary.md
           rc=$?
           # abstain (3) is unknown: surface it without failing the build
           if [ $rc -eq 3 ]; then echo "::warning::gateadapt abstained, not enough evidence"; exit 0; fi
           exit $rc
+
+      - name: Persist PR fragment on the PR branch (same-repo PRs)
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          # Handoff to main: commit the PR-keyed fragment into eval/ledger.d/ on
+          # the PR branch (rebases/reruns overwrite the exact same file). Main
+          # stays protected because the PR never touches eval/ledger.jsonl.
+          git config user.name "gateadapt[bot]"
+          git config user.email "gateadapt[bot]@users.noreply.github.com"
+          git add eval/ledger.d/
+          git diff --cached --quiet || (git commit -m "gateadapt: update PR #${{ github.event.pull_request.number }} fragment" && git push)
 ```
 
-Then, on `push` to `main` (or a merge queue job), replay the PR's fragment(s) into `eval/ledger.jsonl` in authoritative merge order — refusing any fragment whose family alpha spend no longer fits after earlier merges:
+Then, on `push` to `main` (with full history fetched for the push range), collect every newly merged fragment across the entire push range in **chronological merge order** (`git log --reverse --first-parent`), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`:
 
 ```yaml
 # .github/workflows/gateadapt-merge.yml (runs on push to main)
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Replay merged PR ledger fragments in merge order
         run: |
-          # Pass explicit fragment paths in authoritative merge order (e.g., from
-          # the merged PR's commit diff or merge-queue order); directory input is
-          # accepted only when unambiguous (<= 1 fragment).
-          FRAGS=$(git diff --name-only --diff-filter=A HEAD~1 HEAD -- 'eval/ledger.d/*.json')
-          if [ -n "$FRAGS" ]; then
-            gateadapt ledger merge --ledger eval/ledger.jsonl --delete-merged $FRAGS
+          # Collect added fragments across the full push range in actual merge order.
+          BEFORE="${{ github.event.before }}"
+          RANGE="${BEFORE}..${{ github.sha }}"
+          mapfile -t FRAGS < <(
+            git log --reverse --first-parent --name-only --diff-filter=A --pretty=format: "$RANGE" -- 'eval/ledger.d/*.json' \
+              | awk 'NF && !seen[$0]++'
+          )
+          if [ "${#FRAGS[@]}" -gt 0 ]; then
+            set +e
+            gateadapt ledger merge --ledger eval/ledger.jsonl --delete-merged "${FRAGS[@]}"
+            rc=$?
+            set -e
+            # Persist any accepted ledger updates and delete merged fragments even
+            # on mixed merge/refusal (rc=1); refused fragments remain in eval/ledger.d/.
             git config user.name "gateadapt[bot]"
             git config user.email "gateadapt[bot]@users.noreply.github.com"
             git add eval/ledger.jsonl eval/ledger.d/
-            git commit -m "gateadapt: merge ledger fragments"
-            git push
+            git diff --cached --quiet || (git commit -m "gateadapt: merge ledger fragments" && git push)
+            exit $rc
           fi
 ```
 

@@ -165,6 +165,7 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         trials=getattr(args, "trials", 1),
         pass_k=getattr(args, "pass_k", None),
         budget_usd=getattr(args, "budget_usd", None),
+        max_call_cost_usd=getattr(args, "max_call_cost_usd", None),
     )
 
 
@@ -811,7 +812,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
     p.add_argument("--budget-usd", type=float, metavar="USD",
-                   help="hard cumulative spend cap (USD); checked before each call, flushes cache and exits 4")
+                   help="hard pre-dispatch cumulative spend cap (USD); flushes cache and exits 4")
+    p.add_argument("--max-call-cost-usd", type=float, metavar="USD",
+                   help="conservative per-call cost ceiling (USD) required for --budget-usd with custom --run/--cmd")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
@@ -879,7 +882,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
     p.add_argument("--budget-usd", type=float, metavar="USD",
-                   help="hard cumulative spend cap (USD); checked before each call, flushes cache and exits 4")
+                   help="hard pre-dispatch cumulative spend cap (USD); flushes cache and exits 4")
+    p.add_argument("--max-call-cost-usd", type=float, metavar="USD",
+                   help="conservative per-call cost ceiling (USD) required for --budget-usd with custom --run/--cmd")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
@@ -905,7 +910,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
     p.add_argument("--budget-usd", type=float, metavar="USD",
-                   help="hard cumulative spend cap (USD); checked before each call, flushes cache and exits 4")
+                   help="hard pre-dispatch cumulative spend cap (USD); flushes cache and exits 4")
+    p.add_argument("--max-call-cost-usd", type=float, metavar="USD",
+                   help="conservative per-call cost ceiling (USD) required for --budget-usd with custom --run/--cmd")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)

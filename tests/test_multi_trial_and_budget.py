@@ -343,6 +343,7 @@ def test_budget_usd_stops_pre_call_flushes_cache_spends_no_alpha_and_resumes(tmp
         cache_path=str(cache_path),
         ledger_path=str(ledger_path),
         budget_usd=0.50,
+        max_call_cost_usd=0.10,
         name="metered",
     )
     with pytest.raises(AgentError, match="budget cap exceeded"):
@@ -371,6 +372,7 @@ def test_budget_usd_stops_pre_call_flushes_cache_spends_no_alpha_and_resumes(tmp
         cache_path=str(cache_path),
         ledger_path=str(ledger_path),
         budget_usd=5.00,
+        max_call_cost_usd=0.10,
         name="metered",
     )
     d2 = g2.admit({}, mut)
@@ -417,6 +419,7 @@ def test_budget_usd_cli_exits_4_and_invalid_exits_2(tmp_path: Path):
         "--draws", "1",
         "--cache", str(cache_p),
         "--budget-usd", "0.50",
+        "--max-call-cost-usd", "0.25",
     ])
     assert rc_stop == 4
     assert cache_p.is_file()
@@ -431,6 +434,7 @@ def test_budget_usd_cli_exits_4_and_invalid_exits_2(tmp_path: Path):
         "--trials", "2",
         "--cache", str(cache_p),
         "--budget-usd", "10.0",
+        "--max-call-cost-usd", "0.25",
         "--json",
     ])
     assert rc_ok == 0
