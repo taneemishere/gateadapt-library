@@ -543,14 +543,20 @@ jobs:
         if: always() && github.event.pull_request.head.repo.full_name == github.repository
         env:
           HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          # Publish ONLY the fragment onto origin/$HEAD_REF via a clean worktree.
-          # This avoids pushing the detached synthetic merge commit (refs/pull/N/merge)
-          # and stays race-safe if the PR branch moved while the job ran.
+          # Publish ONLY the fragment onto the exact evaluated PR head SHA via a
+          # clean worktree. Reject if the remote PR head moved while the job ran,
+          # and use an explicit non-force push so any later move is also rejected.
           if ! compgen -G "/tmp/pr-fragments/pr-${PR_NUMBER}-*.json" >/dev/null; then exit 0; fi
           git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
-          git worktree add --detach /tmp/pr-head "refs/remotes/origin/${HEAD_REF}"
+          REMOTE_SHA=$(git rev-parse "refs/remotes/origin/${HEAD_REF}")
+          if [ "$REMOTE_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::PR head moved ($HEAD_SHA -> $REMOTE_SHA); refusing to publish stale fragment"
+            exit 1
+          fi
+          git worktree add --detach /tmp/pr-head "$HEAD_SHA"
           trap 'git worktree remove --force /tmp/pr-head 2>/dev/null || true' EXIT
           mkdir -p /tmp/pr-head/eval/ledger.d
           cp /tmp/pr-fragments/pr-"${PR_NUMBER}"-*.json /tmp/pr-head/eval/ledger.d/
@@ -563,7 +569,7 @@ jobs:
           fi
 ```
 
-Then, on `push` to `main` (with full history fetched for the push range), collect every added **or rewritten/refreshed** fragment across the entire push range in **chronological first-parent merge order** (`git log --reverse --first-parent --diff-filter=AM`), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, supply a GitHub App token or bot PAT with bypass permission to `actions/checkout` (for example `token: ${{ secrets.LEDGER_BOT_TOKEN }}`):
+Then, on `push` to `main` (with full history fetched), serialize replay with `concurrency` and loop against the latest `origin/main` on any non-fast-forward push conflict: enumerate **all** pending files in `eval/ledger.d/*.json` in **chronological first-parent merge order** (based on each pending fragment's latest first-parent commit so added and refreshed fragments stay ordered and overlapping pushes can never strand an earlier fragment), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, supply a GitHub App token or bot PAT with bypass permission to `actions/checkout` (for example `token: ${{ secrets.LEDGER_BOT_TOKEN }}`):
 
 ```yaml
 # .github/workflows/gateadapt-merge.yml (runs on push to main)
@@ -571,6 +577,10 @@ name: gateadapt-merge
 on:
   push:
     branches: [main]
+
+concurrency:
+  group: gateadapt-ledger-main
+  cancel-in-progress: false
 
 permissions:
   contents: write                            # or pass a GitHub App / bot token for protected main
@@ -586,18 +596,22 @@ jobs:
 
       - run: pip install gateadapt
 
-      - name: Replay merged PR ledger fragments in merge order
+      - name: Replay pending PR ledger fragments in merge order
         run: |
-          # Collect added or refreshed fragments across the full push range in actual
-          # first-parent merge order, skipping any path already removed on HEAD.
-          BEFORE="${{ github.event.before }}"
-          RANGE="${BEFORE}..${{ github.sha }}"
-          mapfile -t FRAGS < <(
-            git log --reverse --first-parent --name-only --diff-filter=AM --pretty=format: "$RANGE" -- 'eval/ledger.d/*.json' \
-              | awk 'NF && !seen[$0]++' \
-              | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done
-          )
-          if [ "${#FRAGS[@]}" -gt 0 ]; then
+          # Reload latest origin/main and replay all pending fragments in authoritative
+          # first-parent merge order; retry on non-fast-forward push conflicts so
+          # overlapping pushes cannot strand an earlier fragment or reorder spend.
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            mapfile -t FRAGS < <(
+              git log --first-parent --name-only --diff-filter=AM --pretty=format: HEAD -- 'eval/ledger.d/*.json' \
+                | awk 'NF && !seen[$0]++ { a[++n]=$0 } END { for (i=n; i>=1; i--) print a[i] }' \
+                | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done
+            )
+            if [ "${#FRAGS[@]}" -eq 0 ]; then
+              exit 0
+            fi
             set +e
             gateadapt ledger merge --ledger eval/ledger.jsonl --delete-merged "${FRAGS[@]}"
             rc=$?
@@ -607,9 +621,17 @@ jobs:
             git config user.name "gateadapt[bot]"
             git config user.email "gateadapt[bot]@users.noreply.github.com"
             git add eval/ledger.jsonl eval/ledger.d/
-            git diff --cached --quiet || (git commit -m "gateadapt: merge ledger fragments" && git push origin HEAD:refs/heads/main)
-            exit $rc
-          fi
+            if git diff --cached --quiet; then
+              exit $rc
+            fi
+            git commit -m "gateadapt: merge ledger fragments"
+            if git push origin HEAD:refs/heads/main; then
+              exit $rc
+            fi
+            echo "Non-fast-forward push conflict (attempt $attempt/5); reloading origin/main and retrying..." >&2
+          done
+          echo "::error::Failed to push ledger merge after 5 attempts" >&2
+          exit 1
 ```
 
 Notes that matter in CI.

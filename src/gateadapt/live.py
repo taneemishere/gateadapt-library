@@ -105,7 +105,9 @@ def live_run(
             return out
         return score
 
-    run._gateadapt_provider_budgeted = True  # type: ignore[attr-defined]
+    from .llm import ChatClient
+
+    run._gateadapt_provider_budgeted = isinstance(llm, ChatClient)  # type: ignore[attr-defined]
     # ambient client params are part of the episode's identity, the run
     # name feeds the episode-cache key
     run.__qualname__ = f"live_run[{client_identity(llm)}]"
@@ -225,5 +227,7 @@ def llm_generate(
                     out.append(t)
         return out[:n]
 
-    generate._gateadapt_provider_budgeted = True  # type: ignore[attr-defined]
+    from .llm import ChatClient
+
+    generate._gateadapt_provider_budgeted = isinstance(llm, ChatClient)  # type: ignore[attr-defined]
     return generate

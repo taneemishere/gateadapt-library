@@ -421,6 +421,74 @@ def test_custom_generate_bound_forwarded_fields_and_retry_telemetry_parity(tmp_p
     assert isinstance(res_uncapped, dict)
     assert "cost_usd" not in res_uncapped
 
+    # 5. llm_generate with an opaque duck-typed client does NOT get provider-budgeted exemption
+    opaque_calls = 0
+
+    class _OpaqueClient:
+        def chat(self, _messages, **_kw):
+            nonlocal opaque_calls
+            opaque_calls += 1
+            return "[]"
+
+    gen_opaque = llm_generate(_OpaqueClient(), "qa")
+    # Without max_generate_cost_usd -> InputError at Gate init
+    with pytest.raises(InputError, match="max_generate_cost_usd"):
+        Gate(
+            run=lambda _t, _c: {"score": 0.5, "cost_usd": 0.001},
+            dev=_tasks(8),
+            generate=gen_opaque,
+            draws=1,
+            budget_usd=0.017,
+            max_call_cost_usd=0.001,
+        )
+    # With max_generate_cost_usd=0.010 and only $0.001 left -> blocked pre-dispatch (0 calls!)
+    g_opaque = Gate(
+        run=lambda _t, _c: {"score": 0.5, "cost_usd": 0.001},
+        dev=_tasks(8),
+        generate=gen_opaque,
+        draws=1,
+        budget_usd=0.017,
+        max_call_cost_usd=0.001,
+        max_generate_cost_usd=0.010,
+    )
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g_opaque.admit({}, Mutation(id="m_opaque_gen", patch={"on": True}, scope="all"))
+    assert opaque_calls == 0
+
+    # 6. CLI admit accepts --generate + --budget-usd + --max-call-cost-usd + --max-generate-cost-usd
+    agent_py = tmp_path / "gen_agent.py"
+    agent_py.write_text(
+        "from gateadapt.models import Task\n"
+        "def run(t, c):\n"
+        "    return {'score': 0.5, 'cost_usd': 0.001}\n"
+        "def generate(region, n, rng):\n"
+        "    return [Task(id=f'syn_{i}', tags={}, data={'question': 'q', 'gold': '4'}) for i in range(n)]\n",
+        encoding="utf-8",
+    )
+    tasks_p = tmp_path / "dev.jsonl"
+    tasks_p.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "tags": {}, "data": {"question": "q", "gold": "4"}}) for i in range(8)) + "\n",
+        encoding="utf-8",
+    )
+    cfg_p = tmp_path / "cfg.yaml"
+    cfg_p.write_text("enabled: false\n", encoding="utf-8")
+    mut_p = tmp_path / "mut.yaml"
+    mut_p.write_text("id: m_cli_gen\npatch:\n  enabled: true\nscope: all\n", encoding="utf-8")
+
+    # Blocked pre-dispatch when --max-generate-cost-usd exceeds remaining budget -> exit 4
+    rc_gen_stop = cli_main([
+        "admit", str(mut_p),
+        "--config", str(cfg_p),
+        "--tasks", str(tasks_p),
+        "--run", f"{agent_py}:run",
+        "--generate", f"{agent_py}:generate",
+        "--draws", "1",
+        "--budget-usd", "0.017",
+        "--max-call-cost-usd", "0.001",
+        "--max-generate-cost-usd", "0.010",
+    ])
+    assert rc_gen_stop == 4
+
 
 # ---------------------------------------------------------------------------
 # 2. Cross-PR ledger: require PR key on all fragments & read-only sequence balance
