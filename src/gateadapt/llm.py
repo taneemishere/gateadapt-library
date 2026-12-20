@@ -52,6 +52,7 @@ def _record_episode_llm_cost(cost: float | None) -> None:
     if cost is None:
         _LLM_COST_TLS.unknown = True
     else:
+        _LLM_COST_TLS.recorded = True
         _LLM_COST_TLS.cost = float(getattr(_LLM_COST_TLS, "cost", 0.0)) + float(cost)
 
 

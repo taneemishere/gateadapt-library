@@ -569,7 +569,7 @@ jobs:
           fi
 ```
 
-Then, on `push` to `main` (with full history fetched), serialize replay with `concurrency` and loop against the latest `origin/main` on any non-fast-forward push conflict: enumerate **all** pending files in `eval/ledger.d/*.json` in **chronological first-parent merge order** (based on each pending fragment's latest first-parent commit so added and refreshed fragments stay ordered and overlapping pushes can never strand an earlier fragment), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, supply a GitHub App token or bot PAT with bypass permission to `actions/checkout` (for example `token: ${{ secrets.LEDGER_BOT_TOKEN }}`):
+Then, on `push` to `main` (with full history fetched), serialize replay with `concurrency` and loop against the latest `origin/main` on any non-fast-forward push conflict: enumerate **all** pending files in `eval/ledger.d/*.json` in **original first-parent merge priority** (tracking `A`/`D` lifecycle transitions along `--reverse --first-parent`, so refreshing or rewriting a pending fragment replays its current file content **without** moving it behind later PRs, while an explicit deletion followed by reintroduction gets the new introduction position), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, supply a GitHub App token or bot PAT with bypass permission to `actions/checkout` (for example `token: ${{ secrets.LEDGER_BOT_TOKEN }}`):
 
 ```yaml
 # .github/workflows/gateadapt-merge.yml (runs on push to main)
@@ -598,15 +598,20 @@ jobs:
 
       - name: Replay pending PR ledger fragments in merge order
         run: |
-          # Reload latest origin/main and replay all pending fragments in authoritative
-          # first-parent merge order; retry on non-fast-forward push conflicts so
-          # overlapping pushes cannot strand an earlier fragment or reorder spend.
+          # Reload latest origin/main and replay all pending fragments in original
+          # first-parent merge priority (A/D lifecycle: modifications keep priority;
+          # explicit deletion + reintroduction takes the new position). Retry on
+          # non-fast-forward push conflicts so overlapping pushes never strand fragments.
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             git reset --hard origin/main
             mapfile -t FRAGS < <(
-              git log --first-parent --name-only --diff-filter=AM --pretty=format: HEAD -- 'eval/ledger.d/*.json' \
-                | awk 'NF && !seen[$0]++ { a[++n]=$0 } END { for (i=n; i>=1; i--) print a[i] }' \
+              git log --reverse --first-parent --name-status --diff-filter=AD --pretty=format: HEAD -- 'eval/ledger.d/*.json' \
+                | awk -F '\t' '
+                    $1 == "A" && NF >= 2 { if (!active[$2]) { active[$2] = ++seq; path[seq] = $2 } }
+                    $1 == "D" && NF >= 2 { if (active[$2]) { delete path[active[$2]]; delete active[$2] } }
+                    END { for (i = 1; i <= seq; i++) if (i in path) print path[i] }
+                  ' \
                 | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done
             )
             if [ "${#FRAGS[@]}" -eq 0 ]; then

@@ -58,7 +58,7 @@ def live_run(
     def run(task: Task, config: dict) -> float | dict[str, Any]:
         import time
 
-        from .llm import _LLM_COST_TLS
+        from .llm import _LLM_COST_TLS, ChatClient
         from .surface import current_budget
 
         t0 = time.monotonic()
@@ -73,18 +73,26 @@ def live_run(
             if k in config
         }
         tracker = current_budget()
-        if tracker is not None and not getattr(llm, "has_pricing", False):
+        if tracker is not None:
             from .errors import AgentError
 
-            raise AgentError(
-                "budget_usd is set, but live_run's LLM client has no pricing configured "
-                "(set input_cost_per_1m/output_cost_per_1m or cost_per_call_usd)"
-            )
+            if not isinstance(llm, ChatClient):
+                raise AgentError(
+                    "budget_usd with live_run requires a priced ChatClient instance "
+                    "(opaque duck-typed clients cannot emit trusted provider metering)"
+                )
+            if not llm.has_pricing:
+                raise AgentError(
+                    "budget_usd is set, but live_run's LLM client has no pricing configured "
+                    "(set input_cost_per_1m/output_cost_per_1m or cost_per_call_usd)"
+                )
         prev_active = getattr(_LLM_COST_TLS, "active", False)
         prev_cost = getattr(_LLM_COST_TLS, "cost", 0.0)
+        prev_recorded = getattr(_LLM_COST_TLS, "recorded", False)
         prev_unknown = getattr(_LLM_COST_TLS, "unknown", False)
         _LLM_COST_TLS.active = True
         _LLM_COST_TLS.cost = 0.0
+        _LLM_COST_TLS.recorded = False
         _LLM_COST_TLS.unknown = False
         try:
             text = llm.chat(messages, **overrides)
@@ -92,15 +100,17 @@ def live_run(
                 text = postprocess(text, config)
             score = float(scorer(task, text))
             ep_cost = float(_LLM_COST_TLS.cost)
+            ep_recorded = bool(_LLM_COST_TLS.recorded)
             ep_unknown = bool(_LLM_COST_TLS.unknown)
         finally:
             _LLM_COST_TLS.active = prev_active
             _LLM_COST_TLS.cost = prev_cost
+            _LLM_COST_TLS.recorded = prev_recorded
             _LLM_COST_TLS.unknown = prev_unknown
-        if getattr(llm, "has_pricing", False):
+        if isinstance(llm, ChatClient) and llm.has_pricing:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             out: dict[str, Any] = {"score": score, "latency_ms": elapsed_ms}
-            if not ep_unknown:
+            if ep_recorded and not ep_unknown:
                 out["cost_usd"] = ep_cost
             return out
         return score

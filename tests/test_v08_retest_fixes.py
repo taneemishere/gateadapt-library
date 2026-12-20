@@ -489,6 +489,122 @@ def test_custom_generate_bound_forwarded_fields_and_retry_telemetry_parity(tmp_p
     ])
     assert rc_gen_stop == 4
 
+    # 7. Priced duck-typed live_run client never fabricates $0.00 or bypasses a 1-call budget
+    duck_calls = 0
+
+    class _PricedDuckClient:
+        has_pricing = True
+
+        def chat(self, _messages, **_kw):
+            nonlocal duck_calls
+            duck_calls += 1
+            return "4"
+
+    g_duck = Gate(
+        run=live_run(_PricedDuckClient(), exact_match()),
+        dev=_tasks(2),
+        draws=1,
+        budget_usd=0.010,
+        max_call_cost_usd=0.010,
+    )
+    with pytest.raises(AgentError, match="ChatClient"):
+        g_duck.admit({}, Mutation(id="m_duck", patch={"system_prompt": "hi"}, scope="all"))
+    assert duck_calls == 0
+
+    # Without a budget, priced duck client returns plain float (never fabricates cost_usd=0.0)
+    duck_res = live_run(_PricedDuckClient(), exact_match())(_tasks(1)[0], {})
+    assert isinstance(duck_res, float)
+
+
+def test_readme_fragment_lifecycle_preserves_original_merge_order_on_refresh(tmp_path: Path):
+    import subprocess
+
+    from gateadapt.ledger import merge_fragments
+
+    def git(*args: str) -> str:
+        r = subprocess.run(
+            ["git", *args], cwd=tmp_path, encoding="utf-8", capture_output=True, check=True
+        )
+        return r.stdout
+
+    git("init", "-b", "main")
+    git("config", "user.name", "dev")
+    git("config", "user.email", "dev@example.com")
+    (tmp_path / "eval" / "ledger.d").mkdir(parents=True)
+    ledger_p = tmp_path / "eval" / "ledger.jsonl"
+    ledger_p.write_text("", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "init")
+
+    # Two PRs in the same family with alpha=0.05 (wealth=0.05 -> only first PR fits 0.025 + 0.025? Use 0.03 each)
+    def make_frag(pr: int, mid: str) -> str:
+        return json.dumps({
+            "schema_version": 1,
+            "pr_number": pr,
+            "mutation_id": mid,
+            "family": "fam",
+            "wealth": 0.05,
+            "fragment_key": f"pr-{pr}:{mid}",
+            "events": [
+                {"event": "look_spend", "family": "fam", "alpha": 0.03, "mutation_id": mid},
+                {"event": "decision", "mutation_id": mid, "verdict": "commit", "family": "fam"},
+            ],
+        })
+
+    f102 = tmp_path / "eval" / "ledger.d" / "pr-102-m2-22222222.json"
+    f101 = tmp_path / "eval" / "ledger.d" / "pr-101-m1-11111111.json"
+
+    # Merge PR #102 first, then PR #101
+    f102.write_text(make_frag(102, "m2"), encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "merge PR #102")
+    f101.write_text(make_frag(101, "m1"), encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "merge PR #101")
+
+    # Whitespace-only refresh of #102 MUST NOT move #102 behind #101
+    f102.write_text(make_frag(102, "m2") + "\n   \n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "whitespace refresh PR #102")
+
+    collect_cmd = (
+        "git log --reverse --first-parent --name-status --diff-filter=AD --pretty=format: HEAD -- 'eval/ledger.d/*.json'"
+        " | awk -F '\\t' '"
+        '$1 == "A" && NF >= 2 { if (!active[$2]) { active[$2] = ++seq; path[seq] = $2 } }'
+        ' $1 == "D" && NF >= 2 { if (active[$2]) { delete path[active[$2]]; delete active[$2] } }'
+        " END { for (i = 1; i <= seq; i++) if (i in path) print path[i] }'"
+        ' | while IFS= read -r f; do [ -f "$f" ] && printf "%s\\n" "$f"; done'
+    )
+    ordered = subprocess.run(
+        ["bash", "-c", collect_cmd], cwd=tmp_path, encoding="utf-8", capture_output=True, check=True
+    ).stdout.strip().splitlines()
+    assert ordered == [
+        "eval/ledger.d/pr-102-m2-22222222.json",
+        "eval/ledger.d/pr-101-m1-11111111.json",
+    ]
+
+    # Actual merge replay awards scarce family wealth (0.05) to #102, refusing #101
+    res = merge_fragments(
+        ledger_p, [tmp_path / p for p in ordered], wealth=0.05, delete_merged=False
+    )
+    assert [m["mutation_id"] for m in res["merged"]] == ["m2"]
+    assert [r["mutation_id"] for r in res["refused"]] == ["m1"]
+
+    # Explicit deletion + reintroduction of #102 moves it to the new introduction position (after #101)
+    f102.unlink()
+    git("add", "-A")
+    git("commit", "-m", "delete PR #102")
+    f102.write_text(make_frag(102, "m2"), encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "reintroduce PR #102")
+    ordered_after = subprocess.run(
+        ["bash", "-c", collect_cmd], cwd=tmp_path, encoding="utf-8", capture_output=True, check=True
+    ).stdout.strip().splitlines()
+    assert ordered_after == [
+        "eval/ledger.d/pr-101-m1-11111111.json",
+        "eval/ledger.d/pr-102-m2-22222222.json",
+    ]
+
 
 # ---------------------------------------------------------------------------
 # 2. Cross-PR ledger: require PR key on all fragments & read-only sequence balance

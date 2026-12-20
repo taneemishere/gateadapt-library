@@ -128,6 +128,7 @@ class BudgetTracker:
             if not is_request:
                 self.in_flight = max(0, self.in_flight - 1)
             if actual_cost is None:
+                self.spent_usd += reserved
                 self._cond.notify_all()
                 raise AgentError(
                     f"budget_usd is set, but {label} did not report 'cost_usd' telemetry"
