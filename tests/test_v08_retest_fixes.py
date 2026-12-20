@@ -1,0 +1,401 @@
+"""Regression tests for all v0.8 retest findings."""
+
+from __future__ import annotations
+
+import io
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from gateadapt import (
+    Gate,
+    Mutation,
+    Task,
+    Verdict,
+    compare_runs,
+    exact_match,
+    live_run,
+    llm_generate,
+    llm_judge,
+    load_eval_run,
+    merge_fragments,
+)
+from gateadapt.cli import main as cli_main
+from gateadapt.errors import AgentError, InputError
+from gateadapt.llm import ChatClient
+from gateadapt.stats import summarize_trials
+
+
+def _tasks(n: int) -> list[Task]:
+    return [Task(id=f"t{i}", tags={"kind": "qa"}, data={"question": f"q{i}", "gold": "4"}) for i in range(n)]
+
+
+def _fake_opener(content: str = "4", prompt_tokens: int = 100, completion_tokens: int = 50):
+    calls: list[dict] = []
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener(req, timeout=300):
+        calls.append(json.loads(req.data.decode("utf-8")))
+        body = json.dumps({
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+        }).encode("utf-8")
+        return _Resp(body)
+
+    return opener, calls
+
+
+# ---------------------------------------------------------------------------
+# 1. Hard live --budget-usd limit
+# ---------------------------------------------------------------------------
+
+
+def test_budget_usd_zero_cap_blocks_before_first_call():
+    calls = 0
+
+    def metered(_t, _c):
+        nonlocal calls
+        calls += 1
+        return {"score": 1.0, "cost_usd": 0.01}
+
+    g = Gate(run=metered, dev=_tasks(8), draws=1, budget_usd=0.0)
+    mut = Mutation(id="m_zero", patch={"on": True}, scope="all")
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g.admit({}, mut)
+    assert calls == 0
+
+
+def test_budget_usd_over_cap_single_call_flushes_and_raises(tmp_path: Path):
+    cache_p = tmp_path / "cache.json"
+    calls = 0
+
+    def metered(_t, _c):
+        nonlocal calls
+        calls += 1
+        return {"score": 1.0, "cost_usd": 0.01}
+
+    g = Gate(
+        run=metered,
+        dev=_tasks(8),
+        draws=1,
+        cache_path=str(cache_p),
+        budget_usd=0.005,
+        name="overcap",
+    )
+    mut = Mutation(id="m_over", patch={"on": True}, scope="all")
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g.admit({}, mut)
+    assert calls == 1
+    assert cache_p.is_file()
+    assert len(json.loads(cache_p.read_text(encoding="utf-8"))["episodes"]) == 1
+
+
+def test_budget_usd_parallel_workers_never_overshoot(tmp_path: Path):
+    cache_p = tmp_path / "cache.json"
+    calls = 0
+
+    def metered(_t, cfg):
+        nonlocal calls
+        calls += 1
+        return {"score": 1.0 if cfg.get("on") else 0.0, "cost_usd": 0.01}
+
+    g = Gate(
+        run=metered,
+        dev=_tasks(8),
+        draws=1,
+        workers=4,
+        cache_path=str(cache_p),
+        budget_usd=0.01,
+        name="par_cap",
+    )
+    mut = Mutation(id="m_par", patch={"on": True}, scope="all")
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g.admit({}, mut)
+    # Probe call runs once ($0.01); the other 3 workers see cap reached and stop BEFORE calling run()
+    assert calls == 1
+    assert g.surface.spent_usd == pytest.approx(0.01)
+
+
+def test_budget_usd_fails_closed_on_unpriced_live_run():
+    opener, http_calls = _fake_opener("4")
+    llm = ChatClient(api_key="k", model="m", url="http://stub", opener=opener, max_rpm=6000)
+    run = live_run(llm, exact_match())
+    g = Gate(run=run, dev=_tasks(8), draws=1, budget_usd=0.05)
+    mut = Mutation(id="m_unpriced", patch={"system_prompt": "hi"}, scope="all")
+    with pytest.raises(AgentError, match="no pricing configured"):
+        g.admit({}, mut)
+    # Fail-closed BEFORE making even 1 HTTP call
+    assert len(http_calls) == 0
+
+
+def test_budget_usd_priced_live_run_unaffordable_and_judge_and_synthesis():
+    # Individually unaffordable cost_per_call_usd=$0.02 against $0.01 cap -> 0 HTTP calls
+    opener1, calls1 = _fake_opener("4")
+    llm1 = ChatClient(
+        api_key="k",
+        model="m",
+        url="http://stub",
+        opener=opener1,
+        max_rpm=6000,
+        cost_per_call_usd=0.02,
+    )
+    g1 = Gate(run=live_run(llm1, exact_match()), dev=_tasks(8), draws=1, budget_usd=0.01)
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g1.admit({}, Mutation(id="m_unaff", patch={"system_prompt": "hi"}, scope="all"))
+    assert len(calls1) == 0
+
+    # Priced live_run + llm_judge: each episode makes 2 requests ($0.01 each = $0.02/episode)
+    # Cap $0.03 allows 3 HTTP calls max (episode 1 = 2 calls, episode 2 model call = 3rd call, judge blocked!)
+    opener2, calls2 = _fake_opener("CORRECT")
+    llm2 = ChatClient(
+        api_key="k",
+        model="m",
+        url="http://stub",
+        opener=opener2,
+        max_rpm=6000,
+        cost_per_call_usd=0.01,
+    )
+    g2 = Gate(
+        run=live_run(llm2, llm_judge(llm2)),
+        dev=_tasks(8),
+        draws=1,
+        budget_usd=0.03,
+    )
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g2.admit({}, Mutation(id="m_judge", patch={"system_prompt": "hi"}, scope="all"))
+    assert len(calls2) == 3
+    assert g2.surface.spent_usd == pytest.approx(0.03)
+
+    # llm_generate synthesis call respects active budget cap
+    opener3, calls3 = _fake_opener('[{"id": "s1", "tags": {}, "question": "q", "gold": "4"}]')
+    llm3 = ChatClient(
+        api_key="k",
+        model="m",
+        url="http://stub",
+        opener=opener3,
+        max_rpm=6000,
+        cost_per_call_usd=0.02,
+    )
+    g3 = Gate(
+        run=lambda _t, _c: {"score": 0.5, "cost_usd": 0.001},
+        dev=_tasks(8),
+        generate=llm_generate(llm3, "qa"),
+        draws=1,
+        budget_usd=0.017,  # 16 dev calls = $0.016, synthesis needs $0.02 -> blocked before HTTP!
+    )
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g3.admit({}, Mutation(id="m_syn", patch={"on": True}, scope="all"))
+    assert len(calls3) == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Cross-PR ledger: require PR key on all fragments & read-only sequence balance
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_write_fragment_requires_pr_number_and_merge_rejects_unkeyed(tmp_path: Path):
+    base_p = tmp_path / "base.jsonl"
+    cand_p = tmp_path / "cand.jsonl"
+    base_p.write_text("\n".join(json.dumps({"id": f"t{i}", "score": 0.0}) for i in range(8)) + "\n", encoding="utf-8")
+    cand_p.write_text("\n".join(json.dumps({"id": f"t{i}", "score": 1.0}) for i in range(8)) + "\n", encoding="utf-8")
+
+    # --write-fragment without --pr-number -> exit 2
+    rc = cli_main([
+        "compare", str(base_p), str(cand_p),
+        "--write-fragment", str(tmp_path / "frag.json"),
+    ])
+    assert rc == 2
+
+    # Unkeyed fragment JSON rejected by merge_fragments
+    unkeyed = tmp_path / "unkeyed.json"
+    unkeyed.write_text(
+        json.dumps({"schema_version": 1, "mutation_id": "m1", "family": "f", "wealth": 0.1, "events": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="pr_number"):
+        merge_fragments(tmp_path / "ledger.jsonl", [unkeyed])
+
+
+def test_read_only_sequence_preserves_accumulated_family_budget(tmp_path: Path):
+    ledger_p = tmp_path / "ledger.jsonl"
+    tasks = _tasks(10)
+    # 5 wins -> ABSTAIN (keeps its 0.025 look spend in wealth=0.05)
+    def agent(task: Task, cfg: dict) -> float:
+        idx = int(task.id[1:])
+        return 1.0 if (cfg.get("on") and idx < 5) else 0.0
+
+    # Seed main ledger with 1 abstain (spends 0.025 of 0.05, leaving 0.025 = 1 look)
+    g_seed = Gate(run=agent, dev=tasks, draws=1, alpha=0.05, wealth=0.05, ledger_path=str(ledger_p))
+    d0 = g_seed.admit({}, Mutation(id="m0", patch={"on": True}, scope="all", family="fam"))
+    assert d0.verdict == Verdict.ABSTAIN_WITH_RECORD
+    before = ledger_p.read_bytes()
+
+    # Reuse ONE read-only Gate for two same-family mutations:
+    # m1 consumes the last 0.025 in memory; m2 MUST see family_budget_exhausted!
+    g_ro = Gate(
+        run=agent,
+        dev=tasks,
+        draws=1,
+        alpha=0.05,
+        wealth=0.05,
+        ledger_path=str(ledger_p),
+        ledger_read_only=True,
+    )
+    d1 = g_ro.admit({}, Mutation(id="m1", patch={"on": True}, scope="all", family="fam"))
+    d2 = g_ro.admit({}, Mutation(id="m2", patch={"on": True}, scope="all", family="fam"))
+    assert d1.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d1.detail.get("reason") != "family_budget_exhausted"
+    assert d2.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d2.detail.get("reason") == "family_budget_exhausted"
+    assert ledger_p.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# 3. Adapters (Promptfoo repeats, Harbor summary, JSONL --scorer arrays),
+#    paired pass@k eligibility, unequal trial refusal, --pass-k
+# ---------------------------------------------------------------------------
+
+
+def test_promptfoo_repeats_harbor_summary_and_jsonl_scorer_trials(tmp_path: Path):
+    # Promptfoo repeats for same promptIdx/provider preserve trials
+    pf = tmp_path / "pf.json"
+    pf.write_text(
+        json.dumps({
+            "results": {
+                "results": [
+                    {"testIdx": 0, "promptIdx": 0, "provider": "p1", "score": 1.0},
+                    {"testIdx": 0, "promptIdx": 0, "provider": "p1", "score": 0.0},
+                    {"testIdx": 0, "promptIdx": 0, "provider": "p1", "score": 1.0},
+                ]
+            }
+        }),
+        encoding="utf-8",
+    )
+    pf_loaded = load_eval_run(pf, fmt="promptfoo")
+    assert pf_loaded["test-0"].trials == (1.0, 0.0, 1.0)
+    assert pf_loaded["test-0"].score == pytest.approx(2.0 / 3.0)
+
+    # Harbor job summary preserves trials
+    hb = tmp_path / "result.json"
+    hb.write_text(
+        json.dumps({
+            "stats": {
+                "evals": {
+                    "e1": {
+                        "reward_stats": {
+                            "reward": {
+                                "1.0": ["task_a__trial1"],
+                                "0.0": ["task_a__trial2"],
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    hb_loaded = load_eval_run(hb, fmt="harbor")
+    assert hb_loaded["task_a"].trials == (1.0, 0.0)
+    assert hb_loaded["task_a"].score == pytest.approx(0.5)
+
+    # JSONL --scorer with trial array
+    jl = tmp_path / "scored.jsonl"
+    jl.write_text(json.dumps({"id": "t0", "scores": {"acc": [0, 1, 1]}}) + "\n", encoding="utf-8")
+    jl_loaded = load_eval_run(jl, fmt="jsonl", scorer="acc")
+    assert jl_loaded["t0"].trials == (0.0, 1.0, 1.0)
+    assert jl_loaded["t0"].score == pytest.approx(2.0 / 3.0)
+
+
+def test_pass_k_paired_eligibility_unequal_refusal_and_explicit_pass_k():
+    # Disjoint binary cases across arms -> NO pass_at_k / pass_power_k reported
+    summary = summarize_trials(
+        base_trials=[[1.0, 0.0], [0.5, 0.5]],
+        cand_trials=[[0.5, 0.5], [1.0, 0.0]],
+        k=2,
+    )
+    assert "pass_at_k" not in summary
+    assert "pass_power_k" not in summary
+
+    # Unequal trial counts on the same task -> InputError (no silent truncation)
+    with pytest.raises(InputError, match="unequal trial counts"):
+        compare_runs(
+            {f"t{i}": {"trials": [0, 0, 0]} for i in range(8)},
+            {f"t{i}": {"trials": [1, 1, 1, 1, 1]} for i in range(8)},
+        )
+
+    # One singleton task + 9 tasks with 3 trials: explicit pass_k=3 reports over 9 eligible tasks
+    base = {"t0": {"trials": [0]}, **{f"t{i}": {"trials": [0, 0, 0]} for i in range(1, 10)}}
+    cand = {"t0": {"trials": [1]}, **{f"t{i}": {"trials": [1, 1, 0]} for i in range(1, 10)}}
+    d = compare_runs(base, cand, pass_k=3)
+    assert d.detail["trials"]["pass_at_k"]["k"] == 3
+    assert d.detail["trials"]["pass_at_k"]["eligible_tasks"] == 9
+    assert d.detail["trials"]["pass_power_k"]["eligible_tasks"] == 9
+
+
+# ---------------------------------------------------------------------------
+# 4. Control-character mutation IDs & sequence JUnit final lifecycle state
+# ---------------------------------------------------------------------------
+
+
+def test_control_char_and_whitespace_mutation_ids_rejected():
+    for bad in ("\x01", "\x1b\x7f", "\n\t", "   "):
+        with pytest.raises(InputError, match="visible non-whitespace"):
+            Mutation(id=bad, patch={"x": 1})
+    # Valid visible Unicode IDs still work
+    assert Mutation(id="fix-α", patch={"x": 1}).id == "fix-α"
+
+
+def test_sequence_junit_reflects_final_conditional_promotion(tmp_path: Path):
+    # A only helps when B is also active -> A defers, B commits & promotes A to CONDITIONAL
+    tasks_p = tmp_path / "tasks.jsonl"
+    tasks_p.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "tags": {"k": "a"}}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    probe_p = tmp_path / "probe.jsonl"
+    probe_p.write_text(
+        "\n".join(json.dumps({"id": f"p{i}", "tags": {"k": "a"}}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    cfg_p = tmp_path / "cfg.json"
+    cfg_p.write_text("{}", encoding="utf-8")
+    ma_p = tmp_path / "a.json"
+    ma_p.write_text(json.dumps({"id": "mut_a", "kind": "prompt", "patch": {"a": True}, "scope": "all"}), encoding="utf-8")
+    mb_p = tmp_path / "b.json"
+    mb_p.write_text(json.dumps({"id": "mut_b", "kind": "prompt", "patch": {"b": True}, "scope": "all"}), encoding="utf-8")
+    agent_p = tmp_path / "agent.py"
+    agent_p.write_text(
+        "def run(task, cfg):\n"
+        "    if cfg.get('a') and cfg.get('b'):\n"
+        "        return 1.0\n"
+        "    if cfg.get('b'):\n"
+        "        return 0.5\n"
+        "    return 0.0\n",
+        encoding="utf-8",
+    )
+    junit_p = tmp_path / "seq.xml"
+    rc = cli_main([
+        "sequence", str(ma_p), str(mb_p),
+        "--config", str(cfg_p),
+        "--tasks", str(tasks_p),
+        "--probe", str(probe_p),
+        "--run", f"{agent_p}:run",
+        "--draws", "1",
+        "--junit", str(junit_p),
+    ])
+    assert rc == 0
+    root = ET.fromstring(junit_p.read_text(encoding="utf-8"))
+    cases = {tc.attrib["name"]: tc for tc in root.findall(".//testcase")}
+    # Both mut_a (promoted to CONDITIONAL) and mut_b (COMMITTED) MUST pass in JUnit (no <skipped>)
+    assert cases["mut_a"].find("skipped") is None
+    assert cases["mut_a"].find("failure") is None
+    assert cases["mut_b"].find("skipped") is None
+    assert cases["mut_b"].find("failure") is None

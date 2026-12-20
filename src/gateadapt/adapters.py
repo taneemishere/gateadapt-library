@@ -346,7 +346,17 @@ def _load_jsonl(path: Path, scorer: str | None) -> dict[str, EvalScore]:
 
             if isinstance(raw_score, Mapping) and "value" in raw_score:
                 raw_score = raw_score["value"]
-            score = _coerce_score(raw_score, f"{where} (task {tid!r})", allow_bool_strings=True)
+            if isinstance(raw_score, list):
+                if not raw_score:
+                    raise InputError(f"{where}: task {tid!r} has an empty trial score list")
+                t_vals = [
+                    _coerce_score(tv, f"{where} (task {tid!r}, trial {ti})", allow_bool_strings=True)
+                    for ti, tv in enumerate(raw_score)
+                ]
+                trials_tuple = tuple(t_vals) if len(t_vals) > 1 else ()
+                score = sum(t_vals) / len(t_vals)
+            else:
+                score = _coerce_score(raw_score, f"{where} (task {tid!r})", allow_bool_strings=True)
 
         tags: dict[str, Any] = {}
         for tkey in ("tags", "features"):
@@ -586,7 +596,12 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             raise InputError(f"{path}: not a promptfoo JSON output")
         rows = [(f"{path}[{i}]", r) for i, r in enumerate(items)]
 
-    out: dict[str, EvalScore] = {}
+    by_id: dict[str, list[float]] = {}
+    arm_by_id: dict[str, tuple[Any, Any]] = {}
+    tags_by_id: dict[str, dict[str, Any]] = {}
+    costs_by_id: dict[str, list[float]] = {}
+    lats_by_id: dict[str, list[float]] = {}
+    viols_by_id: dict[str, list[str]] = {}
     for where, row in rows:
         if not isinstance(row, Mapping):
             raise InputError(f"{where}: expected a JSON object")
@@ -605,11 +620,15 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         if tid is None or tid == "":
             raise InputError(f"{where}: promptfoo row has no identifiable task id")
         tid = str(tid)
-        if tid in out:
+        prov_raw = row.get("provider")
+        prov_id = prov_raw.get("id") if isinstance(prov_raw, Mapping) else prov_raw
+        arm_sig = (row.get("promptIdx"), prov_id)
+        if tid in arm_by_id and arm_by_id[tid] != arm_sig:
             raise InputError(
                 f"{path}: duplicate task id {tid!r} "
                 "(export one prompt/provider per file so runs pair cleanly)"
             )
+        arm_by_id[tid] = arm_sig
 
         gr = row.get("gradingResult") if isinstance(row.get("gradingResult"), Mapping) else {}
         gr_meta = gr.get("metadata") if isinstance(gr.get("metadata"), Mapping) else {}
@@ -653,15 +672,27 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         if row.get("latencyMs") is not None:
             tel_src["latency_ms"] = row["latencyMs"]
         tel = normalize_telemetry(tel_src, f"{where} (task {tid!r})")
-        out[tid] = EvalScore(
+        by_id.setdefault(tid, []).append(score)
+        if tid not in tags_by_id:
+            tags_by_id[tid] = tags
+        if "cost_usd" in tel:
+            costs_by_id.setdefault(tid, []).append(tel["cost_usd"])
+        if "latency_ms" in tel:
+            lats_by_id.setdefault(tid, []).append(tel["latency_ms"])
+        if "violations" in tel:
+            viols_by_id.setdefault(tid, []).extend(tel["violations"])
+    return {
+        tid: EvalScore(
             id=tid,
-            score=score,
-            tags=tags,
-            cost_usd=tel.get("cost_usd"),
-            latency_ms=tel.get("latency_ms"),
-            violations=tuple(tel.get("violations") or ()),
+            score=sum(vals) / len(vals),
+            tags=tags_by_id[tid],
+            cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
+            latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
+            violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
+            trials=tuple(vals) if len(vals) > 1 else (),
         )
-    return out
+        for tid, vals in by_id.items()
+    }
 
 
 def _pick_reward(rewards: Any, scorer: str | None, where: str) -> float:
@@ -833,7 +864,14 @@ def _load_harbor_summary(path: Path, scorer: str | None) -> dict[str, EvalScore]
         for tid in block_ids:
             seen_eval[tid] = str(eval_name)
 
-    return {tid: EvalScore(id=tid, score=sum(vals) / len(vals)) for tid, vals in by_id.items()}
+    return {
+        tid: EvalScore(
+            id=tid,
+            score=sum(vals) / len(vals),
+            trials=tuple(vals) if len(vals) > 1 else (),
+        )
+        for tid, vals in by_id.items()
+    }
 
 
 def _load_harbor(path: Path, scorer: str | None) -> dict[str, EvalScore]:
@@ -1059,6 +1097,7 @@ def compare_runs(
     ledger_path: str | Path | None = None,
     ledger_read_only: bool = False,
     fragment_out: dict[str, Any] | None = None,
+    pass_k: int | None = None,
     intersect: bool = False,
 ) -> Decision:
     """Gate two pre-recorded eval runs through GateAdapt's statistical core.
@@ -1110,9 +1149,13 @@ def compare_runs(
     for tid, (b_ev, c_ev) in score_table.items():
         b_len = len(b_ev.trials) if b_ev.trials else 1
         c_len = len(c_ev.trials) if c_ev.trials else 1
-        k_t = min(b_len, c_len)
-        if k_t > 1:
-            task_trials_map[tid] = k_t
+        if b_len != c_len:
+            raise InputError(
+                f"task {tid!r} has unequal trial counts ({b_len} baseline vs {c_len} candidate); "
+                "paired multi-trial comparison requires equal trial counts per task"
+            )
+        if b_len > 1:
+            task_trials_map[tid] = b_len
 
     call_idx: dict[tuple[str, bool], int] = {}
 
@@ -1185,6 +1228,7 @@ def compare_runs(
         margin=margin,
         guardrails=guardrails,
         task_trials=task_trials_map or None,
+        pass_k=pass_k,
     )
     # Offline score files only carry two arms for THIS (base, cand) pair; they
     # cannot re-run hypothetical 4-arm combinations against earlier unrelated

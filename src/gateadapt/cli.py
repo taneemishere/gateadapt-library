@@ -163,6 +163,7 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         margin=getattr(args, "margin", 0.02),
         guardrails=_build_guardrails(args),
         trials=getattr(args, "trials", 1),
+        pass_k=getattr(args, "pass_k", None),
         budget_usd=getattr(args, "budget_usd", None),
     )
 
@@ -184,12 +185,15 @@ def _maybe_write_fragment(args, fragment: dict[str, Any] | None) -> Path | None:
         return None
     frag = dict(fragment)
     pr_raw = getattr(args, "pr_number", None) or os.environ.get("GITHUB_PR_NUMBER")
-    if pr_raw is not None and str(pr_raw).strip():
-        from .ledger import _validate_pr_number
+    if pr_raw is None or not str(pr_raw).strip():
+        raise InputError(
+            "--pr-number (or $GITHUB_PR_NUMBER) is required when writing a PR ledger fragment"
+        )
+    from .ledger import _validate_pr_number
 
-        pr_num = _validate_pr_number(pr_raw)
-        frag["pr_number"] = pr_num
-        frag["fragment_key"] = fragment_key(pr_num, str(frag.get("mutation_id", "")))
+    pr_num = _validate_pr_number(pr_raw)
+    frag["pr_number"] = pr_num
+    frag["fragment_key"] = fragment_key(pr_num, str(frag.get("mutation_id", "")))
     if fdir:
         return write_fragment(fdir, frag, is_dir=True)
     return write_fragment(wf, frag, is_dir=False)
@@ -338,6 +342,7 @@ def _write_report_files(
     title: str,
     extra_lines: list[str] | None = None,
     json_extra: dict[str, Any] | None = None,
+    junit_decisions=None,
 ) -> None:
     if getattr(args, "json_out", None):
         p = Path(args.json_out)
@@ -346,7 +351,10 @@ def _write_report_files(
     if getattr(args, "junit", None):
         p = Path(args.junit)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(format_junit(decisions, suite_name=suite_name), encoding="utf-8")
+        p.write_text(
+            format_junit(decisions if junit_decisions is None else junit_decisions, suite_name=suite_name),
+            encoding="utf-8",
+        )
     if getattr(args, "summary_file", None):
         p = Path(args.summary_file)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -409,6 +417,7 @@ def cmd_compare(args) -> int:
             ledger_path=args.ledger,
             ledger_read_only=_is_ledger_read_only(args),
             fragment_out=frag_box,
+            pass_k=getattr(args, "pass_k", None),
             intersect=args.intersect,
         )
         _maybe_write_fragment(args, frag_box or None)
@@ -552,6 +561,31 @@ def cmd_sequence(args) -> int:
             )
         elif gate.deferred:
             print("deferred:", ", ".join(f"{m.id} (retries {r})" for m, r in gate.deferred))
+        # the exit code and JUnit report reflect each artifact's final lifecycle
+        # state (e.g., a conditionally promoted artifact passed; a later-revoked
+        # artifact failed), while JSON/Markdown keep chronological decisions
+        final_map = {
+            LifecycleState.COMMITTED: Verdict.COMMIT,
+            LifecycleState.CONDITIONAL: Verdict.COMMIT,
+            LifecycleState.REJECTED: Verdict.REJECT,
+            LifecycleState.REVOKED: Verdict.REJECT,
+        }
+        from .models import Decision as _Decision
+
+        junit_decisions = []
+        verdicts = []
+        for d in decisions:
+            st_info = gate.artifact_state(d.artifact_id)
+            st = st_info["state"]
+            fv = final_map.get(st, Verdict.ABSTAIN_WITH_RECORD)
+            verdicts.append(fv)
+            jdet = dict(d.detail)
+            jdet["final_state"] = st.value
+            if st == LifecycleState.REVOKED:
+                jdet["status"] = "revoked"
+                jdet["reason"] = jdet.get("reason") or "revoked"
+            junit_decisions.append(_Decision(artifact_id=d.artifact_id, verdict=fv, detail=jdet))
+
         _write_report_files(
             args,
             decisions,
@@ -559,18 +593,8 @@ def cmd_sequence(args) -> int:
             title="GateAdapt Sequence",
             extra_lines=extra_lines,
             json_extra={"deferred": deferred_list},
+            junit_decisions=junit_decisions,
         )
-    # the exit code reports where each artifact ended, not its first verdict:
-    # a promoted abstain passed, a commit revoked later in the stream failed
-    final = {
-        LifecycleState.COMMITTED: Verdict.COMMIT,
-        LifecycleState.CONDITIONAL: Verdict.COMMIT,
-        LifecycleState.REJECTED: Verdict.REJECT,
-        LifecycleState.REVOKED: Verdict.REJECT,
-    }
-    verdicts = [
-        final.get(gate.artifact_state(i)["state"], Verdict.ABSTAIN_WITH_RECORD) for i in ids
-    ]
     return _exit_code(verdicts, args.abstain_ok)
 
 
@@ -830,6 +854,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ledger", help="ledger path (.jsonl) to record verdict and family budget")
     p.add_argument("--intersect", action="store_true",
                    help="pair on shared task ids instead of refusing mismatched sets")
+    p.add_argument("--pass-k", type=int, metavar="K",
+                   help="explicit k for informational pass@k and pass^k reporting on eligible binary tasks")
     p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
     _add_pr_ledger_flags(p)
     _add_policy_flags(p)

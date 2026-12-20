@@ -287,19 +287,23 @@ def write_fragment(
     *,
     is_dir: bool = False,
 ) -> Path:
-    """Write a PR ledger fragment JSON to a file path or auto-named inside a directory."""
+    """Write a PR ledger fragment JSON to a file path or auto-named inside a directory.
+    Always requires canonical PR number + mutation ID identity."""
+    pr_raw = fragment.get("pr_number")
+    if pr_raw is None:
+        raise InputError("--pr-number is required for all PR ledger fragments")
+    pr_num = _validate_pr_number(pr_raw)
+    mid = str(fragment.get("mutation_id", ""))
+    fkey = fragment_key(pr_num, mid)
+    frag_out = {**fragment, "pr_number": pr_num, "fragment_key": fkey}
     p = Path(dest)
     if is_dir or (p.exists() and p.is_dir()):
-        pr_num = fragment.get("pr_number")
-        if pr_num is None:
-            raise InputError("--pr-number is required when writing to a fragment directory")
-        mid = str(fragment.get("mutation_id", ""))
         p.mkdir(parents=True, exist_ok=True)
         out_path = p / fragment_filename(pr_num, mid)
     else:
         p.parent.mkdir(parents=True, exist_ok=True)
         out_path = p
-    out_path.write_text(json.dumps(fragment, indent=2) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(frag_out, indent=2) + "\n", encoding="utf-8")
     return out_path
 
 
@@ -317,6 +321,18 @@ def read_fragment(path: str | Path) -> dict[str, Any]:
         raise InputError(
             f"fragment {p}: unsupported schema_version {data.get('schema_version')!r}"
         )
+    if data.get("pr_number") is None:
+        raise InputError(f"fragment {p}: missing required 'pr_number'")
+    pr_num = _validate_pr_number(data["pr_number"])
+    mid = data.get("mutation_id")
+    if not isinstance(mid, str) or not mid.strip():
+        raise InputError(f"fragment {p}: missing required 'mutation_id'")
+    expected_key = fragment_key(pr_num, mid)
+    if data.get("fragment_key") is not None and data["fragment_key"] != expected_key:
+        raise InputError(
+            f"fragment {p}: fragment_key {data['fragment_key']!r} does not match {expected_key!r}"
+        )
+    data = {**data, "pr_number": pr_num, "fragment_key": expected_key}
     if not isinstance(data.get("events"), list):
         raise InputError(f"fragment {p}: missing 'events' list")
     if not isinstance(data.get("family"), str) or not data["family"]:
@@ -338,12 +354,12 @@ def _expand_fragment_paths(sources: Sequence[str | Path]) -> list[Path]:
         p = Path(src)
         if p.is_dir():
             dir_files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix == ".json")
-            # Sort directory fragments deterministically by (pr_number, filename)
-            def _sort_key(fp: Path) -> tuple[int, str]:
-                m = re.match(r"^pr-(\d+)-", fp.name)
-                return (int(m.group(1)) if m else 10**9, fp.name)
-
-            paths.extend(sorted(dir_files, key=_sort_key))
+            if len(dir_files) > 1:
+                raise InputError(
+                    f"fragment directory {p} contains {len(dir_files)} fragments without an "
+                    "authoritative merge order; pass explicit fragment paths in merge order"
+                )
+            paths.extend(dir_files)
         elif p.is_file():
             paths.append(p)
         else:

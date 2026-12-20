@@ -124,6 +124,12 @@ class Mutation:
             from .errors import InputError
 
             raise InputError("mutation 'id' must be valid UTF-8 (no unpaired surrogates)") from e
+        if not any(ch.isprintable() and not ch.isspace() for ch in self.id):
+            from .errors import InputError
+
+            raise InputError(
+                "mutation 'id' must contain at least one visible non-whitespace character"
+            )
         from .scope import parse  # local import to avoid a cycle
 
         if isinstance(self.scope, str):

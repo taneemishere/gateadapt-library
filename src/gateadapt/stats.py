@@ -404,24 +404,36 @@ def summarize_trials(
     }
     if target_k >= 2:
         info["k"] = target_k
-        b_at, n_b = pass_at_k(base_trials, target_k)
-        c_at, n_c = pass_at_k(cand_trials, target_k)
-        b_pow, _ = pass_power_k(base_trials, target_k)
-        c_pow, _ = pass_power_k(cand_trials, target_k)
-        if b_at is not None and c_at is not None:
-            info["pass_at_k"] = {
-                "k": target_k,
-                "base": b_at,
-                "cand": c_at,
-                "eligible_tasks": min(n_b, n_c),
-            }
-        if b_pow is not None and c_pow is not None:
-            info["pass_power_k"] = {
-                "k": target_k,
-                "base": b_pow,
-                "cand": c_pow,
-                "eligible_tasks": min(n_b, n_c),
-            }
+        paired_b: list[Sequence[float]] = []
+        paired_c: list[Sequence[float]] = []
+        for b, c in zip(base_trials, cand_trials, strict=True):
+            if (
+                len(b) >= target_k
+                and len(c) >= target_k
+                and all(s in (0.0, 1.0) for s in b)
+                and all(s in (0.0, 1.0) for s in c)
+            ):
+                paired_b.append(b)
+                paired_c.append(c)
+        if paired_b:
+            b_at, n_elig = pass_at_k(paired_b, target_k)
+            c_at, _ = pass_at_k(paired_c, target_k)
+            b_pow, _ = pass_power_k(paired_b, target_k)
+            c_pow, _ = pass_power_k(paired_c, target_k)
+            if b_at is not None and c_at is not None:
+                info["pass_at_k"] = {
+                    "k": target_k,
+                    "base": b_at,
+                    "cand": c_at,
+                    "eligible_tasks": n_elig,
+                }
+            if b_pow is not None and c_pow is not None:
+                info["pass_power_k"] = {
+                    "k": target_k,
+                    "base": b_pow,
+                    "cand": c_pow,
+                    "eligible_tasks": n_elig,
+                }
     return info
 
 

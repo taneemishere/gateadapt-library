@@ -30,11 +30,20 @@ def build_llm(model: str | None = None) -> NvidiaNIMClient:
     temperature = float(os.environ.get("GATEADAPT_LLM_TEMPERATURE", "0"))
     # the provider can throttle below its nominal 40 rpm under sustained use
     max_rpm = int(os.environ.get("GATEADAPT_MAX_RPM", "36"))
+    pricing: dict[str, float] = {}
+    for env_k, kw in (
+        ("GATEADAPT_INPUT_COST_PER_1M", "input_cost_per_1m"),
+        ("GATEADAPT_OUTPUT_COST_PER_1M", "output_cost_per_1m"),
+        ("GATEADAPT_COST_PER_CALL_USD", "cost_per_call_usd"),
+    ):
+        if os.environ.get(env_k):
+            pricing[kw] = float(os.environ[env_k])
     if os.environ.get("NVIDIA_API_KEY"):
         return NvidiaNIMClient.from_env(
             model=model or "nvidia/nemotron-3-ultra-550b-a55b",
             max_rpm=max_rpm,
             temperature=temperature,
+            **pricing,
         )
     keyfile = os.environ.get("GATEADAPT_NVAPI_KEYFILE")
     if not keyfile:
@@ -46,6 +55,7 @@ def build_llm(model: str | None = None) -> NvidiaNIMClient:
         model=model or "nvidia/nemotron-3-ultra-550b-a55b",
         max_rpm=max_rpm,
         temperature=temperature,
+        **pricing,
     )
 
 

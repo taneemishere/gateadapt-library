@@ -118,6 +118,9 @@ class ChatClient:
         retries: int = 5,
         opener: Callable[..., Any] = urllib.request.urlopen,
         label: str = "LLM",
+        input_cost_per_1m: float | None = None,
+        output_cost_per_1m: float | None = None,
+        cost_per_call_usd: float | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -134,6 +137,43 @@ class ChatClient:
         self.opener = opener
         self.label = label
         self.limiter = RateLimiter(max_rpm)
+        self.input_cost_per_1m = input_cost_per_1m
+        self.output_cost_per_1m = output_cost_per_1m
+        self.cost_per_call_usd = cost_per_call_usd
+
+    @property
+    def has_pricing(self) -> bool:
+        return (
+            self.cost_per_call_usd is not None
+            or self.input_cost_per_1m is not None
+            or self.output_cost_per_1m is not None
+        )
+
+    def _estimate_request_cost(
+        self, messages: list[dict[str, Any]], overrides: dict[str, Any]
+    ) -> float | None:
+        if self.cost_per_call_usd is not None:
+            return float(self.cost_per_call_usd)
+        if self.input_cost_per_1m is None and self.output_cost_per_1m is None:
+            return None
+        in_rate = float(self.input_cost_per_1m or 0.0)
+        out_rate = float(self.output_cost_per_1m or 0.0)
+        # Conservative upper bound: ~1 token per 3 chars of input + max_tokens output
+        chars = sum(len(str(m.get("content", ""))) for m in messages)
+        est_in = max(1, (chars + 2) // 3)
+        est_out = int(overrides.get("max_tokens") or self.max_tokens or 1024)
+        return (est_in * in_rate + est_out * out_rate) / 1_000_000.0
+
+    def _actual_request_cost(self, usage: dict[str, int]) -> float | None:
+        if self.cost_per_call_usd is not None:
+            return float(self.cost_per_call_usd)
+        if self.input_cost_per_1m is None and self.output_cost_per_1m is None:
+            return None
+        in_rate = float(self.input_cost_per_1m or 0.0)
+        out_rate = float(self.output_cost_per_1m or 0.0)
+        p_tok = int(usage.get("prompt_tokens") or 0)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        return (p_tok * in_rate + c_tok * out_rate) / 1_000_000.0
 
     _OVERRIDES = ("model", "temperature", "seed", "max_tokens")
 
@@ -217,12 +257,31 @@ class ChatClient:
         """One chat call, rate-limited, retried on transient failures.
         Per-call overrides merge into the payload (model, temperature, seed,
         max_tokens), a mutation's `patch` reaches the wire through these."""
+        from .errors import AgentError
+        from .surface import current_budget
+
+        tracker = current_budget()
         self.limiter.wait()
         last: Exception | None = None
         for attempt in range(self.retries):
+            reserved = 0.0
+            if tracker is not None:
+                est = self._estimate_request_cost(messages, overrides)
+                if est is None:
+                    raise AgentError(
+                        f"budget_usd is set, but {self.label} client has no pricing configured "
+                        "(set input_cost_per_1m/output_cost_per_1m or cost_per_call_usd)"
+                    )
+                reserved = tracker.reserve(
+                    f"{self.label} request (attempt {attempt + 1})",
+                    estimated_cost=est,
+                    is_request=True,
+                )
             try:
-                return self._request_with_deadline(messages, **overrides).content
+                resp = self._request_with_deadline(messages, **overrides)
             except Exception as e:  # noqa: BLE001, provider/network error
+                if tracker is not None:
+                    tracker.abort(reserved, is_request=True)
                 last = e
                 if not transient_error(e) or attempt == self.retries - 1:
                     raise
@@ -234,6 +293,16 @@ class ChatClient:
                     flush=True,
                 )
                 time.sleep(wait)
+            else:
+                if tracker is not None:
+                    actual = self._actual_request_cost(resp.usage)
+                    tracker.commit(
+                        reserved,
+                        actual,
+                        f"{self.label} request",
+                        is_request=True,
+                    )
+                return resp.content
         raise last  # type: ignore[misc]
 
 

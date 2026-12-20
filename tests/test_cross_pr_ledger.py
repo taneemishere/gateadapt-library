@@ -279,13 +279,25 @@ def test_cli_cross_pr_compare_and_ledger_merge(tmp_path: Path, capsys):
     capsys.readouterr()
     assert len(list(frag_dir.glob("*.json"))) == 2
 
-    # Merge directory on main: PR #10 merges, PR #11 is REFUSED -> CLI exits 1
+    # Ambiguous unordered multi-file directory is refused (exit 2)
+    rc_ambig = cli_main([
+        "ledger", "merge",
+        "--ledger", str(ledger_p),
+        str(frag_dir),
+    ])
+    assert rc_ambig == 2
+    capsys.readouterr()
+
+    # Pass explicit fragment paths in authoritative merge order: PR #10 then PR #11
+    f10 = next(frag_dir.glob("pr-10-*.json"))
+    f11 = next(frag_dir.glob("pr-11-*.json"))
     rc_merge = cli_main([
         "ledger", "merge",
         "--ledger", str(ledger_p),
         "--delete-merged",
         "--json",
-        str(frag_dir),
+        str(f10),
+        str(f11),
     ])
     assert rc_merge == 1
     report = json.loads(capsys.readouterr().out)

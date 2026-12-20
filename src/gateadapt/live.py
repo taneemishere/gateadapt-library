@@ -55,7 +55,12 @@ def live_run(
     scoring, so a mutation can change parsing as well as prompting.
     """
 
-    def run(task: Task, config: dict) -> float:
+    def run(task: Task, config: dict) -> float | dict[str, Any]:
+        import time
+
+        from .surface import current_budget
+
+        t0 = time.monotonic()
         system = config.get("system_prompt", default_system)
         messages = [
             {"role": "system", "content": system},
@@ -66,11 +71,29 @@ def live_run(
             for k in ("temperature", "max_tokens", "seed", "model")
             if k in config
         }
+        tracker = current_budget()
+        if tracker is not None and not getattr(llm, "has_pricing", False):
+            from .errors import AgentError
+
+            raise AgentError(
+                "budget_usd is set, but live_run's LLM client has no pricing configured "
+                "(set input_cost_per_1m/output_cost_per_1m or cost_per_call_usd)"
+            )
         text = llm.chat(messages, **overrides)
         if postprocess is not None:
             text = postprocess(text, config)
-        return float(scorer(task, text))
+        score = float(scorer(task, text))
+        if getattr(llm, "has_pricing", False):
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            cost = float(getattr(llm, "cost_per_call_usd", 0.0) or 0.0)
+            if tracker is not None:
+                from .surface import _BUDGET_TLS
 
+                cost = float(getattr(_BUDGET_TLS, "ep_direct_cost", cost) or cost)
+            return {"score": score, "cost_usd": cost, "latency_ms": elapsed_ms}
+        return score
+
+    run._gateadapt_provider_budgeted = True  # type: ignore[attr-defined]
     # ambient client params are part of the episode's identity, the run
     # name feeds the episode-cache key
     run.__qualname__ = f"live_run[{client_identity(llm)}]"

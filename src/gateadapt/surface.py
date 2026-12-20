@@ -18,6 +18,7 @@ import math
 import random
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,132 @@ from .guardrails import normalize_telemetry
 from .models import Task
 
 _LIB_DIR = Path(__file__).resolve().parent
+_BUDGET_TLS = threading.local()
+
+
+def current_budget() -> BudgetTracker | None:
+    """Return the active BudgetTracker for the current thread, if any."""
+    return getattr(_BUDGET_TLS, "tracker", None)
+
+
+class BudgetTracker:
+    """Thread-safe cumulative USD spend limiter with pre-call reservation.
+
+    Reserves spend BEFORE releasing the lock so parallel workers cannot race
+    past `--budget-usd`. When per-call cost is not known upfront, the first
+    probe call is serialized to establish a conservative upper bound
+    (`max_seen_cost`) before parallel dispatch resumes. Fails closed when cost
+    cannot be determined.
+    """
+
+    def __init__(self, cap_usd: float) -> None:
+        try:
+            bf = float(cap_usd)
+        except (TypeError, ValueError) as e:
+            raise InputError(f"budget_usd must be a finite number >= 0, got {cap_usd!r}") from e
+        if not math.isfinite(bf) or bf < 0.0:
+            raise InputError(f"budget_usd must be a finite number >= 0, got {cap_usd!r}")
+        self.cap_usd = bf
+        self.spent_usd = 0.0
+        self.reserved_usd = 0.0
+        self.max_seen_cost = 0.0
+        self.calls_completed = 0
+        self.in_flight = 0
+        self._cond = threading.Condition()
+
+    @contextmanager
+    def activate(self):
+        prev = getattr(_BUDGET_TLS, "tracker", None)
+        prev_ep = getattr(_BUDGET_TLS, "ep_direct_cost", None)
+        _BUDGET_TLS.tracker = self
+        _BUDGET_TLS.ep_direct_cost = 0.0
+        try:
+            yield self
+        finally:
+            _BUDGET_TLS.tracker = prev
+            _BUDGET_TLS.ep_direct_cost = prev_ep
+
+    def note_direct_cost(self, cost: float) -> None:
+        cur = getattr(_BUDGET_TLS, "ep_direct_cost", None)
+        if cur is not None:
+            _BUDGET_TLS.ep_direct_cost = cur + cost
+
+    def consume_direct_cost(self) -> float:
+        cur = float(getattr(_BUDGET_TLS, "ep_direct_cost", 0.0) or 0.0)
+        _BUDGET_TLS.ep_direct_cost = 0.0
+        return cur
+
+    def reserve(
+        self,
+        label: str,
+        estimated_cost: float | None = None,
+        *,
+        is_request: bool = False,
+    ) -> float:
+        with self._cond:
+            if self.cap_usd <= 0.0:
+                raise AgentError(
+                    f"budget cap exceeded before {label}: --budget-usd is ${self.cap_usd:.4f}"
+                )
+            if not is_request and estimated_cost is None:
+                while self.calls_completed == 0 and self.in_flight > 0:
+                    self._cond.wait()
+            est = float(estimated_cost) if estimated_cost is not None else self.max_seen_cost
+            if self.spent_usd >= self.cap_usd - 1e-12:
+                raise AgentError(
+                    f"budget cap exceeded before {label}: "
+                    f"spent ${self.spent_usd:.4f} >= --budget-usd ${self.cap_usd:.4f}"
+                )
+            if est > 0.0 and self.spent_usd + self.reserved_usd + est > self.cap_usd + 1e-12:
+                proj = self.spent_usd + self.reserved_usd + est
+                raise AgentError(
+                    f"budget cap exceeded before {label}: "
+                    f"projected ${proj:.4f} > --budget-usd ${self.cap_usd:.4f}"
+                )
+            self.reserved_usd += est
+            if not is_request:
+                self.in_flight += 1
+            return est
+
+    def commit(
+        self,
+        reserved: float,
+        actual_cost: float | None,
+        label: str,
+        *,
+        is_request: bool = False,
+    ) -> None:
+        with self._cond:
+            self.reserved_usd = max(0.0, self.reserved_usd - reserved)
+            if not is_request:
+                self.in_flight = max(0, self.in_flight - 1)
+            if actual_cost is None:
+                self._cond.notify_all()
+                raise AgentError(
+                    f"budget_usd is set, but {label} did not report 'cost_usd' telemetry"
+                )
+            cost = float(actual_cost)
+            self.spent_usd += cost
+            if is_request:
+                self.note_direct_cost(cost)
+            self.calls_completed += 1
+            if cost > self.max_seen_cost:
+                self.max_seen_cost = cost
+            over = self.spent_usd > self.cap_usd + 1e-12
+            spent = self.spent_usd
+            self._cond.notify_all()
+        if over:
+            raise AgentError(
+                f"budget cap exceeded after {label}: "
+                f"spent ${spent:.4f} > --budget-usd ${self.cap_usd:.4f}"
+            )
+
+    def abort(self, reserved: float, *, is_request: bool = False) -> None:
+        with self._cond:
+            self.reserved_usd = max(0.0, self.reserved_usd - reserved)
+            if not is_request:
+                self.in_flight = max(0, self.in_flight - 1)
+            self._cond.notify_all()
 
 
 def code_fingerprint(paths: list[str | Path]) -> str:
@@ -71,22 +198,20 @@ class RunSurface:
         cache: EpisodeCache | None = None,
         budget_usd: float | None = None,
     ):
-        if budget_usd is not None:
-            try:
-                bf = float(budget_usd)
-            except (TypeError, ValueError) as e:
-                raise InputError(f"budget_usd must be a finite number >= 0, got {budget_usd!r}") from e
-            if not math.isfinite(bf) or bf < 0.0:
-                raise InputError(f"budget_usd must be a finite number >= 0, got {budget_usd!r}")
-            budget_usd = bf
+        self.budget: BudgetTracker | None = (
+            BudgetTracker(budget_usd) if budget_usd is not None else None
+        )
         self.run = run
         self.draws = max(1, int(draws))
         self.name = name or default_run_name(run)
         self.cache = cache if cache is not None else EpisodeCache()
-        self.budget_usd = budget_usd
-        self.spent_usd = 0.0  # cumulative cost_usd of fresh run() calls this session
+        self.budget_usd = self.budget.cap_usd if self.budget is not None else None
         self.episodes = 0  # fresh run() calls this session
         self._lock = threading.Lock()
+
+    @property
+    def spent_usd(self) -> float:
+        return self.budget.spent_usd if self.budget is not None else 0.0
 
     def _config_fp(self, config: dict) -> str:
         blob = json.dumps(config, sort_keys=True, default=str)
@@ -100,28 +225,43 @@ class RunSurface:
         'latency_ms', 'violations')."""
         key = self.cache.key(self.name, task.fingerprint, config)
         slot = min(idx, self.draws - 1)
+        label = f"task {task.id!r}"
         while True:
-            budget_exceeded: str | None = None
             with self._lock:
                 scores = self.cache._data.get(key, ())
                 if len(scores) > slot:
                     return scores[slot]
-                if self.budget_usd is not None and self.spent_usd >= self.budget_usd:
-                    budget_exceeded = (
-                        f"budget cap exceeded before task {task.id!r}: "
-                        f"spent ${self.spent_usd:.4f} >= --budget-usd ${self.budget_usd:.4f}"
-                    )
-                else:
-                    self.episodes += 1
-            if budget_exceeded is not None:
+            provider_budgeted = bool(getattr(self.run, "_gateadapt_provider_budgeted", False))
+            reserved = 0.0
+            if self.budget is not None and not provider_budgeted:
+                try:
+                    reserved = self.budget.reserve(label)
+                except AgentError:
+                    self.flush()
+                    raise
+            elif self.budget is not None and self.budget.cap_usd <= 0.0:
                 self.flush()
-                raise AgentError(budget_exceeded)
+                raise AgentError(
+                    f"budget cap exceeded before {label}: --budget-usd is ${self.budget.cap_usd:.4f}"
+                )
+            with self._lock:
+                self.episodes += 1
             try:
-                raw = self.run(task, config)
+                if self.budget is not None:
+                    with self.budget.activate():
+                        raw = self.run(task, config)
+                        direct_cost = self.budget.consume_direct_cost()
+                else:
+                    raw = self.run(task, config)
+                    direct_cost = 0.0
             except (AgentError, InputError):
+                if self.budget is not None and not provider_budgeted:
+                    self.budget.abort(reserved)
                 self.flush()
                 raise
             except Exception as e:  # noqa: BLE001, the user's agent failed
+                if self.budget is not None and not provider_budgeted:
+                    self.budget.abort(reserved)
                 # what was measured so far is real work, keep it
                 self.flush()
                 raise AgentError(
@@ -134,6 +274,8 @@ class RunSurface:
                     None,
                 )
                 if val is None:
+                    if self.budget is not None:
+                        self.budget.abort(reserved)
                     self.flush()
                     raise AgentError(
                         f"run() returned mapping on task {task.id!r} with no 'score' or 'passed' field"
@@ -141,6 +283,8 @@ class RunSurface:
                 try:
                     score = 1.0 if val is True else (0.0 if val is False else float(val))
                 except (TypeError, ValueError) as e:
+                    if self.budget is not None:
+                        self.budget.abort(reserved)
                     self.flush()
                     raise AgentError(
                         f"run() returned non-numeric score {val!r} on task {task.id!r}"
@@ -148,25 +292,54 @@ class RunSurface:
                 try:
                     meta = normalize_telemetry(raw, f"run() on task {task.id!r}", err_cls=InputError)
                 except InputError:
+                    if self.budget is not None:
+                        self.budget.abort(reserved)
                     self.flush()
                     raise
             else:
                 try:
                     score = float(raw)
                 except (TypeError, ValueError) as e:
+                    if self.budget is not None:
+                        self.budget.abort(reserved)
                     self.flush()
                     raise AgentError(
                         f"run() returned {type(raw).__name__} on task {task.id!r}; expected score in [0, 1]"
                     ) from e
             if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                if self.budget is not None:
+                    self.budget.abort(reserved)
                 self.flush()
                 raise AgentError(
                     f"run() returned {score} on task {task.id!r}; scores must be in [0, 1]"
                 )
             with self._lock:
-                if meta and "cost_usd" in meta:
-                    self.spent_usd += float(meta["cost_usd"])
                 self.cache.append(key, score, meta=meta)
+            if self.budget is not None:
+                reported_cost = float(meta["cost_usd"]) if (meta and "cost_usd" in meta) else None
+                if provider_budgeted:
+                    # Provider client already committed per-request spend; if a
+                    # custom stub skipped ChatClient.chat, still enforce reported_cost.
+                    if direct_cost <= 0.0:
+                        try:
+                            self.budget.commit(0.0, reported_cost, label, is_request=True)
+                        except AgentError:
+                            self.flush()
+                            raise
+                else:
+                    if direct_cost > 0.0:
+                        delta = max(0.0, (reported_cost - direct_cost)) if reported_cost is not None else 0.0
+                        try:
+                            self.budget.commit(reserved, delta, label)
+                        except AgentError:
+                            self.flush()
+                            raise
+                    else:
+                        try:
+                            self.budget.commit(reserved, reported_cost, label)
+                        except AgentError:
+                            self.flush()
+                            raise
 
     def get_meta(self, task: Task, config: dict, idx: int) -> dict[str, Any]:
         key = self.cache.key(self.name, task.fingerprint, config)

@@ -179,6 +179,7 @@ class Gate:
         trials: int = 1,
         budget_usd: float | None = None,
         task_trials: Mapping[str, int] | None = None,
+        pass_k: int | None = None,
         ledger_read_only: bool = False,
     ):
         if int(workers) < 1:
@@ -198,6 +199,9 @@ class Gate:
             raise InputError(f"non-inferiority margin must be in (0, 1), got {margin!r}")
         self.workers = int(workers)
         self.trials = int(trials)
+        if pass_k is not None and int(pass_k) < 1:
+            raise InputError(f"pass_k must be >= 1, got {pass_k}")
+        self.pass_k: int | None = int(pass_k) if pass_k is not None else None
         self.budget_usd = budget_usd
         self._task_trials: dict[str, int] = (
             {str(k): max(1, int(v)) for k, v in task_trials.items()} if task_trials else {}
@@ -377,13 +381,13 @@ class Gate:
             append_event(self.ledger_path, event)
 
     def _sync_pool_from_ledger(self, pool: AlphaPool, family: str) -> None:
-        if not self.ledger_path:
+        if not self.ledger_path or self.ledger_read_only:
+            # In read-only mode, Gate.__init__ already snapshotted the ledger's
+            # family pools once; do not overwrite accumulated in-memory spend
+            # across mutations in a read-only sequence.
             return
-        if self.ledger_read_only:
+        with ledger_lock(self.ledger_path):
             st = pools_from_ledger(self.ledger_path).get(family)
-        else:
-            with ledger_lock(self.ledger_path):
-                st = pools_from_ledger(self.ledger_path).get(family)
         if st is not None:
             pool._spent = st["spent"]
             pool._look_index = st["looks"]
@@ -411,6 +415,12 @@ class Gate:
 
     def _rng(self, tag: str) -> random.Random:
         return random.Random(f"{self.seed}-{self._n_decisions}-{tag}")
+
+    def _slots_for_task(self, it: Task, rng: random.Random) -> list[int]:
+        k_it = self._task_trials.get(it.id, self.trials)
+        if self.surface.draws > k_it and not self._task_trials:
+            return sorted(rng.sample(range(self.surface.draws), k_it))
+        return list(range(k_it))
 
     def _measure_with_meta(
         self,
@@ -493,7 +503,11 @@ class Gate:
                 meta_pairs.append((f"{it.id}#t{j + 1}", bm, mm))
             grouped.append((b_scores, m_scores))
         it_grouped = iter(grouped)
-        k_report = self.trials if self.trials > 1 else None
+        k_report = (
+            self.pass_k
+            if self.pass_k is not None
+            else (self.trials if self.trials > 1 else None)
+        )
         res = eval_pair_trials(items, lambda _it: next(it_grouped), k=k_report)
         return res, meta_pairs
 
@@ -792,7 +806,14 @@ class Gate:
                 minted = [Task(id=d["id"], tags=d["tags"], data=d["data"]) for d in store[key]]
             else:
                 try:
-                    raw = list(self._generate(region_fn, n, rng))
+                    if self.surface.budget is not None:
+                        with self.surface.budget.activate():
+                            raw = list(self._generate(region_fn, n, rng))
+                    else:
+                        raw = list(self._generate(region_fn, n, rng))
+                except AgentError:
+                    self.surface.flush()
+                    raise
                 except Exception as e:  # noqa: BLE001, the user's generator failed
                     # what was measured so far is real work, keep it
                     self.surface.flush()
@@ -920,29 +941,35 @@ class Gate:
         rng: random.Random,
     ) -> tuple[ConditionalResult, list[tuple[str, dict[str, Any], dict[str, Any]]]]:
         """4-arm paired interaction estimate plus partner-vs-joint telemetry
-        pairs `(task_id, partner_meta, joint_meta)` at the shared draw slot."""
+        pairs `(task_id, partner_meta, joint_meta)` at the shared draw slot(s).
+        Honors `trials` / `task_trials` by averaging k draws per task so the
+        task remains the paired unit."""
         others = [c for c in self.committed if c is not x and c.id != y.id]
-        slots = [rng.randrange(self.surface.draws) for _ in items]
+        slot_lists = [self._slots_for_task(t, rng) for t in items]
         cfgs_y = [effective_config(base_config, others + [y], t) for t in items]
         cfgs_xy = [apply_mutation(cy, x, t) for t, cy in zip(items, cfgs_y, strict=True)]
 
-        def quad_at(t: Task, idx: int, cy: dict, cxy: dict) -> tuple[float, float, float, float]:
+        def quad_for(
+            t: Task, idxs: list[int], cy: dict, cxy: dict
+        ) -> tuple[float, float, float, float]:
             cfg_base = effective_config(base_config, others, t)
             cfg_x = apply_mutation(cfg_base, x, t)
-            return (
-                self.surface.draw(t, cfg_base, idx),
-                self.surface.draw(t, cy, idx),
-                self.surface.draw(t, cfg_x, idx),
-                self.surface.draw(t, cxy, idx),
-            )
+            s00 = s01 = s10 = s11 = 0.0
+            for idx in idxs:
+                s00 += self.surface.draw(t, cfg_base, idx)
+                s01 += self.surface.draw(t, cy, idx)
+                s10 += self.surface.draw(t, cfg_x, idx)
+                s11 += self.surface.draw(t, cxy, idx)
+            k = len(idxs)
+            return (s00 / k, s01 / k, s10 / k, s11 / k)
 
         if self.workers > 1 and len(items) > 1:
             try:
                 with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
                     quads = list(
                         pool.map(
-                            lambda args: quad_at(*args),
-                            zip(items, slots, cfgs_y, cfgs_xy, strict=True),
+                            lambda args: quad_for(*args),
+                            zip(items, slot_lists, cfgs_y, cfgs_xy, strict=True),
                         )
                     )
             except Exception:
@@ -951,12 +978,12 @@ class Gate:
             it_quads = iter(quads)
             res = eval_conditional(items, lambda _it: next(it_quads))
         else:
-            it_args = iter(zip(slots, cfgs_y, cfgs_xy, strict=True))
-            res = eval_conditional(items, lambda it: quad_at(it, *next(it_args)))
-        meta_pairs = [
-            (it.id, *self.surface.pair_meta_at(it, cy, cxy, s))
-            for it, cy, cxy, s in zip(items, cfgs_y, cfgs_xy, slots, strict=True)
-        ]
+            it_args = iter(zip(slot_lists, cfgs_y, cfgs_xy, strict=True))
+            res = eval_conditional(items, lambda it: quad_for(it, *next(it_args)))
+        meta_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for it, cy, cxy, idxs in zip(items, cfgs_y, cfgs_xy, slot_lists, strict=True):
+            for s in idxs:
+                meta_pairs.append((it.id, *self.surface.pair_meta_at(it, cy, cxy, s)))
         return res, meta_pairs
 
     def _conditional(

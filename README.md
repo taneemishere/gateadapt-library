@@ -507,49 +507,73 @@ jobs:
 
       - run: pip install gateadapt
 
-      - name: Measure the harness change
+      - name: Measure the harness change (read-only PR job)
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           HEAD_REF: ${{ github.head_ref }}
+          GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set +e
+          # Read main's ledger without mutating it; write a PR-keyed fragment
+          # (pr-<number>-<mutation>-<hash>.json) that stays stable across rebases.
           gateadapt admit "mutations/${HEAD_REF}.yaml" \
             --config harness/config.yaml \
             --tasks eval/dev.jsonl \
             --probe eval/probe.jsonl \
             --reserve eval/reserve.jsonl \
             --run harness/agent.py:run \
-            --draws 1 --ledger eval/ledger.jsonl --cache episodes.json
+            --draws 1 --ledger eval/ledger.jsonl --ledger-read-only \
+            --fragment-dir eval/ledger.d --pr-number "$GITHUB_PR_NUMBER" \
+            --cache episodes.json --markdown > gateadapt-summary.md
           rc=$?
           # abstain (3) is unknown: surface it without failing the build
           if [ $rc -eq 3 ]; then echo "::warning::gateadapt abstained, not enough evidence"; exit 0; fi
           exit $rc
+```
 
-      - name: Commit the ledger back
-        if: always()
+Then, on `push` to `main` (or a merge queue job), replay the PR's fragment(s) into `eval/ledger.jsonl` in authoritative merge order — refusing any fragment whose family alpha spend no longer fits after earlier merges:
+
+```yaml
+# .github/workflows/gateadapt-merge.yml (runs on push to main)
+      - name: Replay merged PR ledger fragments in merge order
         run: |
-          git config user.name "gateadapt[bot]"
-          git config user.email "gateadapt[bot]@users.noreply.github.com"
-          git add eval/ledger.jsonl
-          git commit -m "gateadapt ledger ${{ github.sha }}" || true
-          git push
+          # Pass explicit fragment paths in authoritative merge order (e.g., from
+          # the merged PR's commit diff or merge-queue order); directory input is
+          # accepted only when unambiguous (<= 1 fragment).
+          FRAGS=$(git diff --name-only --diff-filter=A HEAD~1 HEAD -- 'eval/ledger.d/*.json')
+          if [ -n "$FRAGS" ]; then
+            gateadapt ledger merge --ledger eval/ledger.jsonl --delete-merged $FRAGS
+            git config user.name "gateadapt[bot]"
+            git config user.email "gateadapt[bot]@users.noreply.github.com"
+            git add eval/ledger.jsonl eval/ledger.d/
+            git commit -m "gateadapt: merge ledger fragments"
+            git push
+          fi
 ```
 
 Notes that matter in CI.
 
+- **PR jobs are read-only and provisional.** Two open PRs both read `main`'s
+  `eval/ledger.jsonl` snapshot and see the same remaining family alpha. PR
+  verdicts are labeled `PROVISIONAL` in text, JSON, and Markdown comments.
+  Fragments are keyed by **PR number + mutation ID** (not commit SHA, which
+  changes on rebase/force-push), and `gateadapt ledger merge` on `main`
+  replays explicit fragment paths in merge order under a file lock — refusing
+  any fragment whose spend no longer fits (`exit 1`).
+- **`compare` vs `admit` ledger scope.** `gateadapt compare` loads prior
+  family alpha budgets from `--ledger` to enforce multiplicity across PRs,
+  but intentionally clears `committed` and `deferred` because offline two-arm
+  files only carry scores for the current `(baseline, candidate)` pair and
+  cannot re-measure stacked 4-arm combinations against earlier revisions.
 - **The episode cache is the budget.** Persist it between runs
   (`actions/cache` above) or every retry pays full price again. Caches
   are namespaced by task, config, ambient client params (model,
   temperature, seed) and a hash of the agent's code, so key rotation and
   agent edits are safe. If your agent spans several files, pass the rest
   with `--code harness/` so edits there count too.
-- **The ledger is the record — commit it, don't cache it.** It is the
-  source of truth for the committed set and each family's spent look
-  budget; a cache eviction would silently reset both, and concurrent PR
-  runs overwrite one another's cache entry. Committing it to the repo
-  (the step above) keeps the record append-only and ordered.
-- **`admit` is resumable.** Kill it mid-measure and cached episodes carry
-  over; the next run measures only what is missing.
+- **`admit` is resumable (including after `--budget-usd`).** Kill it
+  mid-measure or hit `--budget-usd` (exit `4`) and completed episodes are
+  flushed to `--cache`; the next run measures only what is missing.
 - **Stacking needs the ledger.** The committed set and pool budgets are
   loaded from `ledger.jsonl` on `admit`, so later mutations measure on
   top of earlier committed ones.
@@ -557,12 +581,10 @@ Notes that matter in CI.
   it apart from a commit. The recipe above turns it into a warning; pass
   `--abstain-ok` to exit 0 instead. Wire `--reserve` for G2 synthesis if
   you want abstains to try resolving themselves before giving up.
-- Exit semantics are `0` for commit / scope-correct, `1` for reject, `2`
-  for bad input, `3` for abstain, and `4` when your agent's `run()`
-  fails. A crash never exits `1`, so it can't pass for a reject.
-- **Fork PRs cannot push the ledger back.** `GITHUB_TOKEN` is read-only on
-  forks. Run this recipe on same-repo branches, or have a maintainer run
-  it for fork contributions.
+- Exit semantics are `0` for commit / scope-correct, `1` for reject (or
+  refused fragment merge), `2` for bad input, `3` for abstain, and `4` when
+  your agent's `run()` fails or hits `--budget-usd`. A crash never exits `1`,
+  so it can't pass for a reject.
 
 ## Python API
 
