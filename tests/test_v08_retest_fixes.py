@@ -307,6 +307,121 @@ def test_token_priced_preflight_missing_usage_retry_validation_and_no_budget_tel
     assert len(calls_ov) == 1  # baseline ran on cheap-model; candidate blocked BEFORE HTTP on expensive-model
 
 
+def test_custom_generate_bound_forwarded_fields_and_retry_telemetry_parity(tmp_path: Path, monkeypatch):
+    import urllib.error
+
+    import gateadapt.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda _s: None)
+
+    # 1. Custom generate() without max_generate_cost_usd rejected at Gate init (0 calls)
+    gen_calls = 0
+
+    def custom_gen(_region, _n, _rng):
+        nonlocal gen_calls
+        gen_calls += 1
+        return [Task(id="syn_1", tags={}, data={"question": "q", "gold": "4"})]
+
+    with pytest.raises(InputError, match="max_generate_cost_usd"):
+        Gate(
+            run=lambda _t, _c: {"score": 0.5, "cost_usd": 0.001},
+            dev=_tasks(8),
+            generate=custom_gen,
+            draws=1,
+            budget_usd=0.017,
+            max_call_cost_usd=0.001,
+        )
+    assert gen_calls == 0
+
+    # With max_generate_cost_usd=0.005 and only $0.001 left after 16 dev calls -> blocked pre-dispatch (0 calls)
+    g_gen = Gate(
+        run=lambda _t, _c: {"score": 0.5, "cost_usd": 0.001},
+        dev=_tasks(8),
+        generate=custom_gen,
+        draws=1,
+        budget_usd=0.017,
+        max_call_cost_usd=0.001,
+        max_generate_cost_usd=0.005,
+    )
+    with pytest.raises(AgentError, match="budget cap exceeded"):
+        g_gen.admit({}, Mutation(id="m_gen_cap", patch={"on": True}, scope="all"))
+    assert gen_calls == 0
+
+    # 2. Forwarded message fields (e.g. 'name') are included in preflight input bound
+    fwd_calls = 0
+
+    class _TokResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener_fwd(req, timeout=300):
+        nonlocal fwd_calls
+        fwd_calls += 1
+        body = json.loads(req.data.decode("utf-8"))
+        # Provider bills both content and forwarded 'name'
+        pt = sum(len(str(m.get("content", ""))) + len(str(m.get("name", ""))) for m in body["messages"])
+        return _TokResp(
+            json.dumps({
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": pt, "completion_tokens": 1},
+            }).encode("utf-8")
+        )
+
+    from gateadapt.surface import BudgetTracker
+
+    llm_fwd = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_fwd, max_rpm=6000,
+        max_tokens=1, input_cost_per_1m=1000.0, output_cost_per_1m=1000.0,
+    )
+    tracker_fwd = BudgetTracker(0.001)
+    with tracker_fwd.activate(), pytest.raises(AgentError, match="budget cap exceeded"):
+        llm_fwd.chat([{"role": "user", "name": "x" * 2000, "content": "hi"}])
+    assert fwd_calls == 0
+
+    # 3. Successful retry telemetry parity: capped includes retained failure cost ($0.020 == tracker $0.020)
+    attempt_n = 0
+
+    def opener_flaky(req, timeout=300):
+        nonlocal attempt_n
+        attempt_n += 1
+        if attempt_n == 1:
+            raise urllib.error.URLError("lost first response")
+        return _TokResp(
+            json.dumps({
+                "choices": [{"message": {"content": "4"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            }).encode("utf-8")
+        )
+
+    cache_retry = tmp_path / "retry_cache.json"
+    llm_retry = ChatClient(
+        api_key="k", model="m", url="http://stub", opener=opener_flaky, max_rpm=6000,
+        retries=3, cost_per_call_usd=0.01,
+    )
+    g_retry = Gate(
+        run=live_run(llm_retry, exact_match()),
+        dev=_tasks(1),
+        draws=1,
+        cache_path=str(cache_retry),
+        budget_usd=0.025,
+    )
+    # Run 1 episode (baseline on t0): attempt 1 fails ($0.01 retained) + attempt 2 succeeds ($0.01) = $0.02
+    g_retry.surface.draw(_tasks(1)[0], {}, 0)
+    g_retry.surface.flush()
+    assert g_retry.surface.spent_usd == pytest.approx(0.02)
+    meta_retry = next(iter(json.loads(cache_retry.read_text(encoding="utf-8"))["meta"].values()))[0]
+    assert meta_retry["cost_usd"] == pytest.approx(0.02)
+
+    # 4. Uncapped retry omits cost_usd (unknown) rather than silently reporting only the final attempt
+    attempt_n = 0
+    res_uncapped = live_run(llm_retry, exact_match())(_tasks(1)[0], {})
+    assert isinstance(res_uncapped, dict)
+    assert "cost_usd" not in res_uncapped
+
+
 # ---------------------------------------------------------------------------
 # 2. Cross-PR ledger: require PR key on all fragments & read-only sequence balance
 # ---------------------------------------------------------------------------

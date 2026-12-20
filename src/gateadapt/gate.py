@@ -20,6 +20,7 @@ Pipeline (G0 + G1):
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import sys
@@ -179,6 +180,7 @@ class Gate:
         trials: int = 1,
         budget_usd: float | None = None,
         max_call_cost_usd: float | None = None,
+        max_generate_cost_usd: float | None = None,
         task_trials: Mapping[str, int] | None = None,
         pass_k: int | None = None,
         ledger_read_only: bool = False,
@@ -205,6 +207,34 @@ class Gate:
         self.pass_k: int | None = int(pass_k) if pass_k is not None else None
         self.budget_usd = budget_usd
         self.max_call_cost_usd = max_call_cost_usd
+        if max_generate_cost_usd is not None:
+            if isinstance(max_generate_cost_usd, bool):
+                raise InputError(
+                    f"max_generate_cost_usd must be a finite number >= 0, got {max_generate_cost_usd!r}"
+                )
+            try:
+                mgf = float(max_generate_cost_usd)
+            except (TypeError, ValueError) as e:
+                raise InputError(
+                    f"max_generate_cost_usd must be a finite number >= 0, got {max_generate_cost_usd!r}"
+                ) from e
+            if not math.isfinite(mgf) or mgf < 0.0:
+                raise InputError(
+                    f"max_generate_cost_usd must be a finite number >= 0, got {max_generate_cost_usd!r}"
+                )
+            max_generate_cost_usd = mgf
+        if (
+            budget_usd is not None
+            and budget_usd > 0.0
+            and generate is not None
+            and not getattr(generate, "_gateadapt_provider_budgeted", False)
+            and max_generate_cost_usd is None
+        ):
+            raise InputError(
+                "budget_usd with a custom generate() callback requires max_generate_cost_usd "
+                "(or use llm_generate() with a priced ChatClient) to enforce a hard pre-dispatch cap"
+            )
+        self.max_generate_cost_usd = max_generate_cost_usd
         self._task_trials: dict[str, int] = (
             {str(k): max(1, int(v)) for k, v in task_trials.items()} if task_trials else {}
         )
@@ -808,6 +838,20 @@ class Gate:
             if key is not None and key in store:
                 minted = [Task(id=d["id"], tags=d["tags"], data=d["data"]) for d in store[key]]
             else:
+                gen_provider_budgeted = bool(
+                    getattr(self._generate, "_gateadapt_provider_budgeted", False)
+                )
+                gen_reserved = 0.0
+                if self.surface.budget is not None and not gen_provider_budgeted:
+                    try:
+                        gen_reserved = self.surface.budget.reserve(
+                            "generate()",
+                            estimated_cost=self.max_generate_cost_usd,
+                            is_request=True,
+                        )
+                    except AgentError:
+                        self.surface.flush()
+                        raise
                 try:
                     if self.surface.budget is not None:
                         with self.surface.budget.activate():
@@ -815,14 +859,33 @@ class Gate:
                     else:
                         raw = list(self._generate(region_fn, n, rng))
                 except AgentError:
+                    if self.surface.budget is not None and not gen_provider_budgeted:
+                        try:
+                            self.surface.budget.commit(
+                                gen_reserved, gen_reserved, "generate() failed attempt", is_request=True
+                            )
+                        except AgentError:
+                            pass
                     self.surface.flush()
                     raise
                 except Exception as e:  # noqa: BLE001, the user's generator failed
+                    if self.surface.budget is not None and not gen_provider_budgeted:
+                        try:
+                            self.surface.budget.commit(
+                                gen_reserved, gen_reserved, "generate() failed attempt", is_request=True
+                            )
+                        except AgentError:
+                            pass
                     # what was measured so far is real work, keep it
                     self.surface.flush()
                     raise AgentError(
                         f"generate() raised {type(e).__name__}: {e}"
                     ) from e
+                else:
+                    if self.surface.budget is not None and not gen_provider_budgeted:
+                        self.surface.budget.commit(
+                            gen_reserved, gen_reserved, "generate()", is_request=True
+                        )
                 minted = []
                 for item in raw:
                     if isinstance(item, Task):

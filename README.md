@@ -491,6 +491,10 @@ on:
   pull_request:
     paths: ["harness/**", "mutations/**"]    # your harness + mutation files
 
+permissions:
+  contents: write                            # push PR fragment to same-repo PR head branch
+  pull-requests: write
+
 jobs:
   admit:
     runs-on: ubuntu-latest
@@ -528,41 +532,70 @@ jobs:
             --reserve eval/reserve.jsonl \
             --run harness/agent.py:run \
             --draws 1 --ledger /tmp/main-ledger.jsonl --ledger-read-only \
-            --fragment-dir eval/ledger.d --pr-number "$GITHUB_PR_NUMBER" \
+            --fragment-dir /tmp/pr-fragments --pr-number "$GITHUB_PR_NUMBER" \
             --cache episodes.json --markdown > gateadapt-summary.md
           rc=$?
           # abstain (3) is unknown: surface it without failing the build
           if [ $rc -eq 3 ]; then echo "::warning::gateadapt abstained, not enough evidence"; exit 0; fi
           exit $rc
 
-      - name: Persist PR fragment on the PR branch (same-repo PRs)
+      - name: Persist PR fragment on the PR head branch (same-repo PRs)
         if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          # Handoff to main: commit the PR-keyed fragment into eval/ledger.d/ on
-          # the PR branch (rebases/reruns overwrite the exact same file). Main
-          # stays protected because the PR never touches eval/ledger.jsonl.
-          git config user.name "gateadapt[bot]"
-          git config user.email "gateadapt[bot]@users.noreply.github.com"
-          git add eval/ledger.d/
-          git diff --cached --quiet || (git commit -m "gateadapt: update PR #${{ github.event.pull_request.number }} fragment" && git push)
+          # Publish ONLY the fragment onto origin/$HEAD_REF via a clean worktree.
+          # This avoids pushing the detached synthetic merge commit (refs/pull/N/merge)
+          # and stays race-safe if the PR branch moved while the job ran.
+          if ! compgen -G "/tmp/pr-fragments/pr-${PR_NUMBER}-*.json" >/dev/null; then exit 0; fi
+          git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
+          git worktree add --detach /tmp/pr-head "refs/remotes/origin/${HEAD_REF}"
+          trap 'git worktree remove --force /tmp/pr-head 2>/dev/null || true' EXIT
+          mkdir -p /tmp/pr-head/eval/ledger.d
+          cp /tmp/pr-fragments/pr-"${PR_NUMBER}"-*.json /tmp/pr-head/eval/ledger.d/
+          git -C /tmp/pr-head config user.name "gateadapt[bot]"
+          git -C /tmp/pr-head config user.email "gateadapt[bot]@users.noreply.github.com"
+          git -C /tmp/pr-head add eval/ledger.d/
+          if ! git -C /tmp/pr-head diff --cached --quiet; then
+            git -C /tmp/pr-head commit -m "gateadapt: update PR #${PR_NUMBER} fragment"
+            git -C /tmp/pr-head push origin "HEAD:refs/heads/${HEAD_REF}"
+          fi
 ```
 
-Then, on `push` to `main` (with full history fetched for the push range), collect every newly merged fragment across the entire push range in **chronological merge order** (`git log --reverse --first-parent`), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`:
+Then, on `push` to `main` (with full history fetched for the push range), collect every added **or rewritten/refreshed** fragment across the entire push range in **chronological first-parent merge order** (`git log --reverse --first-parent --diff-filter=AM`), replay them into `eval/ledger.jsonl`, commit any accepted ledger updates and deletions of merged fragments even if a later fragment was refused, and exit non-zero so refused fragments stay visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, supply a GitHub App token or bot PAT with bypass permission to `actions/checkout` (for example `token: ${{ secrets.LEDGER_BOT_TOKEN }}`):
 
 ```yaml
 # .github/workflows/gateadapt-merge.yml (runs on push to main)
+name: gateadapt-merge
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write                            # or pass a GitHub App / bot token for protected main
+
+jobs:
+  merge-ledger:
+    runs-on: ubuntu-latest
+    steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # token: ${{ secrets.LEDGER_BOT_TOKEN }}   # uncomment when protected main disallows GITHUB_TOKEN pushes
+
+      - run: pip install gateadapt
 
       - name: Replay merged PR ledger fragments in merge order
         run: |
-          # Collect added fragments across the full push range in actual merge order.
+          # Collect added or refreshed fragments across the full push range in actual
+          # first-parent merge order, skipping any path already removed on HEAD.
           BEFORE="${{ github.event.before }}"
           RANGE="${BEFORE}..${{ github.sha }}"
           mapfile -t FRAGS < <(
-            git log --reverse --first-parent --name-only --diff-filter=A --pretty=format: "$RANGE" -- 'eval/ledger.d/*.json' \
-              | awk 'NF && !seen[$0]++'
+            git log --reverse --first-parent --name-only --diff-filter=AM --pretty=format: "$RANGE" -- 'eval/ledger.d/*.json' \
+              | awk 'NF && !seen[$0]++' \
+              | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done
           )
           if [ "${#FRAGS[@]}" -gt 0 ]; then
             set +e
@@ -574,7 +607,7 @@ Then, on `push` to `main` (with full history fetched for the push range), collec
             git config user.name "gateadapt[bot]"
             git config user.email "gateadapt[bot]@users.noreply.github.com"
             git add eval/ledger.jsonl eval/ledger.d/
-            git diff --cached --quiet || (git commit -m "gateadapt: merge ledger fragments" && git push)
+            git diff --cached --quiet || (git commit -m "gateadapt: merge ledger fragments" && git push origin HEAD:refs/heads/main)
             exit $rc
           fi
 ```

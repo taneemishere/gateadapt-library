@@ -225,4 +225,5 @@ def llm_generate(
                     out.append(t)
         return out[:n]
 
+    generate._gateadapt_provider_budgeted = True  # type: ignore[attr-defined]
     return generate

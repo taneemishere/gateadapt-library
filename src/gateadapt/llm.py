@@ -230,9 +230,10 @@ class ChatClient:
             est_out = int(eff_max)
         else:
             est_out = int(eff_max) if (eff_max is not None and not isinstance(eff_max, bool)) else 0
-        # Strict UTF-8 byte upper bound + per-message framing overhead:
-        # every BPE token spans >= 1 UTF-8 byte, so this never underestimates.
-        est_in = sum(len(str(m.get("content", "")).encode("utf-8")) + 64 for m in messages)
+        # Strict UTF-8 byte upper bound over the ENTIRE serialized messages payload
+        # (including role, content, name, tool_calls, and any forwarded fields) plus
+        # per-message framing overhead: every BPE token spans >= 1 UTF-8 byte.
+        est_in = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 64 * len(messages)
         return (est_in * in_rate + est_out * out_rate) / 1_000_000.0
 
     def _actual_request_cost(
@@ -367,7 +368,9 @@ class ChatClient:
                 if tracker is not None:
                     # Retain the conservative reservation on post-dispatch failure:
                     # timeouts/5xx/lost responses may still be billed, so a retry
-                    # must never risk a second charge the cap cannot cover.
+                    # must never risk a second charge the cap cannot cover, and
+                    # episode telemetry must include the conservatively charged spend.
+                    _record_episode_llm_cost(reserved)
                     tracker.commit(
                         reserved,
                         reserved,
@@ -379,6 +382,11 @@ class ChatClient:
                             f"budget cap exceeded before {self.label} retry (attempt {attempt + 2}): "
                             f"spent ${tracker.spent_usd:.4f} of --budget-usd ${tracker.cap_usd:.4f}"
                         ) from e
+                elif self.has_pricing:
+                    # Without a budget tracker, a failed post-dispatch attempt has
+                    # unknown billability; mark episode cost unknown rather than
+                    # reporting only a later retry's cost as the total.
+                    _record_episode_llm_cost(None)
                 last = e
                 if not transient_error(e) or attempt == self.retries - 1:
                     raise
