@@ -517,6 +517,8 @@ def test_custom_generate_bound_forwarded_fields_and_retry_telemetry_parity(tmp_p
 
 
 def test_readme_fragment_lifecycle_preserves_original_merge_order_on_refresh(tmp_path: Path):
+    import os
+    import shutil
     import subprocess
 
     from gateadapt.ledger import merge_fragments
@@ -536,7 +538,7 @@ def test_readme_fragment_lifecycle_preserves_original_merge_order_on_refresh(tmp
     git("add", ".")
     git("commit", "-m", "init")
 
-    # Two PRs in the same family with alpha=0.05 (wealth=0.05 -> only first PR fits 0.025 + 0.025? Use 0.03 each)
+    # Two PRs in the same family with alpha=0.05 (wealth=0.05 -> only first PR fits 0.03)
     def make_frag(pr: int, mid: str) -> str:
         return json.dumps({
             "schema_version": 1,
@@ -568,16 +570,47 @@ def test_readme_fragment_lifecycle_preserves_original_merge_order_on_refresh(tmp
     git("commit", "-m", "whitespace refresh PR #102")
 
     collect_cmd = (
-        "git log --reverse --first-parent --name-status --diff-filter=AD --pretty=format: HEAD -- 'eval/ledger.d/*.json'"
+        "git log --reverse --first-parent --no-renames --name-status --diff-filter=AD --pretty=format: HEAD -- 'eval/ledger.d/*.json'"
         " | awk -F '\\t' '"
         '$1 == "A" && NF >= 2 { if (!active[$2]) { active[$2] = ++seq; path[seq] = $2 } }'
         ' $1 == "D" && NF >= 2 { if (active[$2]) { delete path[active[$2]]; delete active[$2] } }'
         " END { for (i = 1; i <= seq; i++) if (i in path) print path[i] }'"
         ' | while IFS= read -r f; do [ -f "$f" ] && printf "%s\\n" "$f"; done'
     )
-    ordered = subprocess.run(
-        ["bash", "-c", collect_cmd], cwd=tmp_path, encoding="utf-8", capture_output=True, check=True
-    ).stdout.strip().splitlines()
+
+    def collect_ordered() -> list[str]:
+        raw = git(
+            "log", "--reverse", "--first-parent", "--no-renames",
+            "--name-status", "--diff-filter=AD", "--pretty=format:",
+            "HEAD", "--", "eval/ledger.d/*.json",
+        )
+        active: dict[str, int] = {}
+        order: dict[int, str] = {}
+        seq = 0
+        for line in raw.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            status, p = parts[0], parts[1]
+            if status == "A" and p not in active:
+                seq += 1
+                active[p] = seq
+                order[seq] = p
+            elif status == "D" and p in active:
+                order.pop(active.pop(p), None)
+        py_res = [order[i] for i in sorted(order) if (tmp_path / order[i]).is_file()]
+        if os.name != "nt" and shutil.which("bash") and shutil.which("awk"):
+            sh_res = subprocess.run(
+                ["bash", "-c", collect_cmd],
+                cwd=tmp_path,
+                encoding="utf-8",
+                capture_output=True,
+                check=True,
+            ).stdout.strip().splitlines()
+            assert sh_res == py_res
+        return py_res
+
+    ordered = collect_ordered()
     assert ordered == [
         "eval/ledger.d/pr-102-m2-22222222.json",
         "eval/ledger.d/pr-101-m1-11111111.json",
@@ -597,13 +630,31 @@ def test_readme_fragment_lifecycle_preserves_original_merge_order_on_refresh(tmp
     f102.write_text(make_frag(102, "m2"), encoding="utf-8")
     git("add", ".")
     git("commit", "-m", "reintroduce PR #102")
-    ordered_after = subprocess.run(
-        ["bash", "-c", collect_cmd], cwd=tmp_path, encoding="utf-8", capture_output=True, check=True
-    ).stdout.strip().splitlines()
+    ordered_after = collect_ordered()
     assert ordered_after == [
         "eval/ledger.d/pr-101-m1-11111111.json",
         "eval/ledger.d/pr-102-m2-22222222.json",
     ]
+
+    # Same-commit deletion of #102 + introduction of nearly identical #105 (Git R09x similarity)
+    # is NOT dropped when --no-renames is passed, and replay accepts + deletes #105 cleanly
+    f105 = tmp_path / "eval" / "ledger.d" / "pr-105-m5-55555555.json"
+    f102.unlink()
+    f105.write_text(make_frag(105, "m5").replace('"fam"', '"fam2"'), encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-m", "replace #102 with similar #105 in one commit")
+    ordered_rep = collect_ordered()
+    assert ordered_rep == [
+        "eval/ledger.d/pr-101-m1-11111111.json",
+        "eval/ledger.d/pr-105-m5-55555555.json",
+    ]
+    res_rep = merge_fragments(
+        ledger_p, [tmp_path / p for p in ordered_rep], wealth=0.05, delete_merged=True
+    )
+    assert [m["mutation_id"] for m in res_rep["merged"]] == ["m5"]
+    assert [r["mutation_id"] for r in res_rep["refused"]] == ["m1"]
+    assert not f105.exists()
+    assert f101.exists()
 
 
 # ---------------------------------------------------------------------------

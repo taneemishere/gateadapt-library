@@ -606,7 +606,7 @@ jobs:
             git fetch origin main
             git reset --hard origin/main
             mapfile -t FRAGS < <(
-              git log --reverse --first-parent --name-status --diff-filter=AD --pretty=format: HEAD -- 'eval/ledger.d/*.json' \
+              git log --reverse --first-parent --no-renames --name-status --diff-filter=AD --pretty=format: HEAD -- 'eval/ledger.d/*.json' \
                 | awk -F '\t' '
                     $1 == "A" && NF >= 2 { if (!active[$2]) { active[$2] = ++seq; path[seq] = $2 } }
                     $1 == "D" && NF >= 2 { if (active[$2]) { delete path[active[$2]]; delete active[$2] } }
