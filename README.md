@@ -445,7 +445,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run your evals
         run: ./run_evals.sh   # writes base.eval and cand.eval (or jsonl/csv/promptfoo/harbor)
-      - uses: taneemishere/gateadapt-library@v0.7.0
+      - uses: taneemishere/gateadapt-library@v0.8.0
         with:
           mode: compare
           baseline: base.eval
@@ -455,7 +455,7 @@ jobs:
 ```
 
 Leaving `version` unset installs the bundled GateAdapt package matching
-the Action ref (set `version: "0.7.0"` to pin a specific PyPI release).
+the Action ref (set `version: "0.8.0"` to pin a specific PyPI release).
 To test unreleased source, first install GateAdapt from your chosen
 checkout in the same Python environment the Action will use, then set
 `version: skip`. Use a matching Action ref for the preinstalled CLI.
