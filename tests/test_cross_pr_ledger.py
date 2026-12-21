@@ -56,6 +56,29 @@ def test_fragment_filename_keyed_by_pr_and_mutation_id():
             fragment_filename(bad, "m1")
 
 
+def test_fragment_bytes_are_deterministic_without_wall_clock_churn(tmp_path: Path):
+    from gateadapt.ledger import build_fragment
+
+    f1 = build_fragment(
+        mutation_id="prompt_v2",
+        family="prompt",
+        wealth=0.1,
+        events=[{"event": "verdict", "verdict": "commit"}],
+        pr_number=42,
+    )
+    f2 = build_fragment(
+        mutation_id="prompt_v2",
+        family="prompt",
+        wealth=0.1,
+        events=[{"event": "verdict", "verdict": "commit"}],
+        pr_number=42,
+    )
+    b1 = write_fragment(tmp_path / "a", f1, is_dir=True).read_bytes()
+    b2 = write_fragment(tmp_path / "b", f2, is_dir=True).read_bytes()
+    assert b1 == b2
+    assert b"created_at" not in b1
+
+
 # ---------------------------------------------------------------------------
 # 2. Read-only PR mode: never mutates ledger.jsonl, marks verdicts PROVISIONAL
 # ---------------------------------------------------------------------------

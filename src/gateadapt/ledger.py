@@ -265,13 +265,12 @@ def build_fragment(
     events: list[dict[str, Any]],
     pr_number: int | str | None = None,
 ) -> dict[str, Any]:
-    """Construct a serializable cross-PR ledger fragment."""
+    """Construct a deterministic, serializable cross-PR ledger fragment."""
     frag: dict[str, Any] = {
         "schema_version": FRAGMENT_SCHEMA_VERSION,
         "mutation_id": mutation_id,
         "family": family,
         "wealth": float(wealth),
-        "created_at": round(time.time(), 3),
         "events": events,
     }
     if pr_number is not None:

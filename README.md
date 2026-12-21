@@ -564,7 +564,7 @@ jobs:
           git -C /tmp/pr-head config user.email "gateadapt[bot]@users.noreply.github.com"
           git -C /tmp/pr-head add eval/ledger.d/
           if ! git -C /tmp/pr-head diff --cached --quiet; then
-            git -C /tmp/pr-head commit -m "gateadapt: update PR #${PR_NUMBER} fragment"
+            git -C /tmp/pr-head commit -m "gateadapt: update PR #${PR_NUMBER} fragment [skip ci]"
             git -C /tmp/pr-head push origin "HEAD:refs/heads/${HEAD_REF}"
           fi
 ```
@@ -629,7 +629,7 @@ jobs:
             if git diff --cached --quiet; then
               exit $rc
             fi
-            git commit -m "gateadapt: merge ledger fragments"
+            git commit -m "gateadapt: merge ledger fragments [skip ci]"
             if git push origin HEAD:refs/heads/main; then
               exit $rc
             fi
@@ -762,7 +762,26 @@ not(tags.needs_refusal == true)
 tags.difficulty in ["easy", "medium"]
 ```
 
-## What's inside (v0.7)
+## What's inside (v0.8)
+
+- **Multi-trial case-clustered statistics (`--trials k`).** Keeps the task as
+  the paired unit (`n = len(tasks)`, never `sum(k_i)`). Multi-trial superiority
+  uses an exact sign-flip permutation test on per-task mean diffs with a
+  level-matched inversion CI; multi-trial non-inferiority uses Maurer-Pontil
+  empirical Bernstein on per-task means. Power hints count tasks, and unbiased
+  `pass@k` / `pass^k` (`--pass-k`) are reported strictly for information on
+  paired binary eligible tasks.
+- **Hard pre-dispatch spend cap (`--budget-usd`).** Thread-safe pre-dispatch
+  reservation across `--workers N`, with cache flushing and exit `4` on stop so
+  reruns resume without paying twice. Supports provider pricing on `ChatClient`
+  (`input_cost_per_1m`, `output_cost_per_1m`, `cost_per_call_usd`,
+  `model_pricing`) and explicit `--max-call-cost-usd` / `--max-generate-cost-usd`
+  ceilings for custom runners and generators.
+- **Cross-PR read-only ledger workflow.** `--ledger-read-only`,
+  `--fragment-dir`, and `--pr-number` emit deterministic PR-keyed provisional
+  fragments (`pr-<N>-<mutation>-<hash>.json`) without mutating `ledger.jsonl`,
+  and `gateadapt ledger merge` replays them on `main` in merge order, refusing
+  any fragment whose family alpha spend no longer fits.
 
 - **G0.** Schema/scope validation, kind rules (stateful kinds must be
   global), held-out ID leakage. Rejects before a single episode runs.
