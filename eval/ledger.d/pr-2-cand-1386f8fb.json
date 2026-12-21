@@ -3,7 +3,7 @@
   "mutation_id": "cand",
   "family": "cand",
   "wealth": 0.1,
-  "created_at": 1797837636.161,
+  "created_at": 1797837662.452,
   "events": [
     {
       "event": "look_spend",
