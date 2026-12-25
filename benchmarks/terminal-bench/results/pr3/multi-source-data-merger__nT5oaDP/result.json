@@ -1,0 +1,28 @@
+{
+  "trial_name": "multi-source-data-merger__nT5oaDP",
+  "task_name": "multi-source-data-merger",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 71.092,
+  "cost_usd": 0.038992,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 46047,
+    "cache_tokens": 21680,
+    "output_tokens": 4735,
+    "n_episodes": 8
+  },
+  "tags": [
+    "data-processing",
+    "etl",
+    "schema-mapping",
+    "conflict-resolution",
+    "pandas",
+    "parquet",
+    "medium"
+  ]
+}

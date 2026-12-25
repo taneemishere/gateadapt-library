@@ -1,0 +1,25 @@
+{
+  "trial_name": "dna-insert__26rMce8",
+  "task_name": "dna-insert",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 527.345,
+  "cost_usd": 0.279214,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 410117,
+    "cache_tokens": 346880,
+    "output_tokens": 13810,
+    "n_episodes": 20
+  },
+  "tags": [
+    "biology",
+    "cloning",
+    "scientific-computing",
+    "medium"
+  ]
+}

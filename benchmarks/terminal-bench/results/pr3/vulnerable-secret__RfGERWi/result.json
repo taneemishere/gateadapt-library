@@ -1,0 +1,24 @@
+{
+  "trial_name": "vulnerable-secret__RfGERWi",
+  "task_name": "vulnerable-secret",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 190.105,
+  "cost_usd": 0.057641,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 82553,
+    "cache_tokens": 43360,
+    "output_tokens": 3379,
+    "n_episodes": 14
+  },
+  "tags": [
+    "security",
+    "file-operations",
+    "medium"
+  ]
+}
