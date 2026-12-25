@@ -1,0 +1,24 @@
+{
+  "trial_name": "code-from-image__hrEdTKS",
+  "task_name": "code-from-image",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 342.736,
+  "cost_usd": 0.207376,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 278470,
+    "cache_tokens": 203792,
+    "output_tokens": 16789,
+    "n_episodes": 20
+  },
+  "tags": [
+    "ocr",
+    "software-engineering",
+    "medium"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "trial_name": "regex-log__iiVx4R2",
+  "task_name": "regex-log",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 360.006,
+  "cost_usd": 0.0,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 0,
+    "cache_tokens": 0,
+    "output_tokens": 0,
+    "n_episodes": 1
+  },
+  "tags": [
+    "regex",
+    "string-parsing",
+    "log-analysis",
+    "data-processing",
+    "medium"
+  ]
+}
