@@ -1,0 +1,25 @@
+{
+  "trial_name": "custom-memory-heap-crash__etszx3p",
+  "task_name": "custom-memory-heap-crash",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 465.08,
+  "cost_usd": 0.050687,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 271083,
+    "cache_tokens": 211200,
+    "output_tokens": 16708,
+    "n_episodes": 20
+  },
+  "tags": [
+    "cpp",
+    "memory-management",
+    "debugging",
+    "medium"
+  ]
+}

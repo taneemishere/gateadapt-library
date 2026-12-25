@@ -1,0 +1,28 @@
+{
+  "trial_name": "multi-source-data-merger__KDX9MPn",
+  "task_name": "multi-source-data-merger",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 136.067,
+  "cost_usd": 0.015074,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 63175,
+    "cache_tokens": 35904,
+    "output_tokens": 9329,
+    "n_episodes": 7
+  },
+  "tags": [
+    "data-processing",
+    "etl",
+    "schema-mapping",
+    "conflict-resolution",
+    "pandas",
+    "parquet",
+    "medium"
+  ]
+}

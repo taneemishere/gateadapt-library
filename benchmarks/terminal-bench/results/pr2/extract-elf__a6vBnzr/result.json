@@ -1,0 +1,23 @@
+{
+  "trial_name": "extract-elf__a6vBnzr",
+  "task_name": "extract-elf",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 251.118,
+  "cost_usd": 0.080234,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 480515,
+    "cache_tokens": 426624,
+    "output_tokens": 13595,
+    "n_episodes": 20
+  },
+  "tags": [
+    "file-operations",
+    "medium"
+  ]
+}

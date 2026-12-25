@@ -1,0 +1,26 @@
+{
+  "trial_name": "kv-store-grpc__tiGH82U",
+  "task_name": "kv-store-grpc",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 116.204,
+  "cost_usd": 0.012094,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 62028,
+    "cache_tokens": 40128,
+    "output_tokens": 4650,
+    "n_episodes": 14
+  },
+  "tags": [
+    "coding",
+    "file-operations",
+    "system",
+    "software-engineering",
+    "medium"
+  ]
+}

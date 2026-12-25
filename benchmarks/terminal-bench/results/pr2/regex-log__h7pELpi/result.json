@@ -1,0 +1,26 @@
+{
+  "trial_name": "regex-log__h7pELpi",
+  "task_name": "regex-log",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 360.011,
+  "cost_usd": 0.005872,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 4597,
+    "cache_tokens": 2112,
+    "output_tokens": 8637,
+    "n_episodes": 4
+  },
+  "tags": [
+    "regex",
+    "string-parsing",
+    "log-analysis",
+    "data-processing",
+    "medium"
+  ]
+}

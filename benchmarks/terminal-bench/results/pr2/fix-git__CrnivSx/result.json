@@ -1,0 +1,25 @@
+{
+  "trial_name": "fix-git__CrnivSx",
+  "task_name": "fix-git",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 121.887,
+  "cost_usd": 0.019584,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 111826,
+    "cache_tokens": 80256,
+    "output_tokens": 4684,
+    "n_episodes": 17
+  },
+  "tags": [
+    "coding",
+    "version-control",
+    "software-engineering",
+    "easy"
+  ]
+}
