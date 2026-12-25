@@ -65,8 +65,11 @@ def main() -> int:
             text=True,
         )
         if res.returncode != 0:
-            print(f"[FAIL] {tid} build failed (rc={res.returncode})", file=sys.stderr, flush=True)
-            failed.append(tid)
+            print(f"[WARN] {tid} local build failed (rc={res.returncode}); falling back to docker pull {target_tag}", flush=True)
+            pull = subprocess.run(["docker", "pull", target_tag], text=True)
+            if pull.returncode != 0:
+                print(f"[FAIL] {tid} build and pull both failed", file=sys.stderr, flush=True)
+                failed.append(tid)
 
     if failed:
         print(f"FAILED ({len(failed)}): {failed}", file=sys.stderr)

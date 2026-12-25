@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "mutation_id": "pr1-noop-prompt-a",
+  "family": "prompt-tuning",
+  "wealth": 0.09,
+  "events": [
+    {
+      "event": "look_spend",
+      "family": "prompt-tuning",
+      "alpha": 0.045
+    },
+    {
+      "event": "verdict",
+      "artifact": {
+        "id": "pr1-noop-prompt-a",
+        "kind": "prompt_patch",
+        "patch": {
+          "__gateadapt_compare__": true
+        },
+        "scope": "all",
+        "family": "prompt-tuning",
+        "payload": {},
+        "partner": null,
+        "serializable": true
+      },
+      "verdict": "abstain_with_record",
+      "detail": {
+        "region_n": 24,
+        "dev_n": 24,
+        "diff": -0.08333333333333336,
+        "diff_se": 0.06729773775727069,
+        "p": 0.31494140625,
+        "ci": [
+          -0.22222222294658425,
+          0.07142857431123652
+        ],
+        "ci_level": 0.955,
+        "wins": 4,
+        "losses": 8,
+        "base_mean": 0.4583333333333333,
+        "alpha": 0.045,
+        "looks": [
+          {
+            "look": 1,
+            "alpha": 0.045,
+            "where": "dev"
+          }
+        ],
+        "trials": {
+          "tasks": 24,
+          "min_trials": 3,
+          "max_trials": 3,
+          "total_trials": 72,
+          "k": 3,
+          "pass_at_k": {
+            "k": 3,
+            "base": 0.625,
+            "cand": 0.5833333333333334,
+            "eligible_tasks": 24
+          },
+          "pass_power_k": {
+            "k": 3,
+            "base": 0.3333333333333333,
+            "cand": 0.16666666666666666,
+            "eligible_tasks": 24
+          }
+        },
+        "flipped": {
+          "wins": [
+            "financial-document-processor",
+            "custom-memory-heap-crash",
+            "extract-elf",
+            "sqlite-with-gcov"
+          ],
+          "losses": [
+            "code-from-image",
+            "kv-store-grpc",
+            "multi-source-data-merger",
+            "prove-plus-comm",
+            "constraints-scheduling",
+            "crack-7z-hash",
+            "large-scale-text-editing",
+            "nginx-request-logging"
+          ]
+        },
+        "ci95": [
+          -0.22222222294658425,
+          0.07142857431123652
+        ],
+        "guardrails": {
+          "passed": true,
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "cand_mean": 0.046728986111111113,
+              "n": 72,
+              "base_mean": 0.05210884722222223,
+              "delta": -0.005379861111111113,
+              "pct_change": -10.324275814754214
+            },
+            "p95_latency_ms": {
+              "cand_p95": 638574.0,
+              "n": 72,
+              "base_p95": 644330.6666666666,
+              "delta": -5756.666666666628,
+              "pct_change": -0.8934335993113208
+            }
+          }
+        },
+        "needed": {
+          "have": 24,
+          "need": 538,
+          "unit": "items",
+          "at_effect": 0.08333333333333336
+        },
+        "reason": "inconclusive",
+        "state_after": "deferred"
+      },
+      "declared_scope": "all",
+      "episodes": 144,
+      "policy": {
+        "mode": "superiority",
+        "margin": 0.02,
+        "guardrails": null
+      }
+    }
+  ],
+  "pr_number": 101,
+  "fragment_key": "pr-101:pr1-noop-prompt-a"
+}

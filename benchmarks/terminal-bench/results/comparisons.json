@@ -1,0 +1,1167 @@
+{
+  "pr1_base_vs_pr1_k3": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "benchmarks/terminal-bench/results/base",
+      "benchmarks/terminal-bench/results/pr1",
+      "--pass-k",
+      "3",
+      "--json"
+    ],
+    "exit_code": 3,
+    "output": {
+      "artifact_id": "pr1",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.4583333333333333,
+        "ci": [
+          -0.22222222294658425,
+          0.0666666698331634
+        ],
+        "ci95": [
+          -0.22222222294658425,
+          0.0666666698331634
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": -0.08333333333333336,
+        "diff_se": 0.06729773775727069,
+        "flipped": {
+          "losses": [
+            "code-from-image",
+            "kv-store-grpc",
+            "multi-source-data-merger",
+            "prove-plus-comm",
+            "constraints-scheduling",
+            "crack-7z-hash",
+            "large-scale-text-editing",
+            "nginx-request-logging"
+          ],
+          "wins": [
+            "financial-document-processor",
+            "custom-memory-heap-crash",
+            "extract-elf",
+            "sqlite-with-gcov"
+          ]
+        },
+        "guardrails": {
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.05210884722222223,
+              "cand_mean": 0.046728986111111113,
+              "delta": -0.005379861111111113,
+              "n": 72,
+              "pct_change": -10.324275814754214
+            },
+            "p95_latency_ms": {
+              "base_p95": 644330.6666666666,
+              "cand_p95": 638574.0,
+              "delta": -5756.666666666628,
+              "n": 72,
+              "pct_change": -0.8934335993113208
+            }
+          },
+          "passed": true
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 8,
+        "needed": {
+          "at_effect": 0.08333333333333336,
+          "have": 24,
+          "need": 538,
+          "unit": "items"
+        },
+        "p": 0.31494140625,
+        "reason": "inconclusive",
+        "region_n": 24,
+        "state_after": "deferred",
+        "trials": {
+          "k": 3,
+          "max_trials": 3,
+          "min_trials": 3,
+          "pass_at_k": {
+            "base": 0.625,
+            "cand": 0.5833333333333334,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "pass_power_k": {
+            "base": 0.3333333333333333,
+            "cand": 0.16666666666666666,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "tasks": 24,
+          "total_trials": 72
+        },
+        "wins": 4
+      },
+      "verdict": "abstain_with_record"
+    },
+    "stderr": null
+  },
+  "pr1_reversed_pr1_vs_base_k3": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "benchmarks/terminal-bench/results/pr1",
+      "benchmarks/terminal-bench/results/base",
+      "--pass-k",
+      "3",
+      "--json"
+    ],
+    "exit_code": 3,
+    "output": {
+      "artifact_id": "base",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.375,
+        "ci": [
+          -0.0666666698331634,
+          0.22222222294658425
+        ],
+        "ci95": [
+          -0.0666666698331634,
+          0.22222222294658425
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": 0.08333333333333336,
+        "diff_se": 0.06729773775727069,
+        "flipped": {
+          "losses": [
+            "financial-document-processor",
+            "custom-memory-heap-crash",
+            "extract-elf",
+            "sqlite-with-gcov"
+          ],
+          "wins": [
+            "code-from-image",
+            "kv-store-grpc",
+            "multi-source-data-merger",
+            "prove-plus-comm",
+            "constraints-scheduling",
+            "crack-7z-hash",
+            "large-scale-text-editing",
+            "nginx-request-logging"
+          ]
+        },
+        "guardrails": {
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.046728986111111113,
+              "cand_mean": 0.05210884722222223,
+              "delta": 0.005379861111111113,
+              "n": 72,
+              "pct_change": 11.512899291927718
+            },
+            "p95_latency_ms": {
+              "base_p95": 638574.0,
+              "cand_p95": 644330.6666666666,
+              "delta": 5756.666666666628,
+              "n": 72,
+              "pct_change": 0.9014877941580189
+            }
+          },
+          "passed": true
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 4,
+        "needed": {
+          "at_effect": 0.08333333333333336,
+          "have": 24,
+          "need": 522,
+          "unit": "items"
+        },
+        "p": 0.31494140625,
+        "reason": "inconclusive",
+        "region_n": 24,
+        "state_after": "deferred",
+        "trials": {
+          "k": 3,
+          "max_trials": 3,
+          "min_trials": 3,
+          "pass_at_k": {
+            "base": 0.5833333333333334,
+            "cand": 0.625,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "pass_power_k": {
+            "base": 0.16666666666666666,
+            "cand": 0.3333333333333333,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "tasks": 24,
+          "total_trials": 72
+        },
+        "wins": 8
+      },
+      "verdict": "abstain_with_record"
+    },
+    "stderr": null
+  },
+  "pr2_ni_margin_003_k3": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "benchmarks/terminal-bench/results/base",
+      "benchmarks/terminal-bench/results/pr2",
+      "--mode",
+      "non-inferior",
+      "--margin",
+      "0.03",
+      "--max-cost",
+      "0.03",
+      "--max-p95-latency-ms",
+      "500000",
+      "--pass-k",
+      "3",
+      "--json"
+    ],
+    "exit_code": 3,
+    "output": {
+      "artifact_id": "pr2",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.4583333333333333,
+        "ci": [
+          -1.0,
+          0.8473020048894786
+        ],
+        "ci95": [
+          -1.0,
+          0.8473020048894786
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": -0.2638888888888889,
+        "diff_se": 0.07501789015470613,
+        "flipped": {
+          "losses": [
+            "code-from-image",
+            "fix-git",
+            "vulnerable-secret",
+            "prove-plus-comm",
+            "merge-diff-arc-agi-task",
+            "multi-source-data-merger",
+            "openssl-selfsigned-cert",
+            "constraints-scheduling",
+            "crack-7z-hash",
+            "custom-memory-heap-crash"
+          ],
+          "wins": [
+            "cobol-modernization"
+          ]
+        },
+        "guardrails": {
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.05210884722222223,
+              "cand_mean": 0.020971777777777777,
+              "delta": -0.03113706944444445,
+              "n": 72,
+              "pct_change": -59.75390188859484
+            },
+            "p95_latency_ms": {
+              "base_p95": 644330.6666666666,
+              "cand_p95": 480010.6666666667,
+              "delta": -164319.99999999994,
+              "n": 72,
+              "pct_change": -25.502433533092734
+            }
+          },
+          "passed": true
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 12,
+        "margin": 0.03,
+        "mode": "non_inferior",
+        "needed": {
+          "at_effect": 0.03,
+          "have": 24,
+          "need": 553,
+          "unit": "items"
+        },
+        "p": 1.0,
+        "reason": "inconclusive",
+        "region_n": 24,
+        "state_after": "deferred",
+        "trials": {
+          "k": 3,
+          "max_trials": 3,
+          "min_trials": 3,
+          "pass_at_k": {
+            "base": 0.625,
+            "cand": 0.3333333333333333,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "pass_power_k": {
+            "base": 0.3333333333333333,
+            "cand": 0.08333333333333333,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "tasks": 24,
+          "total_trials": 72
+        },
+        "wins": 1
+      },
+      "verdict": "abstain_with_record"
+    },
+    "stderr": null
+  },
+  "pr3_superiority_k3": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "benchmarks/terminal-bench/results/base",
+      "benchmarks/terminal-bench/results/pr3",
+      "--pass-k",
+      "3",
+      "--json"
+    ],
+    "exit_code": 0,
+    "output": {
+      "artifact_id": "pr3",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.4583333333333333,
+        "ci": [
+          0.030303028463903398,
+          0.33333333514423846
+        ],
+        "ci95": [
+          0.030303028463903398,
+          0.33333333514423846
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": 0.18055555555555555,
+        "diff_se": 0.07501789015470611,
+        "flipped": {
+          "losses": [
+            "vulnerable-secret"
+          ],
+          "wins": [
+            "cobol-modernization",
+            "extract-elf",
+            "regex-log",
+            "constraints-scheduling",
+            "nginx-request-logging",
+            "crack-7z-hash",
+            "custom-memory-heap-crash"
+          ]
+        },
+        "guardrails": {
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.05210884722222223,
+              "cand_mean": 0.07092558333333333,
+              "delta": 0.018816736111111107,
+              "n": 72,
+              "pct_change": 36.11044403048426
+            },
+            "p95_latency_ms": {
+              "base_p95": 644330.6666666666,
+              "cand_p95": 336017.6666666667,
+              "delta": -308312.99999999994,
+              "n": 72,
+              "pct_change": -47.85012043505611
+            }
+          },
+          "passed": true
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 1,
+        "p": 0.0390625,
+        "region_n": 24,
+        "state_after": "committed",
+        "transfer_probe": "skipped (no probe deck)",
+        "trials": {
+          "k": 3,
+          "max_trials": 3,
+          "min_trials": 3,
+          "pass_at_k": {
+            "base": 0.625,
+            "cand": 0.75,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "pass_power_k": {
+            "base": 0.3333333333333333,
+            "cand": 0.5,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "tasks": 24,
+          "total_trials": 72
+        },
+        "wins": 7
+      },
+      "verdict": "commit"
+    },
+    "stderr": null
+  },
+  "pr3_superiority_strict_cost_guardrail_k3": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "benchmarks/terminal-bench/results/base",
+      "benchmarks/terminal-bench/results/pr3",
+      "--pass-k",
+      "3",
+      "--max-cost",
+      "0.06",
+      "--json"
+    ],
+    "exit_code": 1,
+    "output": {
+      "artifact_id": "pr3",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.4583333333333333,
+        "caught_by": "guardrails",
+        "ci": [
+          0.030303028463903398,
+          0.33333333514423846
+        ],
+        "ci95": [
+          0.030303028463903398,
+          0.33333333514423846
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": 0.18055555555555555,
+        "diff_se": 0.07501789015470611,
+        "flipped": {
+          "losses": [
+            "vulnerable-secret"
+          ],
+          "wins": [
+            "cobol-modernization",
+            "extract-elf",
+            "regex-log",
+            "constraints-scheduling",
+            "nginx-request-logging",
+            "crack-7z-hash",
+            "custom-memory-heap-crash"
+          ]
+        },
+        "guardrails": {
+          "breaches": [
+            {
+              "actual": 0.07092558333333333,
+              "limit": 0.06,
+              "message": "mean cost $0.0709 exceeds limit $0.0600",
+              "rule": "max_cost_usd"
+            }
+          ],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.05210884722222223,
+              "cand_mean": 0.07092558333333333,
+              "delta": 0.018816736111111107,
+              "n": 72,
+              "pct_change": 36.11044403048426
+            },
+            "p95_latency_ms": {
+              "base_p95": 644330.6666666666,
+              "cand_p95": 336017.6666666667,
+              "delta": -308312.99999999994,
+              "n": 72,
+              "pct_change": -47.85012043505611
+            }
+          },
+          "passed": false
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 1,
+        "p": 0.0390625,
+        "region_n": 24,
+        "state_after": "rejected",
+        "trials": {
+          "k": 3,
+          "max_trials": 3,
+          "min_trials": 3,
+          "pass_at_k": {
+            "base": 0.625,
+            "cand": 0.75,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "pass_power_k": {
+            "base": 0.3333333333333333,
+            "cand": 0.5,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "tasks": 24,
+          "total_trials": 72
+        },
+        "wins": 7
+      },
+      "verdict": "reject"
+    },
+    "stderr": null
+  },
+  "pr3_ni_margin_003_k3": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "benchmarks/terminal-bench/results/base",
+      "benchmarks/terminal-bench/results/pr3",
+      "--mode",
+      "non-inferior",
+      "--margin",
+      "0.03",
+      "--max-p95-latency-ms",
+      "400000",
+      "--pass-k",
+      "3",
+      "--json"
+    ],
+    "exit_code": 3,
+    "output": {
+      "artifact_id": "pr3",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.4583333333333333,
+        "ci": [
+          -0.9306353382228119,
+          1.0
+        ],
+        "ci95": [
+          -0.9306353382228119,
+          1.0
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": 0.18055555555555555,
+        "diff_se": 0.07501789015470611,
+        "flipped": {
+          "losses": [
+            "vulnerable-secret"
+          ],
+          "wins": [
+            "cobol-modernization",
+            "extract-elf",
+            "regex-log",
+            "constraints-scheduling",
+            "nginx-request-logging",
+            "crack-7z-hash",
+            "custom-memory-heap-crash"
+          ]
+        },
+        "guardrails": {
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.05210884722222223,
+              "cand_mean": 0.07092558333333333,
+              "delta": 0.018816736111111107,
+              "n": 72,
+              "pct_change": 36.11044403048426
+            },
+            "p95_latency_ms": {
+              "base_p95": 644330.6666666666,
+              "cand_p95": 336017.6666666667,
+              "delta": -308312.99999999994,
+              "n": 72,
+              "pct_change": -47.85012043505611
+            }
+          },
+          "passed": true
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 1,
+        "margin": 0.03,
+        "mode": "non_inferior",
+        "needed": {
+          "at_effect": 0.03,
+          "have": 24,
+          "need": 1,
+          "unit": "items"
+        },
+        "p": 1.0,
+        "reason": "inconclusive",
+        "region_n": 24,
+        "state_after": "deferred",
+        "trials": {
+          "k": 3,
+          "max_trials": 3,
+          "min_trials": 3,
+          "pass_at_k": {
+            "base": 0.625,
+            "cand": 0.75,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "pass_power_k": {
+            "base": 0.3333333333333333,
+            "cand": 0.5,
+            "eligible_tasks": 24,
+            "k": 3
+          },
+          "tasks": 24,
+          "total_trials": 72
+        },
+        "wins": 7
+      },
+      "verdict": "abstain_with_record"
+    },
+    "stderr": null
+  },
+  "pr3_ni_margin_003_k1_trial1": {
+    "cmd": [
+      ".venv-bench/bin/gateadapt",
+      "compare",
+      "/tmp/tmp3t0x8l38/base_t1",
+      "/tmp/tmp3t0x8l38/pr3_t1",
+      "--mode",
+      "non-inferior",
+      "--margin",
+      "0.03",
+      "--max-p95-latency-ms",
+      "400000",
+      "--json"
+    ],
+    "exit_code": 0,
+    "output": {
+      "artifact_id": "pr3_t1",
+      "detail": {
+        "alpha": 0.05,
+        "base_mean": 0.4166666666666667,
+        "ci": [
+          0.03022196929623405,
+          0.5109478138578321
+        ],
+        "ci95": [
+          0.03022196929623405,
+          0.5109478138578321
+        ],
+        "ci_level": 0.95,
+        "dev_n": 24,
+        "diff": 0.2916666666666667,
+        "diff_se": 0.09477598811252412,
+        "flipped": {
+          "wins": [
+            "cobol-modernization",
+            "constraints-scheduling",
+            "crack-7z-hash",
+            "custom-memory-heap-crash",
+            "extract-elf",
+            "merge-diff-arc-agi-task",
+            "regex-log"
+          ]
+        },
+        "guardrails": {
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "base_mean": 0.05902116666666666,
+              "cand_mean": 0.08236279166666667,
+              "delta": 0.02334162500000001,
+              "n": 24,
+              "pct_change": 39.54788818700638
+            },
+            "p95_latency_ms": {
+              "base_p95": 720009.0,
+              "cand_p95": 392234.0,
+              "delta": -327775.0,
+              "n": 24,
+              "pct_change": -45.5237365088492
+            }
+          },
+          "passed": true
+        },
+        "looks": [
+          {
+            "alpha": 0.05,
+            "look": 1,
+            "where": "dev"
+          }
+        ],
+        "losses": 0,
+        "margin": 0.03,
+        "mode": "non_inferior",
+        "p": 0.01115260575257914,
+        "region_n": 24,
+        "state_after": "committed",
+        "transfer_probe": "skipped (no probe deck)",
+        "wins": 7
+      },
+      "verdict": "commit"
+    },
+    "stderr": null
+  },
+  "pr4_ledger_replay": {
+    "pr101_fragment_eval": {
+      "cmd": [
+        ".venv-bench/bin/gateadapt",
+        "compare",
+        "benchmarks/terminal-bench/results/base",
+        "benchmarks/terminal-bench/results/pr1",
+        "--id",
+        "pr1-noop-prompt-a",
+        "--family",
+        "prompt-tuning",
+        "--alpha",
+        "0.05",
+        "--wealth",
+        "0.09",
+        "--looks",
+        "1",
+        "--pass-k",
+        "3",
+        "--ledger",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.jsonl",
+        "--ledger-read-only",
+        "--fragment-dir",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.d",
+        "--pr-number",
+        "101",
+        "--json"
+      ],
+      "exit_code": 3,
+      "output": {
+        "artifact_id": "pr1-noop-prompt-a",
+        "detail": {
+          "alpha": 0.045,
+          "base_mean": 0.4583333333333333,
+          "ci": [
+            -0.22222222294658425,
+            0.07142857431123652
+          ],
+          "ci95": [
+            -0.22222222294658425,
+            0.07142857431123652
+          ],
+          "ci_level": 0.955,
+          "dev_n": 24,
+          "diff": -0.08333333333333336,
+          "diff_se": 0.06729773775727069,
+          "flipped": {
+            "losses": [
+              "code-from-image",
+              "kv-store-grpc",
+              "multi-source-data-merger",
+              "prove-plus-comm",
+              "constraints-scheduling",
+              "crack-7z-hash",
+              "large-scale-text-editing",
+              "nginx-request-logging"
+            ],
+            "wins": [
+              "financial-document-processor",
+              "custom-memory-heap-crash",
+              "extract-elf",
+              "sqlite-with-gcov"
+            ]
+          },
+          "guardrails": {
+            "breaches": [],
+            "metrics": {
+              "cost_usd": {
+                "base_mean": 0.05210884722222223,
+                "cand_mean": 0.046728986111111113,
+                "delta": -0.005379861111111113,
+                "n": 72,
+                "pct_change": -10.324275814754214
+              },
+              "p95_latency_ms": {
+                "base_p95": 644330.6666666666,
+                "cand_p95": 638574.0,
+                "delta": -5756.666666666628,
+                "n": 72,
+                "pct_change": -0.8934335993113208
+              }
+            },
+            "passed": true
+          },
+          "looks": [
+            {
+              "alpha": 0.045,
+              "look": 1,
+              "where": "dev"
+            }
+          ],
+          "losses": 8,
+          "needed": {
+            "at_effect": 0.08333333333333336,
+            "have": 24,
+            "need": 538,
+            "unit": "items"
+          },
+          "p": 0.31494140625,
+          "provisional": true,
+          "reason": "inconclusive",
+          "region_n": 24,
+          "state_after": "deferred",
+          "trials": {
+            "k": 3,
+            "max_trials": 3,
+            "min_trials": 3,
+            "pass_at_k": {
+              "base": 0.625,
+              "cand": 0.5833333333333334,
+              "eligible_tasks": 24,
+              "k": 3
+            },
+            "pass_power_k": {
+              "base": 0.3333333333333333,
+              "cand": 0.16666666666666666,
+              "eligible_tasks": 24,
+              "k": 3
+            },
+            "tasks": 24,
+            "total_trials": 72
+          },
+          "wins": 4
+        },
+        "verdict": "abstain_with_record"
+      },
+      "stderr": null
+    },
+    "pr102_fragment_eval": {
+      "cmd": [
+        ".venv-bench/bin/gateadapt",
+        "compare",
+        "benchmarks/terminal-bench/results/pr1",
+        "benchmarks/terminal-bench/results/base",
+        "--id",
+        "pr1-noop-prompt-b",
+        "--family",
+        "prompt-tuning",
+        "--alpha",
+        "0.05",
+        "--wealth",
+        "0.09",
+        "--looks",
+        "1",
+        "--pass-k",
+        "3",
+        "--ledger",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.jsonl",
+        "--ledger-read-only",
+        "--fragment-dir",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.d",
+        "--pr-number",
+        "102",
+        "--json"
+      ],
+      "exit_code": 3,
+      "output": {
+        "artifact_id": "pr1-noop-prompt-b",
+        "detail": {
+          "alpha": 0.045,
+          "base_mean": 0.375,
+          "ci": [
+            -0.07142857431123652,
+            0.22222222294658425
+          ],
+          "ci95": [
+            -0.07142857431123652,
+            0.22222222294658425
+          ],
+          "ci_level": 0.955,
+          "dev_n": 24,
+          "diff": 0.08333333333333336,
+          "diff_se": 0.06729773775727069,
+          "flipped": {
+            "losses": [
+              "financial-document-processor",
+              "custom-memory-heap-crash",
+              "extract-elf",
+              "sqlite-with-gcov"
+            ],
+            "wins": [
+              "code-from-image",
+              "kv-store-grpc",
+              "multi-source-data-merger",
+              "prove-plus-comm",
+              "constraints-scheduling",
+              "crack-7z-hash",
+              "large-scale-text-editing",
+              "nginx-request-logging"
+            ]
+          },
+          "guardrails": {
+            "breaches": [],
+            "metrics": {
+              "cost_usd": {
+                "base_mean": 0.046728986111111113,
+                "cand_mean": 0.05210884722222223,
+                "delta": 0.005379861111111113,
+                "n": 72,
+                "pct_change": 11.512899291927718
+              },
+              "p95_latency_ms": {
+                "base_p95": 638574.0,
+                "cand_p95": 644330.6666666666,
+                "delta": 5756.666666666628,
+                "n": 72,
+                "pct_change": 0.9014877941580189
+              }
+            },
+            "passed": true
+          },
+          "looks": [
+            {
+              "alpha": 0.045,
+              "look": 1,
+              "where": "dev"
+            }
+          ],
+          "losses": 4,
+          "needed": {
+            "at_effect": 0.08333333333333336,
+            "have": 24,
+            "need": 522,
+            "unit": "items"
+          },
+          "p": 0.31494140625,
+          "provisional": true,
+          "reason": "inconclusive",
+          "region_n": 24,
+          "state_after": "deferred",
+          "trials": {
+            "k": 3,
+            "max_trials": 3,
+            "min_trials": 3,
+            "pass_at_k": {
+              "base": 0.5833333333333334,
+              "cand": 0.625,
+              "eligible_tasks": 24,
+              "k": 3
+            },
+            "pass_power_k": {
+              "base": 0.16666666666666666,
+              "cand": 0.3333333333333333,
+              "eligible_tasks": 24,
+              "k": 3
+            },
+            "tasks": 24,
+            "total_trials": 72
+          },
+          "wins": 8
+        },
+        "verdict": "abstain_with_record"
+      },
+      "stderr": null
+    },
+    "pr103_fragment_eval": {
+      "cmd": [
+        ".venv-bench/bin/gateadapt",
+        "compare",
+        "benchmarks/terminal-bench/results/base",
+        "benchmarks/terminal-bench/results/pr3",
+        "--id",
+        "pr3-scaffold",
+        "--family",
+        "prompt-tuning",
+        "--alpha",
+        "0.05",
+        "--wealth",
+        "0.09",
+        "--looks",
+        "1",
+        "--pass-k",
+        "3",
+        "--ledger",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.jsonl",
+        "--ledger-read-only",
+        "--fragment-dir",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.d",
+        "--pr-number",
+        "103",
+        "--json"
+      ],
+      "exit_code": 0,
+      "output": {
+        "artifact_id": "pr3-scaffold",
+        "detail": {
+          "alpha": 0.045,
+          "base_mean": 0.4583333333333333,
+          "ci": [
+            0.030303028463903398,
+            0.33333333514423846
+          ],
+          "ci95": [
+            0.030303028463903398,
+            0.33333333514423846
+          ],
+          "ci_level": 0.955,
+          "dev_n": 24,
+          "diff": 0.18055555555555555,
+          "diff_se": 0.07501789015470611,
+          "flipped": {
+            "losses": [
+              "vulnerable-secret"
+            ],
+            "wins": [
+              "cobol-modernization",
+              "extract-elf",
+              "regex-log",
+              "constraints-scheduling",
+              "nginx-request-logging",
+              "crack-7z-hash",
+              "custom-memory-heap-crash"
+            ]
+          },
+          "guardrails": {
+            "breaches": [],
+            "metrics": {
+              "cost_usd": {
+                "base_mean": 0.05210884722222223,
+                "cand_mean": 0.07092558333333333,
+                "delta": 0.018816736111111107,
+                "n": 72,
+                "pct_change": 36.11044403048426
+              },
+              "p95_latency_ms": {
+                "base_p95": 644330.6666666666,
+                "cand_p95": 336017.6666666667,
+                "delta": -308312.99999999994,
+                "n": 72,
+                "pct_change": -47.85012043505611
+              }
+            },
+            "passed": true
+          },
+          "looks": [
+            {
+              "alpha": 0.045,
+              "look": 1,
+              "where": "dev"
+            }
+          ],
+          "losses": 1,
+          "p": 0.0390625,
+          "provisional": true,
+          "region_n": 24,
+          "state_after": "committed",
+          "transfer_probe": "skipped (no probe deck)",
+          "trials": {
+            "k": 3,
+            "max_trials": 3,
+            "min_trials": 3,
+            "pass_at_k": {
+              "base": 0.625,
+              "cand": 0.75,
+              "eligible_tasks": 24,
+              "k": 3
+            },
+            "pass_power_k": {
+              "base": 0.3333333333333333,
+              "cand": 0.5,
+              "eligible_tasks": 24,
+              "k": 3
+            },
+            "tasks": 24,
+            "total_trials": 72
+          },
+          "wins": 7
+        },
+        "verdict": "commit"
+      },
+      "stderr": null
+    },
+    "fragments": [
+      "pr-101-pr1-noop-prompt-a-63a6ec10.json",
+      "pr-102-pr1-noop-prompt-b-cdbdf05f.json",
+      "pr-103-pr3-scaffold-791a5b8d.json"
+    ],
+    "merge_result": {
+      "cmd": [
+        ".venv-bench/bin/gateadapt",
+        "ledger",
+        "merge",
+        "--ledger",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.jsonl",
+        "--wealth",
+        "0.09",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-101-pr1-noop-prompt-a-63a6ec10.json",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-102-pr1-noop-prompt-b-cdbdf05f.json",
+        "benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-103-pr3-scaffold-791a5b8d.json",
+        "--json"
+      ],
+      "exit_code": 1,
+      "output": {
+        "merged": [
+          {
+            "path": "/home/ubuntu/repos/gateadapt-library/benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-101-pr1-noop-prompt-a-63a6ec10.json",
+            "pr_number": 101,
+            "mutation_id": "pr1-noop-prompt-a",
+            "family": "prompt-tuning",
+            "verdict": "abstain_with_record"
+          },
+          {
+            "path": "/home/ubuntu/repos/gateadapt-library/benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-102-pr1-noop-prompt-b-cdbdf05f.json",
+            "pr_number": 102,
+            "mutation_id": "pr1-noop-prompt-b",
+            "family": "prompt-tuning",
+            "verdict": "abstain_with_record"
+          }
+        ],
+        "refused": [
+          {
+            "path": "/home/ubuntu/repos/gateadapt-library/benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-103-pr3-scaffold-791a5b8d.json",
+            "pr_number": 103,
+            "mutation_id": "pr3-scaffold",
+            "family": "prompt-tuning",
+            "reason": "family_budget_exhausted",
+            "remaining": 0.0,
+            "needed": 0.045,
+            "wealth": 0.09
+          }
+        ],
+        "skipped": []
+      },
+      "stderr": null
+    }
+  }
+}
