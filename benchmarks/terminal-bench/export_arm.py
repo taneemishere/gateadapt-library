@@ -9,6 +9,7 @@ reference token-priced cost_usd.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tomllib
 from datetime import datetime
@@ -59,6 +60,8 @@ def main() -> int:
     raw_dir = Path(sys.argv[1])
     out_dir = Path(sys.argv[2])
     summary_path = Path(sys.argv[3])
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
 
