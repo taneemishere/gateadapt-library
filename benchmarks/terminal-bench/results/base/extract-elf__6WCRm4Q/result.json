@@ -1,0 +1,23 @@
+{
+  "trial_name": "extract-elf__6WCRm4Q",
+  "task_name": "extract-elf",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 360.013,
+  "cost_usd": 0.005479,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 5423,
+    "cache_tokens": 0,
+    "output_tokens": 927,
+    "n_episodes": 3
+  },
+  "tags": [
+    "file-operations",
+    "medium"
+  ]
+}

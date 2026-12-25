@@ -1,0 +1,23 @@
+{
+  "trial_name": "break-filter-js-from-html__j9brRxe",
+  "task_name": "break-filter-js-from-html",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 474.878,
+  "cost_usd": 0.047687,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 31102,
+    "cache_tokens": 4336,
+    "output_tokens": 12094,
+    "n_episodes": 9
+  },
+  "tags": [
+    "security",
+    "medium"
+  ]
+}
