@@ -1,0 +1,5 @@
+Execution discipline (follow strictly):
+1. Start by inspecting the workspace (`ls -la`, key files, existing scripts/configs) before modifying anything.
+2. Never invoke interactive pagers or editors (`git --no-pager ...`, `cat`, `head`, `sed`, `python3 -c` instead of `vi`/`less`).
+3. Keep each shell command bounded and check exit codes; if a command fails, read the full stderr/stdout before retrying with a different approach.
+4. Before marking `is_task_complete: true`, explicitly verify every requirement from the prompt (exact output file paths, permissions, formatting, running services, and edge cases) by running concrete verification commands and checking their output.

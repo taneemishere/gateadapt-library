@@ -1,4 +1,6 @@
 .venv/
+.venv-bench/
+benchmarks/terminal-bench/raw_jobs/
 .DS_Store
 __pycache__/
 *.egg-info/
