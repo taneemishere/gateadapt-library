@@ -21,13 +21,25 @@ RESULTS = ROOT / "results"
 OUT_JSON = RESULTS / "comparisons.json"
 
 
+VALID_VERDICT_EXIT_CODES = {0, 1, 3}
+
+
 def run_cmd(cmd: list[str]) -> dict[str, object]:
     res = subprocess.run(cmd, capture_output=True, text=True)
-    parsed: object
+    if res.returncode not in VALID_VERDICT_EXIT_CODES:
+        raise RuntimeError(
+            f"gateadapt command failed with exit code {res.returncode}: "
+            f"{' '.join(cmd)}\nstdout: {res.stdout.strip()}\nstderr: {res.stderr.strip()}"
+        )
     try:
         parsed = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        parsed = res.stdout.strip()
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"gateadapt returned non-JSON output (exit {res.returncode}): "
+            f"{' '.join(cmd)}\nstdout: {res.stdout.strip()}\nstderr: {res.stderr.strip()}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Expected JSON object from gateadapt, got {type(parsed).__name__}")
     return {
         "cmd": [c.replace(str(REPO_ROOT) + "/", "") for c in cmd],
         "exit_code": res.returncode,
