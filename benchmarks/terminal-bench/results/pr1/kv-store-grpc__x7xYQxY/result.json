@@ -1,0 +1,26 @@
+{
+  "trial_name": "kv-store-grpc__x7xYQxY",
+  "task_name": "kv-store-grpc",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 119.175,
+  "cost_usd": 0.023392,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 13999,
+    "cache_tokens": 4336,
+    "output_tokens": 6247,
+    "n_episodes": 4
+  },
+  "tags": [
+    "coding",
+    "file-operations",
+    "system",
+    "software-engineering",
+    "medium"
+  ]
+}

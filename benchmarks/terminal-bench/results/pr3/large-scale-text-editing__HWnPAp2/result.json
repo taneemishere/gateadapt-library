@@ -1,0 +1,27 @@
+{
+  "trial_name": "large-scale-text-editing__HWnPAp2",
+  "task_name": "large-scale-text-editing",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 351.657,
+  "cost_usd": 0.105822,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 150378,
+    "cache_tokens": 86720,
+    "output_tokens": 6498,
+    "n_episodes": 20
+  },
+  "tags": [
+    "text-editing",
+    "large-scale-text-manipulation",
+    "vim",
+    "vim-macros",
+    "file-operations",
+    "medium"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "trial_name": "financial-document-processor__42j455v",
+  "task_name": "financial-document-processor",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 406.501,
+  "cost_usd": 0.041905,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 238020,
+    "cache_tokens": 171072,
+    "output_tokens": 10336,
+    "n_episodes": 20
+  },
+  "tags": [
+    "ocr",
+    "image-processing",
+    "financial",
+    "file-operations",
+    "data-processing",
+    "medium"
+  ]
+}

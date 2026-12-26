@@ -1,0 +1,28 @@
+{
+  "trial_name": "constraints-scheduling__GCVZaPy",
+  "task_name": "constraints-scheduling",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 480.018,
+  "cost_usd": 0.000408,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 1345,
+    "cache_tokens": 0,
+    "output_tokens": 343,
+    "n_episodes": 2
+  },
+  "tags": [
+    "calendar",
+    "scheduling",
+    "constraint-satisfaction",
+    "ics-parsing",
+    "temporal-reasoning",
+    "personal-assistant",
+    "medium"
+  ]
+}

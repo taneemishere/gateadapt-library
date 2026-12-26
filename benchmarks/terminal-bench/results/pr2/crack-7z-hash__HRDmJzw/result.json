@@ -1,0 +1,25 @@
+{
+  "trial_name": "crack-7z-hash__HRDmJzw",
+  "task_name": "crack-7z-hash",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 124.065,
+  "cost_usd": 0.024829,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 151926,
+    "cache_tokens": 116160,
+    "output_tokens": 3401,
+    "n_episodes": 20
+  },
+  "tags": [
+    "decrypt",
+    "security",
+    "file-operations",
+    "medium"
+  ]
+}

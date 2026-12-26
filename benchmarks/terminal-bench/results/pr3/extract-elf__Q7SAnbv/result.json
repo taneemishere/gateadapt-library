@@ -1,0 +1,23 @@
+{
+  "trial_name": "extract-elf__Q7SAnbv",
+  "task_name": "extract-elf",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 163.561,
+  "cost_usd": 0.149573,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 221364,
+    "cache_tokens": 160432,
+    "output_tokens": 6981,
+    "n_episodes": 16
+  },
+  "tags": [
+    "file-operations",
+    "medium"
+  ]
+}

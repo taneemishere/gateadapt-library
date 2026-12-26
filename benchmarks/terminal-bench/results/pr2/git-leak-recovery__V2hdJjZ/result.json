@@ -1,0 +1,25 @@
+{
+  "trial_name": "git-leak-recovery__V2hdJjZ",
+  "task_name": "git-leak-recovery",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 84.452,
+  "cost_usd": 0.00641,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 31170,
+    "cache_tokens": 14784,
+    "output_tokens": 2891,
+    "n_episodes": 9
+  },
+  "tags": [
+    "git",
+    "security",
+    "software-engineering",
+    "medium"
+  ]
+}

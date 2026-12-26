@@ -1,0 +1,24 @@
+{
+  "trial_name": "prove-plus-comm__XPTaMgi",
+  "task_name": "prove-plus-comm",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 360.022,
+  "cost_usd": 0.013789,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 2157,
+    "cache_tokens": 0,
+    "output_tokens": 5206,
+    "n_episodes": 3
+  },
+  "tags": [
+    "coding",
+    "software-engineering",
+    "easy"
+  ]
+}

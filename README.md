@@ -39,6 +39,14 @@ every commit, G3 re-measures the committed set. Pairwise probes catch
 mutations that cancel each other, deferred artifacts get promoted when
 their partner arrives, and drift audits revoke what stopped working.
 
+**Worked benchmark proof.** See
+[`benchmarks/terminal-bench/`](benchmarks/terminal-bench/README.md) for a
+reproducible 288-episode Terminal-Bench 2.0 proof (Harbor + NVIDIA NIM, 24
+tasks × 3 trials across 4 PR scenarios) comparing naive pass-rate thresholds
+against `gateadapt==0.8.0` — including noisy-PR abstention, model-swap
+regression blocking, scaffold commit + cost-guardrail rejection, and
+concurrent-PR merge-order alpha refusal.
+
 ## Install
 
 ```bash

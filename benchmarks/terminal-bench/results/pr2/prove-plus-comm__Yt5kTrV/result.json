@@ -1,0 +1,24 @@
+{
+  "trial_name": "prove-plus-comm__Yt5kTrV",
+  "task_name": "prove-plus-comm",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 360.006,
+  "cost_usd": 0.005795,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 5996,
+    "cache_tokens": 0,
+    "output_tokens": 8160,
+    "n_episodes": 5
+  },
+  "tags": [
+    "coding",
+    "software-engineering",
+    "easy"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "trial_name": "sanitize-git-repo__yo9w5LM",
+  "task_name": "sanitize-git-repo",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 143.91,
+  "cost_usd": 0.014788,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 73997,
+    "cache_tokens": 50688,
+    "output_tokens": 6147,
+    "n_episodes": 9
+  },
+  "tags": [
+    "security",
+    "system",
+    "version-control",
+    "medium"
+  ]
+}

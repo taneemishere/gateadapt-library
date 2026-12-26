@@ -1,0 +1,25 @@
+{
+  "trial_name": "sanitize-git-repo__qoVBZW7",
+  "task_name": "sanitize-git-repo",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 70.56,
+  "cost_usd": 0.067951,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 96967,
+    "cache_tokens": 60704,
+    "output_tokens": 4071,
+    "n_episodes": 12
+  },
+  "tags": [
+    "security",
+    "system",
+    "version-control",
+    "medium"
+  ]
+}

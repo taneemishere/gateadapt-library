@@ -1,0 +1,24 @@
+{
+  "trial_name": "vulnerable-secret__qHixEeM",
+  "task_name": "vulnerable-secret",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 113.285,
+  "cost_usd": 0.01869,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 106607,
+    "cache_tokens": 73920,
+    "output_tokens": 4499,
+    "n_episodes": 20
+  },
+  "tags": [
+    "security",
+    "file-operations",
+    "medium"
+  ]
+}

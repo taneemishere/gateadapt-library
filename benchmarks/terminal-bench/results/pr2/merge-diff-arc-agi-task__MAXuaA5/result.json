@@ -1,0 +1,25 @@
+{
+  "trial_name": "merge-diff-arc-agi-task__MAXuaA5",
+  "task_name": "merge-diff-arc-agi-task",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 360.003,
+  "cost_usd": 0.000383,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 1071,
+    "cache_tokens": 0,
+    "output_tokens": 371,
+    "n_episodes": 2
+  },
+  "tags": [
+    "git",
+    "coding",
+    "debugging",
+    "medium"
+  ]
+}

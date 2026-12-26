@@ -1,0 +1,25 @@
+{
+  "trial_name": "fix-git__A7cA4ZE",
+  "task_name": "fix-git",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 122.958,
+  "cost_usd": 0.04595,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 58608,
+    "cache_tokens": 30352,
+    "output_tokens": 4494,
+    "n_episodes": 8
+  },
+  "tags": [
+    "coding",
+    "version-control",
+    "software-engineering",
+    "easy"
+  ]
+}

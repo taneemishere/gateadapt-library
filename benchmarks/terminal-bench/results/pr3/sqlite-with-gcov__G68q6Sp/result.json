@@ -1,0 +1,25 @@
+{
+  "trial_name": "sqlite-with-gcov__G68q6Sp",
+  "task_name": "sqlite-with-gcov",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 136.245,
+  "cost_usd": 0.066932,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 101262,
+    "cache_tokens": 65040,
+    "output_tokens": 2573,
+    "n_episodes": 13
+  },
+  "tags": [
+    "software-installation",
+    "system",
+    "system-administration",
+    "medium"
+  ]
+}

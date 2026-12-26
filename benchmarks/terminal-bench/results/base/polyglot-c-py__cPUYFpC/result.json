@@ -1,0 +1,24 @@
+{
+  "trial_name": "polyglot-c-py__cPUYFpC",
+  "task_name": "polyglot-c-py",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 138.376,
+  "cost_usd": 0.035286,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 14858,
+    "cache_tokens": 0,
+    "output_tokens": 10988,
+    "n_episodes": 5
+  },
+  "tags": [
+    "coding",
+    "software-engineering",
+    "medium"
+  ]
+}

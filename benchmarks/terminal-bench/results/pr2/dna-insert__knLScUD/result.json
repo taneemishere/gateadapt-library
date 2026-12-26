@@ -1,0 +1,25 @@
+{
+  "trial_name": "dna-insert__knLScUD",
+  "task_name": "dna-insert",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 421.266,
+  "cost_usd": 0.062832,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 359640,
+    "cache_tokens": 280896,
+    "output_tokens": 14810,
+    "n_episodes": 20
+  },
+  "tags": [
+    "biology",
+    "cloning",
+    "scientific-computing",
+    "medium"
+  ]
+}

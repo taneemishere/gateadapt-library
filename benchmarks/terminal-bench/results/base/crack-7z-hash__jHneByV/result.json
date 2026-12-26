@@ -1,0 +1,25 @@
+{
+  "trial_name": "crack-7z-hash__jHneByV",
+  "task_name": "crack-7z-hash",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 360.021,
+  "cost_usd": 0.132154,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 173956,
+    "cache_tokens": 125744,
+    "output_tokens": 11575,
+    "n_episodes": 14
+  },
+  "tags": [
+    "decrypt",
+    "security",
+    "file-operations",
+    "medium"
+  ]
+}

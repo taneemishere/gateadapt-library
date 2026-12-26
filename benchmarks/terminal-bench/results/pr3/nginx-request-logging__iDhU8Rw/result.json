@@ -1,0 +1,24 @@
+{
+  "trial_name": "nginx-request-logging__iDhU8Rw",
+  "task_name": "nginx-request-logging",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 94.699,
+  "cost_usd": 0.034596,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 45716,
+    "cache_tokens": 26016,
+    "output_tokens": 2986,
+    "n_episodes": 8
+  },
+  "tags": [
+    "web-server",
+    "system-administration",
+    "medium"
+  ]
+}

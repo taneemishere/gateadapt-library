@@ -1,0 +1,25 @@
+{
+  "trial_name": "sqlite-with-gcov__XR6rVFm",
+  "task_name": "sqlite-with-gcov",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 304.945,
+  "cost_usd": 0.048322,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 303468,
+    "cache_tokens": 257664,
+    "output_tokens": 4669,
+    "n_episodes": 20
+  },
+  "tags": [
+    "software-installation",
+    "system",
+    "system-administration",
+    "medium"
+  ]
+}

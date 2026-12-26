@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "mutation_id": "pr3-scaffold",
+  "family": "prompt-tuning",
+  "wealth": 0.09,
+  "events": [
+    {
+      "event": "look_spend",
+      "family": "prompt-tuning",
+      "alpha": 0.045
+    },
+    {
+      "event": "look_refund",
+      "family": "prompt-tuning",
+      "alpha": 0.045
+    },
+    {
+      "event": "verdict",
+      "artifact": {
+        "id": "pr3-scaffold",
+        "kind": "prompt_patch",
+        "patch": {
+          "__gateadapt_compare__": true
+        },
+        "scope": "all",
+        "family": "prompt-tuning",
+        "payload": {},
+        "partner": null,
+        "serializable": true
+      },
+      "verdict": "commit",
+      "detail": {
+        "region_n": 24,
+        "dev_n": 24,
+        "diff": 0.18055555555555555,
+        "diff_se": 0.07501789015470611,
+        "p": 0.0390625,
+        "ci": [
+          0.030303028463903398,
+          0.33333333514423846
+        ],
+        "ci_level": 0.955,
+        "wins": 7,
+        "losses": 1,
+        "base_mean": 0.4583333333333333,
+        "alpha": 0.045,
+        "looks": [
+          {
+            "look": 1,
+            "alpha": 0.045,
+            "where": "dev"
+          }
+        ],
+        "trials": {
+          "tasks": 24,
+          "min_trials": 3,
+          "max_trials": 3,
+          "total_trials": 72,
+          "k": 3,
+          "pass_at_k": {
+            "k": 3,
+            "base": 0.625,
+            "cand": 0.75,
+            "eligible_tasks": 24
+          },
+          "pass_power_k": {
+            "k": 3,
+            "base": 0.3333333333333333,
+            "cand": 0.5,
+            "eligible_tasks": 24
+          }
+        },
+        "flipped": {
+          "wins": [
+            "cobol-modernization",
+            "extract-elf",
+            "regex-log",
+            "constraints-scheduling",
+            "nginx-request-logging",
+            "crack-7z-hash",
+            "custom-memory-heap-crash"
+          ],
+          "losses": [
+            "vulnerable-secret"
+          ]
+        },
+        "ci95": [
+          0.030303028463903398,
+          0.33333333514423846
+        ],
+        "guardrails": {
+          "passed": true,
+          "breaches": [],
+          "metrics": {
+            "cost_usd": {
+              "cand_mean": 0.07092558333333333,
+              "n": 72,
+              "base_mean": 0.05210884722222223,
+              "delta": 0.018816736111111107,
+              "pct_change": 36.11044403048426
+            },
+            "p95_latency_ms": {
+              "cand_p95": 336017.6666666667,
+              "n": 72,
+              "base_p95": 644330.6666666666,
+              "delta": -308312.99999999994,
+              "pct_change": -47.85012043505611
+            }
+          }
+        },
+        "transfer_probe": "skipped (no probe deck)",
+        "state_after": "committed"
+      },
+      "declared_scope": "all",
+      "episodes": 144,
+      "policy": {
+        "mode": "superiority",
+        "margin": 0.02,
+        "guardrails": null
+      }
+    }
+  ],
+  "pr_number": 103,
+  "fragment_key": "pr-103:pr3-scaffold"
+}

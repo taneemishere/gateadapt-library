@@ -1,0 +1,24 @@
+{
+  "trial_name": "nginx-request-logging__5JgB9qh",
+  "task_name": "nginx-request-logging",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 232.093,
+  "cost_usd": 0.021649,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 113498,
+    "cache_tokens": 86592,
+    "output_tokens": 7708,
+    "n_episodes": 14
+  },
+  "tags": [
+    "web-server",
+    "system-administration",
+    "medium"
+  ]
+}

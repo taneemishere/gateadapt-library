@@ -1,0 +1,24 @@
+{
+  "trial_name": "cobol-modernization__bCsyd9Y",
+  "task_name": "cobol-modernization",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 360.017,
+  "cost_usd": 0.038963,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 25254,
+    "cache_tokens": 4336,
+    "output_tokens": 9921,
+    "n_episodes": 6
+  },
+  "tags": [
+    "coding",
+    "software-engineering",
+    "easy"
+  ]
+}

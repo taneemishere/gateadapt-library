@@ -1,0 +1,26 @@
+{
+  "trial_name": "openssl-selfsigned-cert__gwiJ3YG",
+  "task_name": "openssl-selfsigned-cert",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 106.985,
+  "cost_usd": 0.026642,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 10580,
+    "cache_tokens": 4336,
+    "output_tokens": 8456,
+    "n_episodes": 3
+  },
+  "tags": [
+    "coding",
+    "file-operations",
+    "security",
+    "system",
+    "medium"
+  ]
+}

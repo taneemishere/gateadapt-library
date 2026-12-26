@@ -1,0 +1,28 @@
+{
+  "trial_name": "constraints-scheduling__3dBSMjy",
+  "task_name": "constraints-scheduling",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 90.624,
+  "cost_usd": 0.02528,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 25918,
+    "cache_tokens": 13008,
+    "output_tokens": 4054,
+    "n_episodes": 5
+  },
+  "tags": [
+    "calendar",
+    "scheduling",
+    "constraint-satisfaction",
+    "ics-parsing",
+    "temporal-reasoning",
+    "personal-assistant",
+    "medium"
+  ]
+}

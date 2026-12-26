@@ -1,0 +1,24 @@
+{
+  "trial_name": "cobol-modernization__hqhWxuL",
+  "task_name": "cobol-modernization",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 360.014,
+  "cost_usd": 0.015007,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 42274,
+    "cache_tokens": 12672,
+    "output_tokens": 14443,
+    "n_episodes": 8
+  },
+  "tags": [
+    "coding",
+    "software-engineering",
+    "easy"
+  ]
+}

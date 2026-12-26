@@ -1,0 +1,26 @@
+{
+  "trial_name": "regex-log__RJ2ZUC2",
+  "task_name": "regex-log",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 360.003,
+  "cost_usd": 0.0,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 0,
+    "cache_tokens": 0,
+    "output_tokens": 0,
+    "n_episodes": 1
+  },
+  "tags": [
+    "regex",
+    "string-parsing",
+    "log-analysis",
+    "data-processing",
+    "medium"
+  ]
+}

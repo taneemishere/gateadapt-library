@@ -1,0 +1,25 @@
+{
+  "trial_name": "custom-memory-heap-crash__DTunbna",
+  "task_name": "custom-memory-heap-crash",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 720.02,
+  "cost_usd": 0.061846,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 70924,
+    "cache_tokens": 34688,
+    "output_tokens": 8038,
+    "n_episodes": 11
+  },
+  "tags": [
+    "cpp",
+    "memory-management",
+    "debugging",
+    "medium"
+  ]
+}

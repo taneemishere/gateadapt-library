@@ -1,0 +1,27 @@
+{
+  "trial_name": "raman-fitting__SLrqVhr",
+  "task_name": "raman-fitting",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 265.204,
+  "cost_usd": 0.029636,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 153311,
+    "cache_tokens": 116160,
+    "output_tokens": 11065,
+    "n_episodes": 18
+  },
+  "tags": [
+    "coding",
+    "fitting",
+    "analysis",
+    "physics",
+    "scientific-computing",
+    "medium"
+  ]
+}

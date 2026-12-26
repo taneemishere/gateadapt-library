@@ -1,0 +1,23 @@
+{
+  "trial_name": "break-filter-js-from-html__hBCd3dM",
+  "task_name": "break-filter-js-from-html",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 335.225,
+  "cost_usd": 0.033049,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 153468,
+    "cache_tokens": 118272,
+    "output_tokens": 16715,
+    "n_episodes": 20
+  },
+  "tags": [
+    "security",
+    "medium"
+  ]
+}

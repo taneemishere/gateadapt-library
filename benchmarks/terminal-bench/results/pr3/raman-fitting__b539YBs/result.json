@@ -1,0 +1,27 @@
+{
+  "trial_name": "raman-fitting__b539YBs",
+  "task_name": "raman-fitting",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 154.074,
+  "cost_usd": 0.107025,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 153555,
+    "cache_tokens": 104064,
+    "output_tokens": 6205,
+    "n_episodes": 15
+  },
+  "tags": [
+    "coding",
+    "fitting",
+    "analysis",
+    "physics",
+    "scientific-computing",
+    "medium"
+  ]
+}

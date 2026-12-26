@@ -1,0 +1,26 @@
+{
+  "trial_name": "kv-store-grpc__Esyk77s",
+  "task_name": "kv-store-grpc",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 96.645,
+  "cost_usd": 0.005332,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 24358,
+    "cache_tokens": 12672,
+    "output_tokens": 2797,
+    "n_episodes": 7
+  },
+  "tags": [
+    "coding",
+    "file-operations",
+    "system",
+    "software-engineering",
+    "medium"
+  ]
+}

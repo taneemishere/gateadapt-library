@@ -1,0 +1,26 @@
+{
+  "trial_name": "regex-log__P6DbE96",
+  "task_name": "regex-log",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 270.208,
+  "cost_usd": 0.257047,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 357800,
+    "cache_tokens": 299184,
+    "output_tokens": 17653,
+    "n_episodes": 19
+  },
+  "tags": [
+    "regex",
+    "string-parsing",
+    "log-analysis",
+    "data-processing",
+    "medium"
+  ]
+}

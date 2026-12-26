@@ -1,0 +1,27 @@
+{
+  "trial_name": "large-scale-text-editing__fRDEzjR",
+  "task_name": "large-scale-text-editing",
+  "model_name": "openai/nvidia/nemotron-3.5-lightning-30b-a3b",
+  "duration_sec": 480.002,
+  "cost_usd": 0.00629,
+  "verifier_result": {
+    "rewards": {
+      "reward": 0.0
+    }
+  },
+  "exception_type": "AgentTimeoutError",
+  "usage": {
+    "input_tokens": 16283,
+    "cache_tokens": 6336,
+    "output_tokens": 6412,
+    "n_episodes": 7
+  },
+  "tags": [
+    "text-editing",
+    "large-scale-text-manipulation",
+    "vim",
+    "vim-macros",
+    "file-operations",
+    "medium"
+  ]
+}

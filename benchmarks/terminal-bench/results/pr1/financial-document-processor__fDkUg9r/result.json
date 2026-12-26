@@ -1,0 +1,27 @@
+{
+  "trial_name": "financial-document-processor__fDkUg9r",
+  "task_name": "financial-document-processor",
+  "model_name": "openai/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "duration_sec": 295.21,
+  "cost_usd": 0.084025,
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "exception_type": null,
+  "usage": {
+    "input_tokens": 94393,
+    "cache_tokens": 52032,
+    "output_tokens": 11412,
+    "n_episodes": 10
+  },
+  "tags": [
+    "ocr",
+    "image-processing",
+    "financial",
+    "file-operations",
+    "data-processing",
+    "medium"
+  ]
+}
