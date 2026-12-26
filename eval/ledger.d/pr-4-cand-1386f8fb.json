@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "mutation_id": "cand",
+  "family": "cand",
+  "wealth": 0.1,
+  "events": [
+    {
+      "event": "look_spend",
+      "family": "cand",
+      "alpha": 0.05
+    },
+    {
+      "event": "look_refund",
+      "family": "cand",
+      "alpha": 0.05
+    },
+    {
+      "event": "verdict",
+      "artifact": {
+        "id": "cand",
+        "kind": "prompt_patch",
+        "patch": {
+          "__gateadapt_compare__": true
+        },
+        "scope": "all",
+        "family": "",
+        "payload": {},
+        "partner": null,
+        "serializable": true
+      },
+      "verdict": "commit",
+      "detail": {
+        "region_n": 12,
+        "dev_n": 12,
+        "diff": 1.0,
+        "diff_se": 0.0,
+        "p": 0.00048828125,
+        "ci": [
+          0.9999999925494194,
+          1.0
+        ],
+        "ci_level": 0.95,
+        "wins": 12,
+        "losses": 0,
+        "base_mean": 0.0,
+        "alpha": 0.05,
+        "looks": [
+          {
+            "look": 1,
+            "alpha": 0.05,
+            "where": "dev"
+          }
+        ],
+        "trials": {
+          "tasks": 12,
+          "min_trials": 3,
+          "max_trials": 3,
+          "total_trials": 36,
+          "k": 3,
+          "pass_at_k": {
+            "k": 3,
+            "base": 0.0,
+            "cand": 1.0,
+            "eligible_tasks": 12
+          },
+          "pass_power_k": {
+            "k": 3,
+            "base": 0.0,
+            "cand": 1.0,
+            "eligible_tasks": 12
+          }
+        },
+        "flipped": {
+          "wins": [
+            "t0",
+            "t1",
+            "t10",
+            "t11",
+            "t2",
+            "t3",
+            "t4",
+            "t5",
+            "t6",
+            "t7"
+          ]
+        },
+        "ci95": [
+          0.9999999925494194,
+          1.0
+        ],
+        "transfer_probe": "skipped (no probe deck)",
+        "state_after": "committed"
+      },
+      "declared_scope": "all",
+      "episodes": 72,
+      "policy": {
+        "mode": "superiority",
+        "margin": 0.02,
+        "guardrails": null
+      }
+    }
+  ],
+  "pr_number": 4,
+  "fragment_key": "pr-4:cand"
+}
