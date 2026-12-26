@@ -819,6 +819,30 @@ def inferiority_p(measure: PairedResult, margin: float) -> float:
     return _eb_p(measure.diff_se, measure.n, -margin - measure.diff)
 
 
+def _step_int_ulp(n: int) -> int:
+    """Advance positive integer `n` by at least 1 and at least 1 float64 ULP so
+    float comparisons remain strictly monotone even when `n > 2**53`."""
+    nxt = math.nextafter(float(n), math.inf)
+    return max(n + 1, int(math.ceil(nxt))) if math.isfinite(nxt) else n + 1
+
+
+def _binary_zero_diff_min_n(margin: float, delta: float) -> int:
+    """Smallest integer N >= 1 with (1 - margin)^N < delta, computed in log
+    space via log1p(-margin) so near-zero margins (where 1.0 - margin == 1.0)
+    never stall."""
+    log_q = math.log1p(-margin)
+    log_d = math.log(delta)
+    raw = log_d / log_q
+    if not math.isfinite(raw):
+        return 1
+    n = max(1, int(math.floor(raw)) + 1)
+    for _ in range(8):
+        if n * log_q < log_d:
+            break
+        n = _step_int_ulp(n)
+    return n
+
+
 def non_inferiority_feasibility(
     n: int,
     margin: float,
@@ -846,9 +870,7 @@ def non_inferiority_feasibility(
     delta = alpha / 2.0
     if binary:
         min_margin = 1.0 - (delta ** (1.0 / n)) if n >= 1 else 1.0
-        min_n = max(1, int(math.floor(math.log(delta) / math.log1p(-margin))) + 1)
-        while (1.0 - margin) ** min_n >= delta:
-            min_n += 1
+        min_n = _binary_zero_diff_min_n(margin, delta)
         return {
             "method": method,
             "n": n,
@@ -860,9 +882,12 @@ def non_inferiority_feasibility(
         }
     u = math.log(2.0 / delta)
     min_margin = (14.0 / 3.0) * u / (n - 1) if n > 1 else 2.0
-    min_n = max(2, int(math.floor((14.0 / 3.0) * u / margin)) + 2)
-    while _eb_half_width(0.0, min_n, delta) >= margin:
-        min_n += 1
+    raw_eb = (14.0 / 3.0) * u / margin
+    min_n = max(2, int(math.floor(raw_eb)) + 2) if math.isfinite(raw_eb) else 2
+    for _ in range(8):
+        if _eb_half_width(0.0, min_n, delta) < margin:
+            break
+        min_n = _step_int_ulp(min_n)
     return {
         "method": method,
         "n": n,
@@ -887,10 +912,8 @@ def non_inferiority_needed(
     if measure.n > 0 and non_inferiority_p(measure, margin) < alpha / 2:
         return 0
     if measure.binary and measure.wins == 0 and measure.losses == 0:
-        # Exact zero-loss threshold: (1 - margin)^N < alpha / 2
-        total = max(1, int(math.floor(math.log(alpha / 2) / math.log1p(-margin))) + 1)
-        while (1.0 - margin) ** total >= alpha / 2:
-            total += 1
+        # Exact zero-loss threshold in log space: N * log1p(-margin) < log(alpha / 2)
+        total = _binary_zero_diff_min_n(margin, alpha / 2)
         return max(total - measure.n, 1)
     # Observed margin headroom: if diff is positive, headroom > margin; if diff
     # is already below -margin, estimate for a zero-diff panel at `margin`.

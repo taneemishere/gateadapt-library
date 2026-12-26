@@ -275,6 +275,88 @@ def test_promptfoo_repeat_json_and_jsonl_group_by_task_not_testidx(tmp_path: Pat
         load_eval_run(mat)
 
 
+def test_promptfoo_distinct_options_not_merged_and_ambiguous_repeat_refused(tmp_path: Path):
+    # Two tests per question differing ONLY in testCase.options.prefix (10ms vs 600ms).
+    # Merging them would average latency to 305ms and falsely pass a 400ms p95 cap.
+    def make_rows(*, repeats: int = 1):
+        rows = []
+        idx = 0
+        for q in range(8):
+            for prefix, lat in (("Brief: ", 10.0), ("Detailed: ", 600.0)):
+                for _ in range(repeats):
+                    rows.append(
+                        {
+                            "testIdx": idx,
+                            "promptIdx": 0,
+                            "provider": {"id": "openai:gpt-4o-mini"},
+                            "vars": {"question": f"q{q}"},
+                            "testCase": {
+                                "vars": {"question": f"q{q}"},
+                                "options": {"prefix": prefix},
+                            },
+                            "score": 1.0,
+                            "success": True,
+                            "latencyMs": lat,
+                        }
+                    )
+                    idx += 1
+        return rows
+
+    base_p = tmp_path / "opt_base.json"
+    cand_p = tmp_path / "opt_cand.json"
+    base_p.write_text(json.dumps({"evalId": "b", "results": {"results": make_rows()}}), encoding="utf-8")
+    cand_p.write_text(json.dumps({"evalId": "c", "results": {"results": make_rows()}}), encoding="utf-8")
+
+    loaded = load_eval_run(cand_p)
+    assert len(loaded) == 16
+    assert all(not s.trials for s in loaded.values())
+
+    dec = compare_runs(base_p, cand_p, guardrails=Guardrails(max_p95_latency_ms=400.0))
+    assert dec.verdict == Verdict.REJECT
+    assert dec.detail["region_n"] == 16
+
+    # Same distinct options with --repeat 3 -> 16 tasks x 3 trials (never 8 tasks x 6 trials)
+    rep_p = tmp_path / "opt_rep.json"
+    rep_p.write_text(
+        json.dumps(
+            {
+                "evalId": "r",
+                "config": {"evaluateOptions": {"repeat": 3}},
+                "results": {"results": make_rows(repeats=3)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_rep = load_eval_run(rep_p)
+    assert len(loaded_rep) == 16
+    assert all(len(s.trials) == 3 for s in loaded_rep.values())
+
+    # Explicitly repeat=1 must not merge even identical testCase rows across distinct testIdx
+    dup_no_rep = tmp_path / "explicit_rep1.json"
+    dup_rows = [
+        {"testIdx": 0, "promptIdx": 0, "vars": {"q": "same"}, "testCase": {"vars": {"q": "same"}}, "score": 1.0},
+        {"testIdx": 1, "promptIdx": 0, "vars": {"q": "same"}, "testCase": {"vars": {"q": "same"}}, "score": 0.0},
+    ]
+    dup_no_rep.write_text(
+        json.dumps({"evalId": "e1", "runtimeOptions": {"repeat": 1}, "results": {"results": dup_rows}}),
+        encoding="utf-8",
+    )
+    assert set(load_eval_run(dup_no_rep)) == {"test-0", "test-1"}
+
+    # Ambiguous repeat export (6 identical rows for repeat=3, no metadata.id) fails closed
+    ambig = tmp_path / "ambig_rep.json"
+    ambig_rows = [
+        {"testIdx": i, "promptIdx": 0, "vars": {"q": "same"}, "testCase": {"vars": {"q": "same"}}, "score": 1.0}
+        for i in range(6)
+    ]
+    ambig.write_text(
+        json.dumps({"evalId": "ea", "runtimeOptions": {"repeat": 3}, "results": {"results": ambig_rows}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="ambiguous repeated promptfoo test case"):
+        load_eval_run(ambig)
+
+
 def test_promptfoo_repeat_empty_testcase_falls_back_to_stride(tmp_path: Path):
     rows = [{"testIdx": i, "promptIdx": 0, "score": 1.0 if i % 3 == 0 else 0.0} for i in range(6)]
     p = tmp_path / "bare_repeat.json"
@@ -398,6 +480,29 @@ def test_ni_feasibility_math_and_abstain_reporting(tmp_path: Path, capsys):
     assert "683" in md
 
 
+    # Near-zero margin (where 1.0 - margin == 1.0 in float64) must terminate immediately
+    f_tiny_bin = non_inferiority_feasibility(8, 1e-17, binary=True, alpha=0.05)
+    assert f_tiny_bin["zero_diff_feasible"] is False
+    assert f_tiny_bin["min_n_for_margin"] > 10**17
+
+    f_tiny_eb = non_inferiority_feasibility(8, 1e-17, binary=False, alpha=0.05)
+    assert f_tiny_eb["zero_diff_feasible"] is False
+    assert f_tiny_eb["min_n_for_margin"] > 10**17
+
+    # Exact equality boundary: (1 - 0.5)^2 == 0.25 == alpha / 2 (not <), so min_n must be 3
+    f_eq = non_inferiority_feasibility(2, 0.5, binary=True, alpha=0.5)
+    assert f_eq["min_n_for_margin"] == 3
+    assert f_eq["zero_diff_feasible"] is False
+
+    # End-to-end tied binary comparison at margin 1e-17 returns ABSTAIN promptly (no hang)
+    tiny_base = {f"t{i}": 1.0 for i in range(8)}
+    tiny_cand = {f"t{i}": 1.0 for i in range(8)}
+    dec_tiny = compare_runs(tiny_base, tiny_cand, mode="non_inferior", margin=1e-17)
+    assert dec_tiny.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert dec_tiny.detail["needed"]["need"] > 10**17
+    assert dec_tiny.detail["ni_feasibility"]["min_n_for_margin"] > 10**17
+
+
 # ---------------------------------------------------------------------------
 # 5. GitHub Action pass-k input forwarding
 # ---------------------------------------------------------------------------
@@ -437,7 +542,13 @@ def test_github_action_pass_k_input(tmp_path: Path):
         GA_CANDIDATE=str(cand),
         GA_PASS_K="2",
     )
-    proc = subprocess.run([sys.executable, "-c", py_code], env=env, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", py_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     assert proc.returncode == 0, proc.stderr
     summary_md = gh_sum.read_text(encoding="utf-8")
     assert "pass@2" in summary_md

@@ -661,7 +661,12 @@ def _promptfoo_case_fingerprint(
     row: Mapping[str, Any], tc: Mapping[str, Any], tc_meta: Mapping[str, Any]
 ) -> str | None:
     """Canonical test-case identity across promptfoo --repeat iterations when
-    no explicit metadata.id / testCase.id was provided."""
+    no explicit metadata.id / testCase.id was provided.
+
+    Includes all stable testCase fields (including options such as prefix/suffix/
+    transform/threshold, excluding repeat bookkeeping) so distinct configured
+    tests are never merged.
+    """
     desc = tc.get("description") if tc.get("description") not in (None, "") else row.get("description")
     raw_vars = row.get("vars") if isinstance(row.get("vars"), Mapping) else tc.get("vars")
     vars_clean = (
@@ -671,13 +676,29 @@ def _promptfoo_case_fingerprint(
     )
     tc_assert = tc.get("assert")
     tc_meta_clean = {k: v for k, v in tc_meta.items() if k != "repeatIndex"}
-    if desc in (None, "") and not vars_clean and not tc_assert and not tc_meta_clean:
+    tc_opts_raw = tc.get("options") if isinstance(tc.get("options"), Mapping) else {}
+    tc_opts_clean = {k: v for k, v in tc_opts_raw.items() if k != "repeat"}
+    tc_extra = {
+        k: v
+        for k, v in tc.items()
+        if k not in ("id", "description", "vars", "assert", "metadata", "options")
+    }
+    if (
+        desc in (None, "")
+        and not vars_clean
+        and not tc_assert
+        and not tc_meta_clean
+        and not tc_opts_clean
+        and not tc_extra
+    ):
         return None
     payload = {
         "description": desc,
         "vars": vars_clean,
         "assert": tc_assert,
         "metadata": tc_meta_clean,
+        "options": tc_opts_clean,
+        "extra": tc_extra,
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
@@ -691,6 +712,7 @@ def _promptfoo_arm_sig(row: Mapping[str, Any]) -> tuple[Any, Any]:
 def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     rows: list[tuple[str, Any]] = []
     global_repeat = 1
+    saw_global_repeat_setting = False
     if path.suffix.lower() in (".jsonl", ".ndjson"):
         for ln, line in enumerate(_read_text(path).splitlines(), 1):
             line = line.strip()
@@ -710,6 +732,7 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             for cand_rep in (rt.get("repeat"), eopts.get("repeat"), copts.get("repeat")):
                 parsed_rep = _positive_int(cand_rep)
                 if parsed_rep is not None:
+                    saw_global_repeat_setting = True
                     global_repeat = max(global_repeat, parsed_rep)
             inner = raw.get("results")
             if isinstance(inner, dict) and isinstance(inner.get("results"), list):
@@ -727,6 +750,8 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     # Detect promptfoo --repeat exports where each repeat gets a distinct
     # testIdx and no explicit metadata.id / testCase.id was configured.
     fp_test_idxs: dict[tuple[tuple[Any, Any], str], set[Any]] = {}
+    fp_row_counts: dict[tuple[tuple[Any, Any], str], int] = {}
+    fp_expected_repeat: dict[tuple[tuple[Any, Any], str], int] = {}
     has_explicit_repeat = global_repeat > 1
     parsed_rows: list[tuple[str, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], str | None, int]] = []
     for where, row in rows:
@@ -752,12 +777,24 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             else _promptfoo_case_fingerprint(row, tc, tc_meta)
         )
         if fp is not None and row.get("testIdx") is not None:
-            fp_test_idxs.setdefault((_promptfoo_arm_sig(row), fp), set()).add(row["testIdx"])
+            key = (_promptfoo_arm_sig(row), fp)
+            fp_test_idxs.setdefault(key, set()).add(row["testIdx"])
+            fp_row_counts[key] = fp_row_counts.get(key, 0) + 1
+            fp_expected_repeat[key] = max(fp_expected_repeat.get(key, 1), row_repeat)
         parsed_rows.append((where, row, tc, tc_meta, fp, row_repeat))
 
-    has_repeat_grouping = has_explicit_repeat or any(
-        len(idxs) > 1 for idxs in fp_test_idxs.values()
+    explicit_no_repeat = saw_global_repeat_setting and not has_explicit_repeat
+    has_repeat_grouping = has_explicit_repeat or (
+        not explicit_no_repeat and any(len(idxs) > 1 for idxs in fp_test_idxs.values())
     )
+    if has_explicit_repeat:
+        for key, count in fp_row_counts.items():
+            exp = fp_expected_repeat[key]
+            if exp > 1 and count > exp:
+                raise InputError(
+                    f"{path}: ambiguous repeated promptfoo test case ({count} rows for repeat={exp}); "
+                    "set a unique testCase.metadata.id on each configured test"
+                )
 
     by_id: dict[str, list[float]] = {}
     arm_by_id: dict[str, tuple[Any, Any]] = {}
