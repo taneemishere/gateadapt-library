@@ -24,6 +24,7 @@ import csv
 import hashlib
 import io
 import json
+import lzma
 import math
 import os
 import re
@@ -490,10 +491,13 @@ def _decompress_zstd(raw: bytes, where: str) -> bytes:
     """Decompress a Zstandard frame using Python 3.14+ stdlib or zstandard/backports."""
     try:
         from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
-
-        return stdlib_zstd.decompress(raw)
     except ImportError:
-        pass
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        try:
+            return stdlib_zstd.decompress(raw)
+        except Exception as e:
+            raise InputError(f"{where}: corrupt Zstandard stream ({e})") from e
     try:
         import zstandard
 
@@ -519,6 +523,26 @@ def _decompress_zstd(raw: bytes, where: str) -> bytes:
     )
 
 
+def _zip_decompress_errors() -> tuple[type[BaseException], ...]:
+    errs: list[type[BaseException]] = [
+        zipfile.BadZipFile,
+        zlib.error,
+        lzma.LZMAError,
+        EOFError,
+        ValueError,
+        OSError,
+    ]
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+
+        zerr = getattr(stdlib_zstd, "ZstdError", None)
+        if isinstance(zerr, type) and issubclass(zerr, BaseException):
+            errs.append(zerr)
+    except ImportError:
+        pass
+    return tuple(errs)
+
+
 def _read_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, path: Path) -> bytes:
     where = f"{path}:{info.filename}"
     try:
@@ -528,7 +552,7 @@ def _read_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, path: Path) -> b
             raise InputError(
                 f"{where}: unsupported ZIP compression method {info.compress_type} ({e})"
             ) from e
-    except (zipfile.BadZipFile, zlib.error, EOFError, ValueError) as e:
+    except _zip_decompress_errors() as e:
         raise InputError(f"{where}: corrupt Inspect .eval entry ({e})") from e
 
     # Python < 3.14 stdlib zipfile raises NotImplementedError on ZIP method 93
@@ -568,16 +592,18 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             # Inspect appends re-logged samples to the zip; last entry per filename wins
             unique = {info.filename: info for info in zf.infolist()}
             if "header.json" in unique:
+                raw_hdr = _read_zip_entry(zf, unique["header.json"], path)
                 try:
-                    raw_hdr = _read_zip_entry(zf, unique["header.json"], path)
                     header = json.loads(raw_hdr.decode("utf-8"))
-                    status = header.get("status")
                 except (ValueError, UnicodeDecodeError) as e:
                     raise InputError(f"{path}: corrupt header.json ({e})") from e
+                if not isinstance(header, Mapping):
+                    raise InputError(f"{path}: corrupt header.json (expected a JSON object)")
+                status = header.get("status")
             for fname, info in sorted(unique.items()):
                 if fname.startswith("samples/") and fname.endswith(".json"):
+                    raw_sample = _read_zip_entry(zf, info, path)
                     try:
-                        raw_sample = _read_zip_entry(zf, info, path)
                         samples.append(json.loads(raw_sample.decode("utf-8")))
                     except (ValueError, UnicodeDecodeError) as e:
                         raise InputError(f"{path}:{fname}: corrupt sample JSON ({e})") from e
@@ -709,10 +735,28 @@ def _promptfoo_arm_sig(row: Mapping[str, Any]) -> tuple[Any, Any]:
     return (row.get("promptIdx"), prov_id)
 
 
+def _promptfoo_row_repeat_index(
+    row: Mapping[str, Any],
+    tc: Mapping[str, Any],
+    tc_meta: Mapping[str, Any],
+    row_meta: Mapping[str, Any],
+) -> Any:
+    for val in (
+        row.get("repeatIndex"),
+        row_meta.get("repeatIndex"),
+        tc_meta.get("repeatIndex"),
+    ):
+        if val is not None:
+            return val
+    for mapping in (row.get("vars"), tc.get("vars")):
+        if isinstance(mapping, Mapping) and mapping.get("__repeatIndex") is not None:
+            return mapping["__repeatIndex"]
+    return None
+
+
 def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     rows: list[tuple[str, Any]] = []
     global_repeat = 1
-    saw_global_repeat_setting = False
     if path.suffix.lower() in (".jsonl", ".ndjson"):
         for ln, line in enumerate(_read_text(path).splitlines(), 1):
             line = line.strip()
@@ -732,7 +776,6 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             for cand_rep in (rt.get("repeat"), eopts.get("repeat"), copts.get("repeat")):
                 parsed_rep = _positive_int(cand_rep)
                 if parsed_rep is not None:
-                    saw_global_repeat_setting = True
                     global_repeat = max(global_repeat, parsed_rep)
             inner = raw.get("results")
             if isinstance(inner, dict) and isinstance(inner.get("results"), list):
@@ -747,13 +790,14 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             raise InputError(f"{path}: not a promptfoo JSON output")
         rows = [(f"{path}[{i}]", r) for i, r in enumerate(items)]
 
-    # Detect promptfoo --repeat exports where each repeat gets a distinct
-    # testIdx and no explicit metadata.id / testCase.id was configured.
-    fp_test_idxs: dict[tuple[tuple[Any, Any], str], set[Any]] = {}
-    fp_row_counts: dict[tuple[tuple[Any, Any], str], int] = {}
-    fp_expected_repeat: dict[tuple[tuple[Any, Any], str], int] = {}
-    has_explicit_repeat = global_repeat > 1
-    parsed_rows: list[tuple[str, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], str | None, int]] = []
+    # Group promptfoo --repeat rows by canonical testCase identity only when
+    # explicit repeat metadata is present; without repeat evidence, distinct
+    # testIdx values remain distinct tasks so identically configured tests are
+    # never silently merged.
+    parsed_rows: list[
+        tuple[str, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], str | None, int, str | None]
+    ] = []
+    seen_repeat_indices: set[str] = set()
     for where, row in rows:
         if not isinstance(row, Mapping):
             raise InputError(f"{where}: expected a JSON object")
@@ -762,12 +806,14 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         tc_opts = tc.get("options") if isinstance(tc.get("options"), Mapping) else {}
         row_meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
         row_repeat = _positive_int(tc_opts.get("repeat")) or global_repeat
-        if (
-            row_repeat > 1
-            or row.get("repeatIndex") is not None
-            or row_meta.get("repeatIndex") is not None
-        ):
-            has_explicit_repeat = True
+        raw_ridx = _promptfoo_row_repeat_index(row, tc, tc_meta, row_meta)
+        ridx_key = (
+            json.dumps(raw_ridx, sort_keys=True, separators=(",", ":"), default=str)
+            if raw_ridx is not None
+            else None
+        )
+        if ridx_key is not None:
+            seen_repeat_indices.add(ridx_key)
         explicit_id = tc_meta.get("id")
         if explicit_id is None or explicit_id == "":
             explicit_id = tc.get("id")
@@ -776,25 +822,50 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             if (explicit_id is not None and explicit_id != "")
             else _promptfoo_case_fingerprint(row, tc, tc_meta)
         )
-        if fp is not None and row.get("testIdx") is not None:
-            key = (_promptfoo_arm_sig(row), fp)
-            fp_test_idxs.setdefault(key, set()).add(row["testIdx"])
-            fp_row_counts[key] = fp_row_counts.get(key, 0) + 1
-            fp_expected_repeat[key] = max(fp_expected_repeat.get(key, 1), row_repeat)
-        parsed_rows.append((where, row, tc, tc_meta, fp, row_repeat))
+        parsed_rows.append((where, row, tc, tc_meta, fp, row_repeat, ridx_key))
 
-    explicit_no_repeat = saw_global_repeat_setting and not has_explicit_repeat
-    has_repeat_grouping = has_explicit_repeat or (
-        not explicit_no_repeat and any(len(idxs) > 1 for idxs in fp_test_idxs.values())
-    )
-    if has_explicit_repeat:
-        for key, count in fp_row_counts.items():
-            exp = fp_expected_repeat[key]
-            if exp > 1 and count > exp:
-                raise InputError(
-                    f"{path}: ambiguous repeated promptfoo test case ({count} rows for repeat={exp}); "
-                    "set a unique testCase.metadata.id on each configured test"
-                )
+    has_multi_repeat_index = len(seen_repeat_indices) > 1
+    fp_has_repeat: dict[tuple[tuple[Any, Any], str], bool] = {}
+    fp_has_non_repeat: dict[tuple[tuple[Any, Any], str], bool] = {}
+    fp_row_counts: dict[tuple[tuple[Any, Any], str], int] = {}
+    fp_expected_repeat: dict[tuple[tuple[Any, Any], str], int] = {}
+    fp_repeat_indices: dict[tuple[tuple[Any, Any], str], list[str]] = {}
+    for _, row, _, _, fp, row_repeat, ridx_key in parsed_rows:
+        if fp is None:
+            continue
+        key = (_promptfoo_arm_sig(row), fp)
+        row_has_repeat = (row_repeat > 1) or (has_multi_repeat_index and ridx_key is not None)
+        if row_has_repeat:
+            fp_has_repeat[key] = True
+        else:
+            fp_has_non_repeat[key] = True
+        fp_row_counts[key] = fp_row_counts.get(key, 0) + 1
+        fp_expected_repeat[key] = max(fp_expected_repeat.get(key, 1), row_repeat)
+        if ridx_key is not None:
+            fp_repeat_indices.setdefault(key, []).append(ridx_key)
+
+    for key, is_rep in fp_has_repeat.items():
+        if not is_rep:
+            continue
+        if fp_has_non_repeat.get(key):
+            raise InputError(
+                f"{path}: ambiguous repeated promptfoo test case (mixed repeat metadata); "
+                "set a unique testCase.metadata.id on each configured test"
+            )
+        exp = fp_expected_repeat[key]
+        count = fp_row_counts[key]
+        if exp > 1 and count > exp:
+            raise InputError(
+                f"{path}: ambiguous repeated promptfoo test case ({count} rows for repeat={exp}); "
+                "set a unique testCase.metadata.id on each configured test"
+            )
+        ridxs = fp_repeat_indices.get(key, [])
+        if len(ridxs) != len(set(ridxs)):
+            raise InputError(
+                f"{path}: ambiguous repeated promptfoo test case "
+                "(duplicate repeatIndex across identical test cases); "
+                "set a unique testCase.metadata.id on each configured test"
+            )
 
     by_id: dict[str, list[float]] = {}
     arm_by_id: dict[str, tuple[Any, Any]] = {}
@@ -802,15 +873,16 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     costs_by_id: dict[str, list[float]] = {}
     lats_by_id: dict[str, list[float]] = {}
     viols_by_id: dict[str, list[str]] = {}
-    for where, row, tc, tc_meta, fp, row_repeat in parsed_rows:
-        # Prefer explicit stable user IDs; when promptfoo repeats a test across
-        # distinct testIdx rows without metadata.id, group repeats by canonical
-        # testCase identity instead of silently inflating task count n.
+    for where, row, tc, tc_meta, fp, row_repeat, ridx_key in parsed_rows:
+        # Prefer explicit stable user IDs; when repeat metadata is present and
+        # metadata.id was omitted, group repeats by canonical testCase identity
+        # instead of silently inflating task count n.
+        row_has_repeat = (row_repeat > 1) or (has_multi_repeat_index and ridx_key is not None)
         tid: Any = tc_meta.get("id")
         if tid is None or tid == "":
             tid = tc.get("id")
         if tid is None or tid == "":
-            if has_repeat_grouping and fp is not None:
+            if row_has_repeat and fp is not None:
                 h = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:10]
                 desc = (
                     tc.get("description")
@@ -821,8 +893,7 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             elif row.get("testIdx") is not None:
                 raw_idx = row["testIdx"]
                 if (
-                    has_repeat_grouping
-                    and row_repeat > 1
+                    row_repeat > 1
                     and isinstance(raw_idx, int)
                     and not isinstance(raw_idx, bool)
                 ):

@@ -28,7 +28,7 @@ from .ledger import fragment_key, merge_fragments, write_fragment
 from .models import LifecycleState, Mutation, Verdict
 from .replay import format_replay, replay
 from .report import format_json, format_junit, format_markdown
-from .stats import tasks_needed
+from .stats import MIN_NI_MARGIN, tasks_needed
 from .surface import code_fingerprint
 
 EXIT_PASS, EXIT_REJECT, EXIT_INPUT, EXIT_ABSTAIN, EXIT_AGENT = 0, 1, 2, 3, 4
@@ -716,7 +716,7 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
         "--margin",
         type=float,
         default=0.02,
-        help="non-inferiority margin in (0, 1) (default 0.02)",
+        help=f"non-inferiority margin in [{MIN_NI_MARGIN:g}, 1) (default 0.02)",
     )
     p.add_argument("--max-cost", type=float, metavar="USD", help="ceiling on candidate mean cost per task")
     p.add_argument(

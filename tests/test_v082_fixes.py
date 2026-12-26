@@ -16,12 +16,13 @@ import struct
 import subprocess
 import sys
 import textwrap
+import types
+import zipfile
 import zlib
 from pathlib import Path
 
 import pytest
 import yaml
-import zstandard
 
 from gateadapt import (
     Guardrails,
@@ -35,17 +36,43 @@ from gateadapt import (
 )
 from gateadapt.cli import main
 from gateadapt.errors import InputError
-from gateadapt.stats import eval_pair_trials
+from gateadapt.stats import eval_pair, eval_pair_trials
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _write_raw_zip(path: Path, entries: list[tuple[str, bytes, int, int | None]]) -> Path:
+def _compress_zstd(raw: bytes, *, streaming: bool = False) -> bytes:
+    """Compress bytes with Python 3.14+ stdlib compression.zstd or zstandard."""
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        if streaming:
+            cctx = stdlib_zstd.ZstdCompressor()
+            return cctx.compress(raw) + cctx.flush()
+        return stdlib_zstd.compress(raw)
+    import zstandard
+
+    cctx = zstandard.ZstdCompressor()
+    if streaming:
+        # Streaming frame with no content size header (exercises stream_reader)
+        buf = io.BytesIO()
+        with cctx.stream_writer(buf, closefd=False) as w:
+            w.write(raw)
+        return buf.getvalue()
+    return cctx.compress(raw)
+
+
+def _write_raw_zip(
+    path: Path, entries: list[tuple[str, bytes, int, int | None]], *, raw_payload: bool = False
+) -> Path:
     """Write a minimal valid ZIP archive with explicit compression method per entry.
 
     Each entry is ``(filename, raw_uncompressed_bytes, compress_method, override_crc)``.
     Method 93 compresses with Zstandard (streaming frame without content size when
-    filename ends with ``_stream.json``, single-shot frame otherwise).
+    filename ends with ``_stream.json``, single-shot frame otherwise) unless
+    ``raw_payload=True`` (used to inject corrupt method-93 bytes).
     """
     local_parts: list[bytes] = []
     central_parts: list[bytes] = []
@@ -53,21 +80,15 @@ def _write_raw_zip(path: Path, entries: list[tuple[str, bytes, int, int | None]]
     for fname, raw, method, override_crc in entries:
         name_b = fname.encode("utf-8")
         crc = (zlib.crc32(raw) & 0xFFFFFFFF) if override_crc is None else override_crc
-        if method == 0:
+        if raw_payload:
+            comp = raw
+        elif method == 0:
             comp = raw
         elif method == 8:
             co = zlib.compressobj(6, zlib.DEFLATED, -zlib.MAX_WBITS)
             comp = co.compress(raw) + co.flush()
         elif method == 93:
-            cctx = zstandard.ZstdCompressor()
-            if fname.endswith("_stream.json"):
-                # Streaming frame with no content size header (exercises stream_reader)
-                buf = io.BytesIO()
-                with cctx.stream_writer(buf, closefd=False) as w:
-                    w.write(raw)
-                comp = buf.getvalue()
-            else:
-                comp = cctx.compress(raw)
+            comp = _compress_zstd(raw, streaming=fname.endswith("_stream.json"))
         else:
             comp = raw
 
@@ -169,27 +190,91 @@ def test_inspect_zstandard_eval_archive_single_and_streaming(tmp_path: Path, cap
     assert "pass@3 1.000 vs 0.000" in out
 
 
-def test_inspect_bad_compression_and_corrupt_zstd_exit_2(tmp_path: Path, capsys):
+def test_inspect_bad_compression_and_corrupt_zstd_exit_2(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+):
     # Unsupported ZIP compression method 99 -> InputError (exit 2), never raw NotImplementedError
     bad_method = _write_raw_zip(
         tmp_path / "bad_method.eval",
         [("header.json", b'{"status":"success"}', 99, None)],
     )
-    with pytest.raises(InputError, match="unsupported ZIP compression method 99"):
+    with pytest.raises(InputError, match="unsupported ZIP compression method 99") as exc_info:
         load_eval_run(bad_method, fmt="inspect")
+    assert "corrupt header.json" not in str(exc_info.value)
 
     rc = main(["compare", str(bad_method), str(bad_method), "--format", "inspect"])
     err = capsys.readouterr().err
     assert rc == 2
     assert "unsupported ZIP compression" in err
+    assert "corrupt header.json" not in err
 
     # Corrupt CRC on method 93 -> InputError (exit 2)
     bad_crc = _write_raw_zip(
         tmp_path / "bad_crc.eval",
         [("header.json", b'{"status":"success"}', 93, 0xDEADBEEF)],
     )
-    with pytest.raises(InputError, match="CRC-32 mismatch"):
+    with pytest.raises(InputError, match="CRC-32 mismatch|Bad CRC"):
         load_eval_run(bad_crc, fmt="inspect")
+
+    # Corrupt method-93 Zstandard payload -> InputError (exit 2), never exit 1
+    bad_zstd = _write_raw_zip(
+        tmp_path / "bad_zstd.eval",
+        [("header.json", b"not-a-valid-zstd-frame", 93, None)],
+        raw_payload=True,
+    )
+    rc_bad = main(["compare", str(bad_zstd), str(bad_zstd), "--format", "inspect"])
+    err_bad = capsys.readouterr().err
+    assert rc_bad == 2
+    assert "corrupt" in err_bad.lower()
+
+    # Simulated Python 3.14 compression.zstd.ZstdError from zipfile.read() -> InputError (exit 2)
+    class FakeZstdError(Exception):
+        pass
+
+    fake_pkg = types.ModuleType("compression")
+    fake_zstd = types.ModuleType("compression.zstd")
+    fake_zstd.ZstdError = FakeZstdError  # type: ignore[attr-defined]
+
+    def _boom(_raw: bytes) -> bytes:
+        raise FakeZstdError("corrupt frame")
+
+    fake_zstd.decompress = _boom  # type: ignore[attr-defined]
+    fake_pkg.zstd = fake_zstd  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "compression", fake_pkg)
+    monkeypatch.setitem(sys.modules, "compression.zstd", fake_zstd)
+
+    def _fake_read(self, info, pwd=None):
+        raise FakeZstdError("native 3.14 zstd decode failed")
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", _fake_read)
+    rc_314 = main(["compare", str(bad_zstd), str(bad_zstd), "--format", "inspect"])
+    err_314 = capsys.readouterr().err
+    assert rc_314 == 2
+    assert "native 3.14 zstd decode failed" in err_314
+    assert "corrupt header.json" not in err_314
+
+    # Simulated missing zstandard on Python < 3.14 -> exit 2, points to --log-format json,
+    # and does NOT mislead with a "corrupt header.json" prefix
+    monkeypatch.undo()
+    valid_zstd = _write_raw_zip(
+        tmp_path / "valid_zstd.eval",
+        [("header.json", b'{"status":"success"}', 93, None)],
+    )
+    monkeypatch.setitem(sys.modules, "compression", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "compression.zstd", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "zstandard", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "backports.zstd", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "pyzstd", None)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        zipfile.ZipFile,
+        "read",
+        lambda self, info, pwd=None: (_ for _ in ()).throw(NotImplementedError("method 93")),
+    )
+    rc_miss = main(["compare", str(valid_zstd), str(valid_zstd), "--format", "inspect"])
+    err_miss = capsys.readouterr().err
+    assert rc_miss == 2
+    assert "--log-format json" in err_miss
+    assert "corrupt header.json" not in err_miss
 
 
 # ---------------------------------------------------------------------------
@@ -254,15 +339,35 @@ def test_promptfoo_repeat_json_and_jsonl_group_by_task_not_testidx(tmp_path: Pat
     assert d.detail["trials"]["pass_at_k"]["cand"] == pytest.approx(1.0)
     assert d.detail["trials"]["pass_at_k"]["base"] == pytest.approx(0.0)
 
-    # JSONL without top-level config also detects duplicate testCase fingerprints across testIdx
+    # JSONL WITH repeat evidence (repeatIndex or testCase.options.repeat) groups repeats cleanly
     base_jl = tmp_path / "base.jsonl"
     cand_jl = tmp_path / "cand.jsonl"
-    base_jl.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
-    cand_jl.write_text("\n".join(json.dumps(r) for r in cand_rows) + "\n", encoding="utf-8")
+    base_rows_ridx = [{**r, "repeatIndex": idx % 3} for idx, r in enumerate(base_rows)]
+    cand_rows_ridx = [{**r, "repeatIndex": idx % 3} for idx, r in enumerate(cand_rows)]
+    base_jl.write_text("\n".join(json.dumps(r) for r in base_rows_ridx) + "\n", encoding="utf-8")
+    cand_jl.write_text("\n".join(json.dumps(r) for r in cand_rows_ridx) + "\n", encoding="utf-8")
     d_jl = compare_runs(base_jl, cand_jl, fmt="promptfoo")
     assert d_jl.verdict == Verdict.COMMIT
     assert d_jl.detail["region_n"] == 10
     assert d_jl.detail["trials"]["total_trials"] == 30
+
+    # JSONL with explicit metadata.id groups repeats even without repeatIndex / options.repeat
+    base_rows_id = [
+        {**r, "testCase": {**r["testCase"], "metadata": {"id": r["testCase"]["description"]}}}
+        for r in base_rows
+    ]
+    cand_rows_id = [
+        {**r, "testCase": {**r["testCase"], "metadata": {"id": r["testCase"]["description"]}}}
+        for r in cand_rows
+    ]
+    base_jl_id = tmp_path / "base_id.jsonl"
+    cand_jl_id = tmp_path / "cand_id.jsonl"
+    base_jl_id.write_text("\n".join(json.dumps(r) for r in base_rows_id) + "\n", encoding="utf-8")
+    cand_jl_id.write_text("\n".join(json.dumps(r) for r in cand_rows_id) + "\n", encoding="utf-8")
+    d_jl_id = compare_runs(base_jl_id, cand_jl_id, fmt="promptfoo")
+    assert d_jl_id.verdict == Verdict.COMMIT
+    assert d_jl_id.detail["region_n"] == 10
+    assert d_jl_id.detail["trials"]["total_trials"] == 30
 
     # Matrix file with two prompts under --repeat still refused cleanly
     matrix_rows = base_rows[:6] + [{**r, "promptIdx": 1} for r in base_rows[:6]]
@@ -355,6 +460,116 @@ def test_promptfoo_distinct_options_not_merged_and_ambiguous_repeat_refused(tmp_
     )
     with pytest.raises(InputError, match="ambiguous repeated promptfoo test case"):
         load_eval_run(ambig)
+
+
+def test_promptfoo_identical_tests_json_and_jsonl_never_merge_without_repeat_evidence(tmp_path: Path):
+    # Repro: two identically configured tests per question (10ms vs 600ms, 400ms p95 cap).
+    # Without repeat metadata, BOTH JSON and JSONL must preserve distinct testIdx as distinct tasks.
+    identical_pair = [
+        {"testIdx": 0, "promptIdx": 0, "vars": {"q": "same"}, "testCase": {"vars": {"q": "same"}}, "score": 1.0, "latencyMs": 10.0},
+        {"testIdx": 1, "promptIdx": 0, "vars": {"q": "same"}, "testCase": {"vars": {"q": "same"}}, "score": 1.0, "latencyMs": 600.0},
+    ]
+    p_json = tmp_path / "ident.json"
+    p_jsonl = tmp_path / "ident.jsonl"
+    p_json.write_text(json.dumps({"evalId": "e0", "results": {"results": identical_pair}}), encoding="utf-8")
+    p_jsonl.write_text("\n".join(json.dumps(r) for r in identical_pair) + "\n", encoding="utf-8")
+    assert set(load_eval_run(p_json)) == {"test-0", "test-1"}
+    assert set(load_eval_run(p_jsonl, fmt="promptfoo")) == {"test-0", "test-1"}
+
+    # Constant repeatIndex=0 across a non-repeated JSONL also keeps distinct testIdx separate
+    p_r0 = tmp_path / "ident_r0.jsonl"
+    p_r0.write_text(
+        "\n".join(json.dumps({**r, "repeatIndex": 0}) for r in identical_pair) + "\n",
+        encoding="utf-8",
+    )
+    assert set(load_eval_run(p_r0, fmt="promptfoo")) == {"test-0", "test-1"}
+
+    # 8 questions x 2 identical tests (10ms vs 600ms), base=0 -> cand=1, 400ms p95 cap:
+    # must REJECT (n=16, p95=600ms) for BOTH JSON and JSONL — never merge into n=8 at 305ms!
+    def make_latency_rows(score: float):
+        rows = []
+        idx = 0
+        for q in range(8):
+            for lat in (10.0, 600.0):
+                rows.append(
+                    {
+                        "testIdx": idx,
+                        "promptIdx": 0,
+                        "provider": {"id": "openai:gpt-4o-mini"},
+                        "vars": {"question": f"q{q}"},
+                        "testCase": {"vars": {"question": f"q{q}"}},
+                        "score": score,
+                        "success": bool(score),
+                        "latencyMs": lat,
+                    }
+                )
+                idx += 1
+        return rows
+
+    for ext in ("json", "jsonl"):
+        b_path = tmp_path / f"lat_base.{ext}"
+        c_path = tmp_path / f"lat_cand.{ext}"
+        b_rows = make_latency_rows(0.0)
+        c_rows = make_latency_rows(1.0)
+        if ext == "json":
+            b_path.write_text(json.dumps({"evalId": "lb", "results": {"results": b_rows}}), encoding="utf-8")
+            c_path.write_text(json.dumps({"evalId": "lc", "results": {"results": c_rows}}), encoding="utf-8")
+        else:
+            b_path.write_text("\n".join(json.dumps(r) for r in b_rows) + "\n", encoding="utf-8")
+            c_path.write_text("\n".join(json.dumps(r) for r in c_rows) + "\n", encoding="utf-8")
+        dec = compare_runs(
+            b_path,
+            c_path,
+            fmt="promptfoo",
+            guardrails=Guardrails(max_p95_latency_ms=400.0),
+        )
+        assert dec.verdict == Verdict.REJECT
+        assert dec.detail["region_n"] == 16
+        assert dec.detail["guardrails"]["metrics"]["p95_latency_ms"]["cand_p95"] == pytest.approx(600.0)
+
+    # With --repeat 3 and two identical configured tests (no metadata.id):
+    # JSON (evaluateOptions.repeat=3), JSONL (options.repeat=3), and JSONL (repeatIndex=0,1,2)
+    # must ALL reject as ambiguous rather than silently merging into 1 task with 6 trials.
+    rep6_opts = [
+        {
+            "testIdx": i,
+            "promptIdx": 0,
+            "vars": {"q": "same"},
+            "testCase": {"vars": {"q": "same"}, "options": {"repeat": 3}},
+            "score": 1.0,
+        }
+        for i in range(6)
+    ]
+    ambig_jl_opts = tmp_path / "ambig_opts.jsonl"
+    ambig_jl_opts.write_text("\n".join(json.dumps(r) for r in rep6_opts) + "\n", encoding="utf-8")
+    with pytest.raises(InputError, match="ambiguous repeated promptfoo test case"):
+        load_eval_run(ambig_jl_opts, fmt="promptfoo")
+
+    rep6_ridx = [
+        {
+            "testIdx": i,
+            "promptIdx": 0,
+            "repeatIndex": i % 3,
+            "vars": {"q": "same"},
+            "testCase": {"vars": {"q": "same"}},
+            "score": 1.0,
+        }
+        for i in range(6)
+    ]
+    ambig_jl_ridx = tmp_path / "ambig_ridx.jsonl"
+    ambig_jl_ridx.write_text("\n".join(json.dumps(r) for r in rep6_ridx) + "\n", encoding="utf-8")
+    with pytest.raises(InputError, match="ambiguous repeated promptfoo test case"):
+        load_eval_run(ambig_jl_ridx, fmt="promptfoo")
+
+    # Bare JSONL (no repeat metadata at all) with 6 identical rows keeps 6 distinct tasks
+    # (never merges silently into 1 task with 6 trials)
+    rep6_bare = [
+        {"testIdx": i, "promptIdx": 0, "vars": {"q": "same"}, "testCase": {"vars": {"q": "same"}}, "score": 1.0}
+        for i in range(6)
+    ]
+    bare_jl = tmp_path / "bare6.jsonl"
+    bare_jl.write_text("\n".join(json.dumps(r) for r in rep6_bare) + "\n", encoding="utf-8")
+    assert len(load_eval_run(bare_jl, fmt="promptfoo")) == 6
 
 
 def test_promptfoo_repeat_empty_testcase_falls_back_to_stride(tmp_path: Path):
@@ -489,18 +704,41 @@ def test_ni_feasibility_math_and_abstain_reporting(tmp_path: Path, capsys):
     assert f_tiny_eb["zero_diff_feasible"] is False
     assert f_tiny_eb["min_n_for_margin"] > 10**17
 
+    # Extreme subnormal margins (1e-310) never report bogus min_n=1/2 or raise OverflowError
+    f_sub_bin = non_inferiority_feasibility(8, 1e-310, binary=True, alpha=0.05)
+    assert f_sub_bin["zero_diff_feasible"] is False
+    assert f_sub_bin["min_n_for_margin"] is None
+
+    f_sub_eb = non_inferiority_feasibility(8, 1e-310, binary=False, alpha=0.05)
+    assert f_sub_eb["zero_diff_feasible"] is False
+    assert f_sub_eb["min_n_for_margin"] is None
+
+    m_bin_8 = eval_pair(list(range(8)), lambda _: (1.0, 1.0))
+    m_2tr_8 = eval_pair_trials(list(range(8)), lambda _: ([1.0, 0.0], [1.0, 0.0]))
+    assert non_inferiority_needed(m_bin_8, 1e-310, alpha=0.05) == 0
+    assert non_inferiority_needed(m_2tr_8, 1e-310, alpha=0.05) == 0
+    assert non_inferiority_needed(m_bin_8, 1e-17, alpha=0.05) > 10**17
+
     # Exact equality boundary: (1 - 0.5)^2 == 0.25 == alpha / 2 (not <), so min_n must be 3
     f_eq = non_inferiority_feasibility(2, 0.5, binary=True, alpha=0.5)
     assert f_eq["min_n_for_margin"] == 3
     assert f_eq["zero_diff_feasible"] is False
 
-    # End-to-end tied binary comparison at margin 1e-17 returns ABSTAIN promptly (no hang)
+    # Gate validates margin >= 1e-9 up front (exit 2) and abstains promptly at the 1e-9 boundary
     tiny_base = {f"t{i}": 1.0 for i in range(8)}
     tiny_cand = {f"t{i}": 1.0 for i in range(8)}
-    dec_tiny = compare_runs(tiny_base, tiny_cand, mode="non_inferior", margin=1e-17)
-    assert dec_tiny.verdict == Verdict.ABSTAIN_WITH_RECORD
-    assert dec_tiny.detail["needed"]["need"] > 10**17
-    assert dec_tiny.detail["ni_feasibility"]["min_n_for_margin"] > 10**17
+    for bad_margin in (1e-310, 1e-17, float("nan"), float("inf")):
+        with pytest.raises(InputError, match="non-inferiority margin"):
+            compare_runs(tiny_base, tiny_cand, mode="non_inferior", margin=bad_margin)
+    rc_bad_m = main(["compare", str(base), str(cand), "--mode", "non-inferior", "--margin", "1e-310"])
+    err_bad_m = capsys.readouterr().err
+    assert rc_bad_m == 2
+    assert "non-inferiority margin" in err_bad_m
+
+    dec_floor = compare_runs(tiny_base, tiny_cand, mode="non_inferior", margin=1e-9)
+    assert dec_floor.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert dec_floor.detail["needed"]["need"] > 10**9
+    assert dec_floor.detail["ni_feasibility"]["min_n_for_margin"] > 10**9
 
 
 # ---------------------------------------------------------------------------

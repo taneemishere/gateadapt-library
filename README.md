@@ -34,7 +34,7 @@ inspect eval eval.py --model openai/gpt-4o      --log-format json --log-dir logs
 gateadapt compare logs/base/*.json logs/cand/*.json --format inspect
 ```
 
-**promptfoo** (export one prompt/provider per file; add stable `metadata: {id: ...}` on each test before editing or reordering; `--repeat` iterations are grouped per task instead of inflating `n`)
+**promptfoo** (export one prompt/provider per file; add stable `metadata: {id: ...}` on each test before editing, reordering, or exporting JSONL repeats; JSON `--repeat` exports group iterations per task instead of inflating `n`)
 
 ```bash
 promptfoo eval -c base.yaml --repeat 3 -o base.json
@@ -52,8 +52,8 @@ gateadapt compare jobs/base jobs/candidate --format harbor --pass-k 3
 
 ```bash
 pip install pytest-json-ctrf
-pytest --ctrf base.json || [ $? -eq 1 ]
-pytest --ctrf cand.json || [ $? -eq 1 ]
+AGENT_CONFIG=configs/base.yaml pytest --ctrf base.json || [ $? -eq 1 ]
+AGENT_CONFIG=configs/cand.yaml pytest --ctrf cand.json || [ $? -eq 1 ]
 gateadapt compare base.json cand.json --format ctrf
 ```
 
@@ -84,15 +84,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base-ref
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Generate baseline and candidate reports
         run: |
           pip install -r requirements-eval.txt
-          # Write base.json and cand.json on the same task set; allow expected
+          # Run the same test suite on the PR base and head; allow expected
           # test-failure exit 1 while preserving crashes.
-          pytest --ctrf base.json || [ $? -eq 1 ]
+          (cd base-ref && { pytest --ctrf ../base.json || [ $? -eq 1 ]; })
           pytest --ctrf cand.json || [ $? -eq 1 ]
       - uses: taneemishere/gateadapt-library@v0.8.2
         with:
@@ -124,7 +128,7 @@ We ran 288 live episodes (24 tasks, 3 trials per task, 4 arms) on Terminal-Bench
 
 | PR scenario | Naive pass-rate gate | GateAdapt verdict (exit) | Evidence |
 |---|---|---|---|
-| No-op prompt tweak (PR 1) | Ships +8.3pp (+16.7pp on 1 trial) or blocks on noise | `ABSTAIN` (`3`) | `diff = +/-8.3pp`, exact sign-flip `p = 0.3149`, CI `[-22.2pp, +6.7pp]` |
+| No-op prompt tweak (PR 1) | Ships +8.3pp (+16.7pp on 1 trial) or blocks on noise | `ABSTAIN` (`3`) | `p = 0.3149`; forward `-8.3pp` (`[-22.2pp, +6.7pp]`), reversed `+8.3pp` (`[-6.7pp, +22.2pp]`) |
 | Cheaper/faster swap, -59.8% ref cost, -25.5% p95 (PR 2) | Cost-only approval ships a -26.4pp drop | `ABSTAIN` (`3`) under NI `--margin 0.03` | `diff = -26.4pp` (45.8% to 19.4%), `p = 1.0`; empirical Bernstein NI is also infeasible at `n = 24, k = 3` |
 | Scaffold plus `enable_thinking: false` under 360s timeout, 34 to 5 timeouts (PR 3) | Single-trial variance shows only +4.2pp on trial 0 | `COMMIT` (`0`), or `REJECT` (`1`) at `--max-cost 0.06` | `diff = +18.1pp`, `p = 0.0391`, `pass@3` 62.5% to 75.0%, p95 -47.9% |
 | 3 concurrent PRs in one family, `wealth=0.09` (PR 4) | Separate CI jobs spend past the family budget | `ledger merge` refuses `#103` (`1`) | `#101` and `#102` exhaust family alpha; provisional `#103` is refused at merge |

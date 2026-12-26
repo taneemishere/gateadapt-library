@@ -819,6 +819,9 @@ def inferiority_p(measure: PairedResult, margin: float) -> float:
     return _eb_p(measure.diff_se, measure.n, -margin - measure.diff)
 
 
+MIN_NI_MARGIN = 1e-9
+
+
 def _step_int_ulp(n: int) -> int:
     """Advance positive integer `n` by at least 1 and at least 1 float64 ULP so
     float comparisons remain strictly monotone even when `n > 2**53`."""
@@ -826,15 +829,21 @@ def _step_int_ulp(n: int) -> int:
     return max(n + 1, int(math.ceil(nxt))) if math.isfinite(nxt) else n + 1
 
 
-def _binary_zero_diff_min_n(margin: float, delta: float) -> int:
+def _binary_zero_diff_min_n(margin: float, delta: float) -> int | None:
     """Smallest integer N >= 1 with (1 - margin)^N < delta, computed in log
     space via log1p(-margin) so near-zero margins (where 1.0 - margin == 1.0)
-    never stall."""
+    never stall. Returns None if N overflows float64."""
+    if not (math.isfinite(margin) and 0.0 < margin < 1.0):
+        return None
+    if not (math.isfinite(delta) and 0.0 < delta < 1.0):
+        return None
     log_q = math.log1p(-margin)
     log_d = math.log(delta)
+    if not (math.isfinite(log_q) and log_q < 0.0 and math.isfinite(log_d)):
+        return None
     raw = log_d / log_q
     if not math.isfinite(raw):
-        return 1
+        return None
     n = max(1, int(math.floor(raw)) + 1)
     for _ in range(8):
         if n * log_q < log_d:
@@ -857,7 +866,10 @@ def non_inferiority_feasibility(
     certify `margin` under an ideal zero-diff, zero-variance panel.
     """
     method = "binary_exact" if binary else "empirical_bernstein"
-    if not (0.0 < alpha < 1.0) or not (0.0 < margin < 1.0):
+    if (
+        not (math.isfinite(alpha) and 0.0 < alpha < 1.0)
+        or not (math.isfinite(margin) and 0.0 < margin < 1.0)
+    ):
         return {
             "method": method,
             "n": n,
@@ -876,24 +888,27 @@ def non_inferiority_feasibility(
             "n": n,
             "margin": margin,
             "alpha": alpha,
-            "zero_diff_feasible": n >= min_n,
+            "zero_diff_feasible": (min_n is not None) and (n >= min_n),
             "min_margin_at_n": min_margin,
             "min_n_for_margin": min_n,
         }
     u = math.log(2.0 / delta)
     min_margin = (14.0 / 3.0) * u / (n - 1) if n > 1 else 2.0
     raw_eb = (14.0 / 3.0) * u / margin
-    min_n = max(2, int(math.floor(raw_eb)) + 2) if math.isfinite(raw_eb) else 2
-    for _ in range(8):
-        if _eb_half_width(0.0, min_n, delta) < margin:
-            break
-        min_n = _step_int_ulp(min_n)
+    if not math.isfinite(raw_eb):
+        min_n = None
+    else:
+        min_n = max(2, int(math.floor(raw_eb)) + 2)
+        for _ in range(8):
+            if _eb_half_width(0.0, min_n, delta) < margin:
+                break
+            min_n = _step_int_ulp(min_n)
     return {
         "method": method,
         "n": n,
         "margin": margin,
         "alpha": alpha,
-        "zero_diff_feasible": n >= min_n,
+        "zero_diff_feasible": (min_n is not None) and (n >= min_n),
         "min_margin_at_n": min_margin,
         "min_n_for_margin": min_n,
     }
@@ -906,27 +921,39 @@ def non_inferiority_needed(
 ) -> int:
     """Additional in-scope items needed to certify non-inferiority at `margin`
     and two-sided look `alpha` (one-sided alpha / 2), assuming the observed
-    diff holds. Returns 0 when already certified."""
-    if margin <= 0 or not 0 < alpha < 1:
+    diff holds. Returns 0 when already certified or unrepresentably large."""
+    if (
+        not (math.isfinite(margin) and 0.0 < margin < 1.0)
+        or not (math.isfinite(alpha) and 0.0 < alpha < 1.0)
+    ):
         return 0
     if measure.n > 0 and non_inferiority_p(measure, margin) < alpha / 2:
         return 0
     if measure.binary and measure.wins == 0 and measure.losses == 0:
         # Exact zero-loss threshold in log space: N * log1p(-margin) < log(alpha / 2)
         total = _binary_zero_diff_min_n(margin, alpha / 2)
+        if total is None:
+            return 0
         return max(total - measure.n, 1)
     # Observed margin headroom: if diff is positive, headroom > margin; if diff
     # is already below -margin, estimate for a zero-diff panel at `margin`.
     headroom = measure.diff + margin if measure.diff > -margin else margin
+    if not (math.isfinite(headroom) and headroom > 0.0):
+        return 0
     if not measure.binary:
         delta = alpha / 2.0
         u = math.log(2.0 / delta)
         var = (measure.diff_se**2) * measure.n if measure.n > 1 and measure.diff_se > 0 else 0.0
-        lo = max(2, int(math.floor((14.0 / 3.0) * u / headroom)) + 1)
+        raw_lo = (14.0 / 3.0) * u / headroom
+        if not math.isfinite(raw_lo):
+            return 0
+        lo = max(2, int(math.floor(raw_lo)) + 1)
         hi = max(lo * 2, 4)
-        while _eb_half_width(math.sqrt(var / hi), hi, delta) >= headroom:
+        while hi <= 10**300 and _eb_half_width(math.sqrt(var / hi), hi, delta) >= headroom:
             lo = hi
             hi *= 2
+        if hi > 10**300:
+            return 0
         while lo + 1 < hi:
             mid = (lo + hi) // 2
             if _eb_half_width(math.sqrt(var / mid), mid, delta) < headroom:
@@ -937,10 +964,13 @@ def non_inferiority_needed(
     if measure.n > 1 and measure.diff_se > 0:
         z = NormalDist().inv_cdf(1 - alpha / 2)
         var = (measure.diff_se**2) * measure.n
-        total = math.ceil((z**2 * var) / (headroom**2))
+        raw_bin = (z**2 * var) / (headroom**2)
+        if not math.isfinite(raw_bin):
+            return 0
+        total = math.ceil(raw_bin)
         return max(total - measure.n, 1)
     total = tasks_needed(effect=headroom, base=max(measure.base_mean, 0.05), alpha=alpha)
-    return max(total - measure.n, 1)
+    return max(total - measure.n, 1) if total > 0 else 0
 
 
 def gap_p(a: PairedResult, b: PairedResult) -> float:
@@ -986,4 +1016,5 @@ def tasks_needed(
     var = p_b * (1 - p_b) + p_m * (1 - p_m)
     if var <= 0:
         return 0
-    return math.ceil(((za + zb) ** 2 * var) / (effect**2))
+    raw = ((za + zb) ** 2 * var) / (effect**2)
+    return math.ceil(raw) if math.isfinite(raw) else 0
