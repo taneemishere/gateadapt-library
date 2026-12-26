@@ -121,14 +121,14 @@ def M(n):
 )
 def test_readme_output_blocks_match_cli(argv, capsys):
     """Each demo's printed output must appear verbatim, as one contiguous
-    block, in the README. Inline `# ...` annotations are ignored."""
+    block, in docs/quickstart.md. Inline `# ...` annotations are ignored."""
     from gateadapt.cli import main
 
     main(argv)
     out = capsys.readouterr().out.rstrip("\n").splitlines()
-    readme = [
+    doc = [
         ln.split("        #")[0].rstrip()
-        for ln in (EX.parent / "README.md").read_text(encoding="utf-8").splitlines()
+        for ln in (EX.parent / "docs" / "quickstart.md").read_text(encoding="utf-8").splitlines()
     ]
-    starts = [i for i, ln in enumerate(readme) if ln == out[0]]
-    assert any(readme[i : i + len(out)] == out for i in starts), "\n".join(out)
+    starts = [i for i, ln in enumerate(doc) if ln == out[0]]
+    assert any(doc[i : i + len(out)] == out for i in starts), "\n".join(out)
