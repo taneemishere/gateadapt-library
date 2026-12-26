@@ -215,6 +215,22 @@ def format_markdown(
             details.append(
                 f"{prefix}underpowered (have {n['have']} in-scope; need " + "; ".join(parts) + ")"
             )
+        ni_feas = det.get("ni_feasibility")
+        if isinstance(ni_feas, dict) and not ni_feas.get("zero_diff_feasible", True):
+            method = ni_feas.get("method", "non_inferior")
+            min_m = ni_feas.get("min_margin_at_n")
+            min_n = ni_feas.get("min_n_for_margin")
+            margin_v = ni_feas.get("margin")
+            n_v = ni_feas.get("n")
+            if isinstance(min_m, int | float) and min_m < 1.0:
+                at_n_msg = f"need margin > `{min_m:.4f}` at n={n_v}"
+            else:
+                at_n_msg = f"no margin < 1.0 is certifiable at n={n_v}"
+            n_msg = f" or n >= {min_n} for margin `{margin_v:g}`" if min_n is not None else ""
+            details.append(
+                f"{prefix}margin `{margin_v:g}` is infeasible under `{method}` at n={n_v} "
+                f"(even at zero diff); {at_n_msg}{n_msg}"
+            )
         if det.get("reason") == "family_budget_exhausted":
             details.append(
                 f"{prefix}family `{det.get('family', '?')}` spent its alpha budget on unresolved looks; "
