@@ -1,0 +1,60 @@
+name: Smoke test Action v0.8.1
+on:
+  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch main ledger snapshot and generate multi-trial logs
+        run: |
+          git fetch origin main --depth=1
+          git show origin/main:eval/ledger.jsonl > /tmp/main-ledger.jsonl 2>/dev/null || : > /tmp/main-ledger.jsonl
+          python3 -c '
+          import json
+          for name, tr in (("base.jsonl", [0, 0, 0]), ("cand.jsonl", [1, 1, 1])):
+              with open(name, "w", encoding="utf-8") as f:
+                  for i in range(12):
+                      f.write(json.dumps({"id": f"t{i}", "trials": tr}) + "\n")
+          '
+
+      - uses: taneemishere/gateadapt-library@v0.8.1
+        with:
+          mode: compare
+          baseline: base.jsonl
+          candidate: cand.jsonl
+          ledger: /tmp/main-ledger.jsonl
+          ledger-read-only: "true"
+          fragment-dir: /tmp/pr-fragments
+
+      - name: Publish PR fragment onto evaluated PR head SHA
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! compgen -G "/tmp/pr-fragments/pr-${PR_NUMBER}-*.json" >/dev/null; then exit 0; fi
+          git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
+          REMOTE_SHA=$(git rev-parse "refs/remotes/origin/${HEAD_REF}")
+          if [ "$REMOTE_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::PR head moved ($HEAD_SHA -> $REMOTE_SHA); refusing stale fragment"
+            exit 1
+          fi
+          git worktree add --detach /tmp/pr-head "$HEAD_SHA"
+          trap 'git worktree remove --force /tmp/pr-head 2>/dev/null || true' EXIT
+          mkdir -p /tmp/pr-head/eval/ledger.d
+          cp /tmp/pr-fragments/pr-"${PR_NUMBER}"-*.json /tmp/pr-head/eval/ledger.d/
+          git -C /tmp/pr-head config user.name "gateadapt[bot]"
+          git -C /tmp/pr-head config user.email "gateadapt[bot]@users.noreply.github.com"
+          git -C /tmp/pr-head add eval/ledger.d/
+          if ! git -C /tmp/pr-head diff --cached --quiet; then
+            git -C /tmp/pr-head commit -m "gateadapt: update PR #${PR_NUMBER} fragment [skip ci]"
+            git -C /tmp/pr-head push origin "HEAD:refs/heads/${HEAD_REF}"
+          fi
