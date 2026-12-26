@@ -13,6 +13,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import math
 import os
 import sys
 from contextlib import contextmanager
@@ -520,9 +521,23 @@ def cmd_audit(args) -> int:
 
 
 def cmd_power(args) -> int:
+    if not (math.isfinite(args.effect) and MIN_NI_MARGIN <= abs(args.effect) <= 1.0):
+        raise InputError(
+            f"--effect must be finite with magnitude in [{MIN_NI_MARGIN:g}, 1], got {args.effect!r}"
+        )
+    if not (math.isfinite(args.base) and 0.0 <= args.base <= 1.0):
+        raise InputError(f"--base must be in [0, 1], got {args.base!r}")
+    if not (math.isfinite(args.alpha) and 0.0 < args.alpha < 1.0):
+        raise InputError(f"--alpha must be in (0, 1), got {args.alpha!r}")
+    if not (math.isfinite(args.power) and 0.0 < args.power < 1.0):
+        raise InputError(f"--power must be in (0, 1), got {args.power!r}")
     need = tasks_needed(
         effect=args.effect, base=args.base, alpha=args.alpha, power=args.power, stat=args.stat
     )
+    if need <= 0:
+        raise InputError(
+            f"cannot estimate paired tasks needed for effect={args.effect!r}, base={args.base!r}"
+        )
     print(f"paired tasks needed: {need} "
           f"(effect ±{args.effect}, base {args.base}, α {args.alpha}, power {args.power}, {args.stat}-test)")
     if args.tasks:

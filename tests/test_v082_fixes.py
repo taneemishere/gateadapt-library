@@ -33,6 +33,7 @@ from gateadapt import (
     load_eval_run,
     non_inferiority_feasibility,
     non_inferiority_needed,
+    tasks_needed,
 )
 from gateadapt.cli import main
 from gateadapt.errors import InputError
@@ -572,7 +573,7 @@ def test_promptfoo_identical_tests_json_and_jsonl_never_merge_without_repeat_evi
     assert len(load_eval_run(bare_jl, fmt="promptfoo")) == 6
 
 
-def test_promptfoo_repeat_empty_testcase_falls_back_to_stride(tmp_path: Path):
+def test_promptfoo_repeat_empty_testcase_falls_back_to_stride(tmp_path: Path, capsys):
     rows = [{"testIdx": i, "promptIdx": 0, "score": 1.0 if i % 3 == 0 else 0.0} for i in range(6)]
     p = tmp_path / "bare_repeat.json"
     p.write_text(
@@ -583,6 +584,49 @@ def test_promptfoo_repeat_empty_testcase_falls_back_to_stride(tmp_path: Path):
     assert set(loaded) == {"test-0", "test-1"}
     assert loaded["test-0"].trials == (1.0, 0.0, 0.0)
     assert loaded["test-1"].trials == (1.0, 0.0, 0.0)
+
+    # promptfoo 0.128.0 repro: vars={} with --repeat 10.
+    # JSON (top-level repeat=10) loads 1 task with 10 trials;
+    # JSONL (repeatIndex=0..9, empty vars, no metadata.id) MUST fail closed (exit 2)
+    # instead of inflating to 10 independent tasks and false-committing at p=0.00195.
+    base_10 = [
+        {"testIdx": i, "promptIdx": 0, "repeatIndex": i, "vars": {}, "testCase": {"vars": {}}, "score": 0.0}
+        for i in range(10)
+    ]
+    cand_10 = [
+        {"testIdx": i, "promptIdx": 0, "repeatIndex": i, "vars": {}, "testCase": {"vars": {}}, "score": 1.0}
+        for i in range(10)
+    ]
+    p10_json = tmp_path / "empty_vars_rep10.json"
+    p10_json.write_text(
+        json.dumps({"evalId": "e10", "config": {"evaluateOptions": {"repeat": 10}}, "results": {"results": cand_10}}),
+        encoding="utf-8",
+    )
+    loaded_10 = load_eval_run(p10_json)
+    assert set(loaded_10) == {"test-0"}
+    assert len(loaded_10["test-0"].trials) == 10
+
+    b10_jl = tmp_path / "empty_vars_base.jsonl"
+    c10_jl = tmp_path / "empty_vars_cand.jsonl"
+    b10_jl.write_text("\n".join(json.dumps(r) for r in base_10) + "\n", encoding="utf-8")
+    c10_jl.write_text("\n".join(json.dumps(r) for r in cand_10) + "\n", encoding="utf-8")
+    with pytest.raises(InputError, match="metadata\\.id"):
+        load_eval_run(c10_jl, fmt="promptfoo")
+    rc = main(["compare", str(b10_jl), str(c10_jl), "--format", "promptfoo"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "metadata.id" in err
+
+    # With explicit metadata.id, JSONL empty-vars --repeat 10 loads cleanly as 1 task x 10 trials
+    cand_10_id = [
+        {**r, "testCase": {"vars": {}, "metadata": {"id": "single-case"}}}
+        for r in cand_10
+    ]
+    c10_id_jl = tmp_path / "empty_vars_id.jsonl"
+    c10_id_jl.write_text("\n".join(json.dumps(r) for r in cand_10_id) + "\n", encoding="utf-8")
+    loaded_id = load_eval_run(c10_id_jl, fmt="promptfoo")
+    assert set(loaded_id) == {"single-case"}
+    assert len(loaded_id["single-case"].trials) == 10
 
 
 # ---------------------------------------------------------------------------
@@ -714,10 +758,25 @@ def test_ni_feasibility_math_and_abstain_reporting(tmp_path: Path, capsys):
     assert f_sub_eb["min_n_for_margin"] is None
 
     m_bin_8 = eval_pair(list(range(8)), lambda _: (1.0, 1.0))
+    m_bin_var = eval_pair(list(range(8)), lambda i: (1.0, 0.0) if i == 0 else (1.0, 1.0))
     m_2tr_8 = eval_pair_trials(list(range(8)), lambda _: ([1.0, 0.0], [1.0, 0.0]))
     assert non_inferiority_needed(m_bin_8, 1e-310, alpha=0.05) == 0
+    assert non_inferiority_needed(m_bin_var, 1e-310, alpha=0.05) == 0
     assert non_inferiority_needed(m_2tr_8, 1e-310, alpha=0.05) == 0
     assert non_inferiority_needed(m_bin_8, 1e-17, alpha=0.05) > 10**17
+    assert tasks_needed(1e-155, base=0.5) == 0
+    assert tasks_needed(1e-200, base=0.5) == 0
+
+    # gateadapt power rejects sub-floor / unestimable effects up front (exit 2, never "0 / sufficient")
+    for bad_power_argv in (
+        ["power", "--effect", "1e-155", "--base", "0.5"],
+        ["power", "--effect", "0", "--base", "0.5"],
+        ["power", "--effect", "0.1", "--base", "1.0"],
+    ):
+        rc_p = main(bad_power_argv)
+        err_p = capsys.readouterr().err
+        assert rc_p == 2
+        assert err_p
 
     # Exact equality boundary: (1 - 0.5)^2 == 0.25 == alpha / 2 (not <), so min_n must be 3
     f_eq = non_inferiority_feasibility(2, 0.5, binary=True, alpha=0.5)
@@ -753,6 +812,7 @@ def test_github_action_pass_k_input(tmp_path: Path):
     action_text = action_path.read_text(encoding="utf-8")
     action = yaml.safe_load(action_text)
     assert "pass-k" in action["inputs"]
+    assert "[1e-9, 1)" in action["inputs"]["margin"]["description"]
 
     m = re.search(r"python3 - <<'PY'\n(.*?)\n\s+PY", action_text, re.DOTALL)
     assert m is not None

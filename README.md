@@ -96,8 +96,8 @@ jobs:
           pip install -r requirements-eval.txt
           # Run the same test suite on the PR base and head; allow expected
           # test-failure exit 1 while preserving crashes.
-          (cd base-ref && { pytest --ctrf ../base.json || [ $? -eq 1 ]; })
-          pytest --ctrf cand.json || [ $? -eq 1 ]
+          (cd base-ref && { pytest tests --ctrf ../base.json || [ $? -eq 1 ]; })
+          pytest tests --ctrf cand.json || [ $? -eq 1 ]
       - uses: taneemishere/gateadapt-library@v0.8.2
         with:
           mode: compare

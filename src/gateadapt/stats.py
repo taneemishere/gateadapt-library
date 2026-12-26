@@ -964,7 +964,10 @@ def non_inferiority_needed(
     if measure.n > 1 and measure.diff_se > 0:
         z = NormalDist().inv_cdf(1 - alpha / 2)
         var = (measure.diff_se**2) * measure.n
-        raw_bin = (z**2 * var) / (headroom**2)
+        denom = headroom * headroom
+        if denom <= 0.0 or not math.isfinite(denom):
+            return 0
+        raw_bin = (z**2 * var) / denom
         if not math.isfinite(raw_bin):
             return 0
         total = math.ceil(raw_bin)
@@ -1001,7 +1004,11 @@ def tasks_needed(
     given power. `stat='z'` mirrors the gate's paired z-test; 'sign' uses the
     McNemar discordant-pair approximation."""
     effect = abs(effect)
-    if effect <= 0:
+    if (
+        not (math.isfinite(effect) and effect > 0.0)
+        or not (math.isfinite(alpha) and 0.0 < alpha < 1.0)
+        or not (math.isfinite(power) and 0.0 < power < 1.0)
+    ):
         return 0
     p_b = min(max(base, 0.0), 1.0)
     p_m = min(max(p_b + effect, 0.0), 1.0)
@@ -1012,9 +1019,15 @@ def tasks_needed(
         p01 = p_b * (1 - p_m)
         num = (za + zb) ** 2 * (p10 + p01)
         den = (p10 - p01) ** 2
-        return math.ceil(num / den) if den > 0 else 0
+        if den <= 0.0 or not math.isfinite(den):
+            return 0
+        raw_sign = num / den
+        return math.ceil(raw_sign) if math.isfinite(raw_sign) else 0
     var = p_b * (1 - p_b) + p_m * (1 - p_m)
     if var <= 0:
         return 0
-    raw = ((za + zb) ** 2 * var) / (effect**2)
+    denom = effect * effect
+    if denom <= 0.0 or not math.isfinite(denom):
+        return 0
+    raw = ((za + zb) ** 2 * var) / denom
     return math.ceil(raw) if math.isfinite(raw) else 0

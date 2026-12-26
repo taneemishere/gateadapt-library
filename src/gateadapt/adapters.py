@@ -798,6 +798,8 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         tuple[str, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], str | None, int, str | None]
     ] = []
     seen_repeat_indices: set[str] = set()
+    has_positive_repeat_index = False
+    idx_counts: dict[tuple[tuple[Any, Any], Any], int] = {}
     for where, row in rows:
         if not isinstance(row, Mapping):
             raise InputError(f"{where}: expected a JSON object")
@@ -807,6 +809,8 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         row_meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
         row_repeat = _positive_int(tc_opts.get("repeat")) or global_repeat
         raw_ridx = _promptfoo_row_repeat_index(row, tc, tc_meta, row_meta)
+        if isinstance(raw_ridx, int) and not isinstance(raw_ridx, bool) and raw_ridx > 0:
+            has_positive_repeat_index = True
         ridx_key = (
             json.dumps(raw_ridx, sort_keys=True, separators=(",", ":"), default=str)
             if raw_ridx is not None
@@ -814,6 +818,9 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         )
         if ridx_key is not None:
             seen_repeat_indices.add(ridx_key)
+        if row.get("testIdx") is not None:
+            idx_key = (_promptfoo_arm_sig(row), row["testIdx"])
+            idx_counts[idx_key] = idx_counts.get(idx_key, 0) + 1
         explicit_id = tc_meta.get("id")
         if explicit_id is None or explicit_id == "":
             explicit_id = tc.get("id")
@@ -824,7 +831,7 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
         )
         parsed_rows.append((where, row, tc, tc_meta, fp, row_repeat, ridx_key))
 
-    has_multi_repeat_index = len(seen_repeat_indices) > 1
+    has_multi_repeat_index = len(seen_repeat_indices) > 1 or has_positive_repeat_index
     fp_has_repeat: dict[tuple[tuple[Any, Any], str], bool] = {}
     fp_has_non_repeat: dict[tuple[tuple[Any, Any], str], bool] = {}
     fp_row_counts: dict[tuple[tuple[Any, Any], str], int] = {}
@@ -890,16 +897,28 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
                     else row.get("description")
                 )
                 tid = f"{str(desc)[:60]} [{h[:6]}]" if desc not in (None, "") else f"case-{h}"
-            elif row.get("testIdx") is not None:
-                raw_idx = row["testIdx"]
+            elif row_has_repeat:
+                raw_idx = row.get("testIdx")
                 if (
+                    isinstance(raw_idx, int)
+                    and not isinstance(raw_idx, bool)
+                    and idx_counts.get((_promptfoo_arm_sig(row), raw_idx), 0) > 1
+                ):
+                    tid = f"test-{raw_idx}"
+                elif (
                     row_repeat > 1
                     and isinstance(raw_idx, int)
                     and not isinstance(raw_idx, bool)
                 ):
                     tid = f"test-{raw_idx // row_repeat}"
                 else:
-                    tid = f"test-{raw_idx}"
+                    raise InputError(
+                        f"{where}: repeated promptfoo row has no identifiable task fingerprint "
+                        "(empty testCase); set a unique testCase.metadata.id on each configured test "
+                        "or export JSON with top-level repeat metadata"
+                    )
+            elif row.get("testIdx") is not None:
+                tid = f"test-{row['testIdx']}"
             else:
                 tid = tc.get("description") or row.get("description") or row.get("id")
         if tid is None or tid == "":
