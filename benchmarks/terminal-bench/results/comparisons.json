@@ -1,7 +1,7 @@
 {
   "pr1_base_vs_pr1_k3": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
       "benchmarks/terminal-bench/results/base",
       "benchmarks/terminal-bench/results/pr1",
@@ -110,7 +110,7 @@
   },
   "pr1_reversed_pr1_vs_base_k3": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
       "benchmarks/terminal-bench/results/pr1",
       "benchmarks/terminal-bench/results/base",
@@ -219,7 +219,7 @@
   },
   "pr2_ni_margin_003_k3": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
       "benchmarks/terminal-bench/results/base",
       "benchmarks/terminal-bench/results/pr2",
@@ -337,7 +337,7 @@
   },
   "pr3_superiority_k3": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
       "benchmarks/terminal-bench/results/base",
       "benchmarks/terminal-bench/results/pr3",
@@ -436,7 +436,7 @@
   },
   "pr3_superiority_strict_cost_guardrail_k3": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
       "benchmarks/terminal-bench/results/base",
       "benchmarks/terminal-bench/results/pr3",
@@ -544,7 +544,7 @@
   },
   "pr3_ni_margin_003_k3": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
       "benchmarks/terminal-bench/results/base",
       "benchmarks/terminal-bench/results/pr3",
@@ -657,10 +657,10 @@
   },
   "pr3_ni_margin_003_k1_trial1": {
     "cmd": [
-      ".venv-bench/bin/gateadapt",
+      "gateadapt",
       "compare",
-      "/tmp/tmp3t0x8l38/base_t1",
-      "/tmp/tmp3t0x8l38/pr3_t1",
+      "<tmp>/base_t1",
+      "<tmp>/pr3_t1",
       "--mode",
       "non-inferior",
       "--margin",
@@ -741,7 +741,7 @@
   "pr4_ledger_replay": {
     "pr101_fragment_eval": {
       "cmd": [
-        ".venv-bench/bin/gateadapt",
+        "gateadapt",
         "compare",
         "benchmarks/terminal-bench/results/base",
         "benchmarks/terminal-bench/results/pr1",
@@ -868,7 +868,7 @@
     },
     "pr102_fragment_eval": {
       "cmd": [
-        ".venv-bench/bin/gateadapt",
+        "gateadapt",
         "compare",
         "benchmarks/terminal-bench/results/pr1",
         "benchmarks/terminal-bench/results/base",
@@ -995,7 +995,7 @@
     },
     "pr103_fragment_eval": {
       "cmd": [
-        ".venv-bench/bin/gateadapt",
+        "gateadapt",
         "compare",
         "benchmarks/terminal-bench/results/base",
         "benchmarks/terminal-bench/results/pr3",
@@ -1117,7 +1117,7 @@
     ],
     "merge_result": {
       "cmd": [
-        ".venv-bench/bin/gateadapt",
+        "gateadapt",
         "ledger",
         "merge",
         "--ledger",
@@ -1133,14 +1133,14 @@
       "output": {
         "merged": [
           {
-            "path": "/home/ubuntu/repos/gateadapt-library/benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-101-pr1-noop-prompt-a-63a6ec10.json",
+            "path": "benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-101-pr1-noop-prompt-a-63a6ec10.json",
             "pr_number": 101,
             "mutation_id": "pr1-noop-prompt-a",
             "family": "prompt-tuning",
             "verdict": "abstain_with_record"
           },
           {
-            "path": "/home/ubuntu/repos/gateadapt-library/benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-102-pr1-noop-prompt-b-cdbdf05f.json",
+            "path": "benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-102-pr1-noop-prompt-b-cdbdf05f.json",
             "pr_number": 102,
             "mutation_id": "pr1-noop-prompt-b",
             "family": "prompt-tuning",
@@ -1149,7 +1149,7 @@
         ],
         "refused": [
           {
-            "path": "/home/ubuntu/repos/gateadapt-library/benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-103-pr3-scaffold-791a5b8d.json",
+            "path": "benchmarks/terminal-bench/results/ledger_demo/ledger.d/pr-103-pr3-scaffold-791a5b8d.json",
             "pr_number": 103,
             "mutation_id": "pr3-scaffold",
             "family": "prompt-tuning",

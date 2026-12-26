@@ -24,8 +24,24 @@ OUT_JSON = RESULTS / "comparisons.json"
 VALID_VERDICT_EXIT_CODES = {0, 1, 3}
 
 
-def run_cmd(cmd: list[str]) -> dict[str, object]:
-    res = subprocess.run(cmd, capture_output=True, text=True)
+def _portable(value: object, extra_prefixes: dict[str, str] | None = None) -> object:
+    prefixes = {f"{REPO_ROOT}/": "", f"{REPO_ROOT.resolve()}/": ""}
+    if extra_prefixes:
+        prefixes.update(extra_prefixes)
+    if isinstance(value, str):
+        out = value
+        for old, new in prefixes.items():
+            out = out.replace(old, new)
+        return out
+    if isinstance(value, list):
+        return [_portable(v, extra_prefixes) for v in value]
+    if isinstance(value, dict):
+        return {k: _portable(v, extra_prefixes) for k, v in value.items()}
+    return value
+
+
+def run_cmd(cmd: list[str], extra_prefixes: dict[str, str] | None = None) -> dict[str, object]:
+    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8")
     if res.returncode not in VALID_VERDICT_EXIT_CODES:
         raise RuntimeError(
             f"gateadapt command failed with exit code {res.returncode}: "
@@ -40,10 +56,11 @@ def run_cmd(cmd: list[str]) -> dict[str, object]:
         ) from exc
     if not isinstance(parsed, dict):
         raise RuntimeError(f"Expected JSON object from gateadapt, got {type(parsed).__name__}")
+    portable_cmd = ["gateadapt", *[_portable(c, extra_prefixes) for c in cmd[1:]]]
     return {
-        "cmd": [c.replace(str(REPO_ROOT) + "/", "") for c in cmd],
+        "cmd": portable_cmd,
         "exit_code": res.returncode,
-        "output": parsed,
+        "output": _portable(parsed, extra_prefixes),
         "stderr": res.stderr.strip() or None,
     }
 
@@ -53,9 +70,9 @@ def make_single_trial_dir(arm_dir: Path, trial_idx: int, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     by_task: dict[str, list[Path]] = {}
     for d in sorted(p for p in arm_dir.iterdir() if p.is_dir() and (p / "result.json").is_file()):
-        task = json.loads((d / "result.json").read_text())["task_name"]
+        task = json.loads((d / "result.json").read_text(encoding="utf-8"))["task_name"]
         by_task.setdefault(task, []).append(d)
-    for task, dirs in sorted(by_task.items()):
+    for _task, dirs in sorted(by_task.items()):
         src = dirs[trial_idx]
         target = dest / src.name
         target.mkdir(parents=True, exist_ok=True)
@@ -101,12 +118,13 @@ def main() -> int:
         t_pr3 = Path(tmp) / "pr3_t1"
         make_single_trial_dir(RESULTS / "base", 1, t_base)
         make_single_trial_dir(RESULTS / "pr3", 1, t_pr3)
+        tmp_prefixes = {f"{tmp}/": "<tmp>/", f"{Path(tmp).resolve()}/": "<tmp>/"}
         report["pr3_ni_margin_003_k1_trial1"] = run_cmd([
             ga, "compare", str(t_base), str(t_pr3),
             "--mode", "non-inferior", "--margin", "0.03",
             "--max-p95-latency-ms", "400000",
             "--json",
-        ])
+        ], extra_prefixes=tmp_prefixes)
 
     # 4. PR 4: concurrent PR read-only ledger replay + merge-order refusal
     # Three concurrent PRs evaluated against the same main ledger in shared
@@ -120,7 +138,7 @@ def main() -> int:
     frag_dir = ledger_demo / "ledger.d"
     frag_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = ledger_demo / "ledger.jsonl"
-    ledger_path.write_text("")
+    ledger_path.write_text("", encoding="utf-8")
 
     pr4_frag1 = run_cmd([
         ga, "compare", base, pr1,
@@ -175,7 +193,7 @@ def main() -> int:
         "merge_result": pr4_merge,
     }
 
-    OUT_JSON.write_text(json.dumps(report, indent=2) + "\n")
+    OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {OUT_JSON}")
     for k, v in report.items():
         if k == "pr4_ledger_replay":
