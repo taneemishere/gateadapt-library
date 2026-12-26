@@ -303,8 +303,17 @@
         "needed": {
           "at_effect": 0.03,
           "have": 24,
-          "need": 553,
+          "need": 2469,
           "unit": "items"
+        },
+        "ni_feasibility": {
+          "alpha": 0.05,
+          "margin": 0.03,
+          "method": "empirical_bernstein",
+          "min_margin_at_n": 0.889106853412092,
+          "min_n_for_margin": 683,
+          "n": 24,
+          "zero_diff_feasible": false
         },
         "p": 1.0,
         "reason": "inconclusive",
@@ -623,8 +632,17 @@
         "needed": {
           "at_effect": 0.03,
           "have": 24,
-          "need": 1,
+          "need": 140,
           "unit": "items"
+        },
+        "ni_feasibility": {
+          "alpha": 0.05,
+          "margin": 0.03,
+          "method": "empirical_bernstein",
+          "min_margin_at_n": 0.889106853412092,
+          "min_n_for_margin": 683,
+          "n": 24,
+          "zero_diff_feasible": false
         },
         "p": 1.0,
         "reason": "inconclusive",

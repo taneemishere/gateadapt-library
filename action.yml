@@ -161,6 +161,10 @@ inputs:
     description: "Non-inferiority margin in (0, 1) when test-mode is 'non-inferior'"
     required: false
     default: "0.02"
+  pass-k:
+    description: "Explicit k (>= 2) for informational pass@k and pass^k reporting in compare mode"
+    required: false
+    default: ""
   max-cost:
     description: "Ceiling on candidate mean cost per task (USD)"
     required: false
@@ -277,6 +281,7 @@ runs:
         GA_SEED: ${{ inputs.seed }}
         GA_TEST_MODE: ${{ inputs.test-mode }}
         GA_MARGIN: ${{ inputs.margin }}
+        GA_PASS_K: ${{ inputs.pass-k }}
         GA_MAX_COST: ${{ inputs.max-cost }}
         GA_MAX_COST_INCREASE_PCT: ${{ inputs.max-cost-increase-pct }}
         GA_MAX_P95_LATENCY_MS: ${{ inputs.max-p95-latency-ms }}
@@ -315,6 +320,7 @@ runs:
                 ("--alpha", "GA_ALPHA"),
                 ("--min-n", "GA_MIN_N"),
                 ("--seed", "GA_SEED"),
+                ("--pass-k", "GA_PASS_K"),
             ):
                 val = env(key)
                 if val:

@@ -66,6 +66,7 @@ from .stats import (
     fisher_p,
     gap_p,
     inferiority_p,
+    non_inferiority_feasibility,
     non_inferiority_needed,
     non_inferiority_p,
     sign_needed,
@@ -1532,6 +1533,9 @@ class Gate:
             need = non_inferiority_needed(m, self.margin, alpha=alpha1)
             unit = "items"
             at_effect = self.margin
+            base_detail["ni_feasibility"] = non_inferiority_feasibility(
+                m.n, self.margin, binary=m.binary, alpha=alpha1
+            )
         elif m.decides_by_sign_test:
             # the deciding statistic here is the exact sign test, so the
             # honest hint is extra decisive pairs at the look's alpha, not

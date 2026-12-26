@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -15,7 +16,8 @@ ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent.parent
 GATEADAPT_BIN = REPO_ROOT / ".venv-bench" / "bin" / "gateadapt"
 if not GATEADAPT_BIN.is_file():
-    GATEADAPT_BIN = Path(shutil.which("gateadapt") or "gateadapt")
+    sibling = Path(sys.executable).parent / "gateadapt"
+    GATEADAPT_BIN = sibling if sibling.is_file() else Path(shutil.which("gateadapt") or "gateadapt")
 
 RESULTS = ROOT / "results"
 OUT_JSON = RESULTS / "comparisons.json"

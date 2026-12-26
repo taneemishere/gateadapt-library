@@ -2,12 +2,12 @@
 
 You can exercise the full `G0`-`G3` pipeline on the bundled deterministic toy agent with no API key, then point the same CLI at a hosted LLM. If you already have pre-recorded eval logs from Inspect AI, promptfoo, Harbor, or pytest, see [Eval runners and guardrails](runners-and-guardrails.md).
 
-## Zero-compute toy agent
+## Local toy agent (no API key)
 
-After `pip install gateadapt`, unpack the bundled examples into the current directory. In a clone of the repo they are already there.
+After `pip install gateadapt`, run `gateadapt init` once in an empty directory to unpack the bundled examples (skip `init` in a clone of this repo, where `examples/` already exists and re-running `init` exits `2`). No API key or external inference is needed.
 
 ```bash
-gateadapt init                   # writes ./examples
+gateadapt init                   # writes ./examples once in an empty directory
 ```
 
 Run an admission check on `refusal_contract.yaml`.
@@ -28,9 +28,9 @@ verdict: abstain_with_record
   underpowered: have 24 in-scope · need ~1 more decisive pair, best case at ±0.21
 ```
 
-The effect is real, but the evidence is thin. Five wins and zero losses is too few discordant pairs to certify at this alpha, so the gate asks for more evidence. The interval includes 0 because it is the exact inversion of the test that decided, taken at the look's own level, so the interval and p-value always agree. The exit code is `3` (unknown, not passed).
+The simulated effect is planted, but this sample does not certify it. Five wins and zero losses is too few discordant pairs at this alpha, so the gate asks for more evidence. The interval includes 0 because its zero-facing bound is inverted from the deciding statistical test at the look's own level, so the interval and p-value agree on the statistical test (guardrails and `min_n` are checked separately). The exit code is `3` (unknown, not passed).
 
-Pass a reserve deck so G2 synthesis can draw fresh in-scope items.
+Next, run a fresh admission with a reserve deck so G2 synthesis can draw fresh in-scope items (this example omits `--ledger`, so it starts fresh rather than continuing `ledger.jsonl` above).
 
 ```bash
 gateadapt admit examples/mutations/refusal_contract.yaml \
@@ -130,11 +130,11 @@ verdict: reject
   caught by: transfer_probe (no_transfer: probe diff +0.000 on 48 items)
 ```
 
-On top of `conflict-a`, `conflict-b` still gains on dev, but fresh items show nothing, so the transfer probe rejects it before commit. When a cancelling pair does get committed (for example, admitted without a probe deck), the G3 pairwise probe sees the joint score fall below the additive expectation and revokes both (`lifecycle: revoked conflict-a (interaction_conflict)`).
+On top of `conflict-a`, `conflict-b` still gains on dev, but fresh items show nothing, so the transfer probe rejects it before commit. When an already-committed cancelling pair is later probed with an adequate fresh probe deck and sufficient overlap, the G3 four-arm interaction check sees the joint score fall below the additive expectation and revokes both (`lifecycle: revoked conflict-a (interaction_conflict)`). Admission without a probe deck skips that four-arm interaction check.
 
 ## Live LLM episodes
 
-The same gate drives a real model. `gateadapt.live` adapts any `.chat(messages)` client to the `run(task, config)` contract. `gateadapt.llm` ships a stdlib OpenAI-compatible client with a token-bucket rate limiter (default 36 rpm), transient retries printed to stderr, and a 600-second wall-clock deadline per call so a stalled request becomes a retry. A mutation's `patch` reaches the wire per call, supporting `system_prompt`, `prompt_suffix`, `temperature`, `max_tokens`, `seed`, and `model`.
+The same gate drives a real model. `gateadapt.live` adapts any client implementing `.chat(messages, **overrides) -> str` to the `run(task, config)` contract. `gateadapt.llm` ships a stdlib OpenAI-compatible client with a token-bucket rate limiter (default 36 rpm, paced before each call's retry loop), transient retries printed to stderr, and a 600-second wall-clock deadline per HTTP request attempt (retries and backoff can extend the full `.chat()` call). A mutation's `patch` reaches the wire per call, supporting `system_prompt`, `prompt_suffix`, `temperature`, `max_tokens`, `seed`, and `model`.
 
 ```bash
 gateadapt admit examples/mutations/strict_answers.yaml \
@@ -152,11 +152,11 @@ verdict: abstain_with_record
   underpowered: have 8 in-scope · need ~1 more decisive pair, best case at ±0.62
 ```
 
-That run used `nemotron-3-ultra-550b` via NVIDIA NIM (`NVIDIA_API_KEY` or `GATEADAPT_NVAPI_KEYFILE`), taking 16 API calls and 36 seconds. The model's verbose `"2 + 2 = 4"` fails `exact_match("4")`. The output contract fixes 5 of 8 answer items, which is still too few discordant pairs to commit. The episode cache keys each call by `(task, config)` fingerprint, so replaying the run from cache took 0 seconds and printed the same verdict.
+That historical run used `nvidia/nemotron-3-ultra-550b-a55b` via NVIDIA NIM (`NVIDIA_API_KEY` or `GATEADAPT_NVAPI_KEYFILE`), taking 16 API calls and 36 seconds (timings and outcomes on hosted endpoints vary over time). The model's verbose `"2 + 2 = 4"` fails `exact_match("4")`. The output contract fixes 5 of 8 answer items, which is still too few discordant pairs to commit. The episode cache keys each call by `(namespace, task, config, slot)` fingerprint, so replaying the exact same run from cache avoided provider calls and printed the same verdict.
 
 Temperature 0 is not bitwise deterministic on a hosted endpoint. The same mutation fixed 4 of 8 items on 2026-11-19 and 5 of 8 on 2026-11-21. Pairing both arms on the same items and requiring discordant pairs handles that drift.
 
-Each row below comes from a v0.6 run on 2026-11-22 with the same model, temperature 0, and `--draws 1`, each mutation on a fresh ledger and cache.
+Each row below comes from a historical v0.6 run on 2026-11-22 with `nvidia/nemotron-3-ultra-550b-a55b`, temperature 0, and `--draws 1`, each mutation on a fresh ledger and cache.
 
 | live mutation | verdict | evidence |
 |---|---|---|
@@ -182,7 +182,8 @@ gateadapt sequence \
     --config examples/config.yaml \
     --tasks examples/tasks_live_pair_dev.jsonl \
     --probe examples/tasks_live_pair_probe.jsonl \
-    --run examples/live_agent.py:run --draws 1
+    --run examples/live_agent.py:run --draws 1 \
+    --ledger pair_ledger.jsonl
 ```
 
 ```
@@ -199,20 +200,21 @@ verdict: commit
   lifecycle: promoted deferred normalize_numbers (conditional gain +0.250 with single_word_pair)
 ```
 
-`gateadapt status` then reports `normalize_numbers conditional partner=single_word_pair`. If `single_word_pair` is later revoked, the orphan check revokes `normalize_numbers` too.
+`gateadapt status --ledger pair_ledger.jsonl` then reports `normalize_numbers conditional partner=single_word_pair`. If `single_word_pair` is later revoked, the orphan check revokes `normalize_numbers` too.
 
 ### Live client environment and caching
 
-- `GATEADAPT_MAX_RPM` lowers the client rate limit (for example `12` when a provider throttles below 40 rpm).
+- `GATEADAPT_MAX_RPM` sets the client rate limit (for example `12` when a provider throttles below 40 rpm, or higher if your tier allows it).
 - `GATEADAPT_LLM_TEMPERATURE` overrides the live example default temperature (`0`).
-- `GATEADAPT_LLM_MODEL` switches the target model. `GATEADAPT_INPUT_COST_PER_1M`, `GATEADAPT_OUTPUT_COST_PER_1M`, and `GATEADAPT_COST_PER_CALL_USD` configure provider pricing in `examples/live_agent.py`.
-- Episode caches are namespaced by `run.__qualname__`, `RunSurface.name`, ambient client settings (model, temperature, seed, `max_tokens`), and a hash of the agent's code (`--run` file plus anything passed with `--code PATH`). `--name` pins the cache namespace manually. G2 batches from `--generate` are cached too.
+- `GATEADAPT_LLM_MODEL` switches the target model (and `NIM_MODEL` can override the model when using the environment-key path). `GATEADAPT_INPUT_COST_PER_1M`, `GATEADAPT_OUTPUT_COST_PER_1M`, and `GATEADAPT_COST_PER_CALL_USD` configure provider pricing in `examples/live_agent.py`.
+- Episode caches are namespaced by `run.__qualname__`, `RunSurface.name`, ambient client settings (model, temperature, seed, `max_tokens`), and a hash of the agent's code (`--run` file plus anything passed with `--code PATH`), and keyed per `(task, config, slot)`. `--name` pins the cache namespace manually. G2 batches from `--generate` are cached too.
 
 ```python
-from gateadapt.llm import NvidiaNIMClient        # or any .chat() client
+from gateadapt import Gate
+from gateadapt.llm import NvidiaNIMClient        # or any client with .chat(messages, **overrides) -> str
 from gateadapt.live import live_run, exact_match, llm_judge, llm_generate
 
-llm = NvidiaNIMClient.from_env(max_rpm=36)      # hard-capped under the 40 rpm tier
+llm = NvidiaNIMClient.from_env(max_rpm=36)      # paced before each call's retry loop
 run = live_run(llm, exact_match())              # or contains(), predicate(fn), llm_judge(llm)
 gate = Gate(run=run, dev=..., probe=..., generate=llm_generate(llm, describe="..."))
 ```
@@ -220,7 +222,7 @@ gate = Gate(run=run, dev=..., probe=..., generate=llm_generate(llm, describe="..
 ## Other CLI commands
 
 ```bash
-gateadapt replay --model both                  # zero-compute AutoHarness history replay
+gateadapt replay --model both                  # local AutoHarness history replay (no API key)
 gateadapt power --effect 0.10                  # how many in-scope tasks a verdict needs
 gateadapt power --effect 0.10 --tasks examples/tasks_dev.jsonl --scope 'tags.type == "answer"'
 gateadapt status --ledger ledger.jsonl         # lifecycle state of every artifact in the log

@@ -29,8 +29,10 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import zipfile
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -480,6 +482,76 @@ def _extract_inspect_score(sample: Mapping[str, Any], scorer: str | None, where:
     return _coerce_score(val, where, allow_grades=True, allow_bool_strings=True)
 
 
+_ZIP_ZSTANDARD = 93
+_PROMPTFOO_RUNTIME_VARS = frozenset({"__evalId", "__evalStepId", "__repeatIndex"})
+
+
+def _decompress_zstd(raw: bytes, where: str) -> bytes:
+    """Decompress a Zstandard frame using Python 3.14+ stdlib or zstandard/backports."""
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+
+        return stdlib_zstd.decompress(raw)
+    except ImportError:
+        pass
+    try:
+        import zstandard
+
+        try:
+            with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)) as reader:
+                return reader.read()
+        except Exception as e:
+            raise InputError(f"{where}: corrupt Zstandard stream ({e})") from e
+    except ImportError:
+        pass
+    for mod_name in ("backports.zstd", "pyzstd"):
+        try:
+            mod = __import__(mod_name, fromlist=["decompress"])
+            return mod.decompress(raw)
+        except ImportError:
+            continue
+        except Exception as e:
+            raise InputError(f"{where}: corrupt Zstandard stream ({e})") from e
+    raise InputError(
+        f"{where}: Inspect .eval archive uses Zstandard compression (ZIP method 93), "
+        "which requires the 'zstandard' package on Python < 3.14 "
+        "(pip install zstandard, or export with 'inspect eval --log-format json')"
+    )
+
+
+def _read_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, path: Path) -> bytes:
+    where = f"{path}:{info.filename}"
+    try:
+        return zf.read(info)
+    except NotImplementedError as e:
+        if info.compress_type != _ZIP_ZSTANDARD:
+            raise InputError(
+                f"{where}: unsupported ZIP compression method {info.compress_type} ({e})"
+            ) from e
+    except (zipfile.BadZipFile, zlib.error, EOFError, ValueError) as e:
+        raise InputError(f"{where}: corrupt Inspect .eval entry ({e})") from e
+
+    # Python < 3.14 stdlib zipfile raises NotImplementedError on ZIP method 93
+    # (Zstandard, Inspect AI's default). Read the compressed payload directly
+    # using the central-directory offset/size and verify CRC32 after decoding.
+    with open(path, "rb") as fh:
+        fh.seek(info.header_offset)
+        local_hdr = fh.read(30)
+        if len(local_hdr) < 30:
+            raise InputError(f"{where}: truncated ZIP local file header")
+        sig, *_, name_len, extra_len = struct.unpack("<4s5H3I2H", local_hdr)
+        if sig != b"PK\x03\x04":
+            raise InputError(f"{where}: invalid ZIP local file header")
+        fh.seek(info.header_offset + 30 + name_len + extra_len)
+        compressed = fh.read(info.compress_size)
+        if len(compressed) != info.compress_size:
+            raise InputError(f"{where}: truncated Zstandard entry payload")
+    data = _decompress_zstd(compressed, where)
+    if (zlib.crc32(data) & 0xFFFFFFFF) != info.CRC:
+        raise InputError(f"{where}: CRC-32 mismatch after Zstandard decompression")
+    return data
+
+
 def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     samples: list[dict[str, Any]] = []
     status: str | None = None
@@ -497,15 +569,17 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             unique = {info.filename: info for info in zf.infolist()}
             if "header.json" in unique:
                 try:
-                    header = json.loads(zf.read(unique["header.json"]).decode("utf-8"))
+                    raw_hdr = _read_zip_entry(zf, unique["header.json"], path)
+                    header = json.loads(raw_hdr.decode("utf-8"))
                     status = header.get("status")
-                except ValueError as e:
+                except (ValueError, UnicodeDecodeError) as e:
                     raise InputError(f"{path}: corrupt header.json ({e})") from e
             for fname, info in sorted(unique.items()):
                 if fname.startswith("samples/") and fname.endswith(".json"):
                     try:
-                        samples.append(json.loads(zf.read(info).decode("utf-8")))
-                    except ValueError as e:
+                        raw_sample = _read_zip_entry(zf, info, path)
+                        samples.append(json.loads(raw_sample.decode("utf-8")))
+                    except (ValueError, UnicodeDecodeError) as e:
                         raise InputError(f"{path}:{fname}: corrupt sample JSON ({e})") from e
     else:
         raw = _read_json(path)
@@ -560,8 +634,16 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             id=tid,
             score=sum(vals) / len(vals),
             tags=tags_by_id[tid],
-            cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
-            latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
+            cost_usd=(
+                sum(costs_by_id[tid]) / len(vals)
+                if len(costs_by_id.get(tid, ())) == len(vals)
+                else None
+            ),
+            latency_ms=(
+                sum(lats_by_id[tid]) / len(vals)
+                if len(lats_by_id.get(tid, ())) == len(vals)
+                else None
+            ),
             violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
             trials=tuple(vals) if len(vals) > 1 else (),
         )
@@ -569,8 +651,46 @@ def _load_inspect(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     }
 
 
+def _positive_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
+def _promptfoo_case_fingerprint(
+    row: Mapping[str, Any], tc: Mapping[str, Any], tc_meta: Mapping[str, Any]
+) -> str | None:
+    """Canonical test-case identity across promptfoo --repeat iterations when
+    no explicit metadata.id / testCase.id was provided."""
+    desc = tc.get("description") if tc.get("description") not in (None, "") else row.get("description")
+    raw_vars = row.get("vars") if isinstance(row.get("vars"), Mapping) else tc.get("vars")
+    vars_clean = (
+        {k: v for k, v in raw_vars.items() if k not in _PROMPTFOO_RUNTIME_VARS}
+        if isinstance(raw_vars, Mapping)
+        else {}
+    )
+    tc_assert = tc.get("assert")
+    tc_meta_clean = {k: v for k, v in tc_meta.items() if k != "repeatIndex"}
+    if desc in (None, "") and not vars_clean and not tc_assert and not tc_meta_clean:
+        return None
+    payload = {
+        "description": desc,
+        "vars": vars_clean,
+        "assert": tc_assert,
+        "metadata": tc_meta_clean,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _promptfoo_arm_sig(row: Mapping[str, Any]) -> tuple[Any, Any]:
+    prov_raw = row.get("provider")
+    prov_id = prov_raw.get("id") if isinstance(prov_raw, Mapping) else prov_raw
+    return (row.get("promptIdx"), prov_id)
+
+
 def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     rows: list[tuple[str, Any]] = []
+    global_repeat = 1
     if path.suffix.lower() in (".jsonl", ".ndjson"):
         for ln, line in enumerate(_read_text(path).splitlines(), 1):
             line = line.strip()
@@ -583,6 +703,14 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
     else:
         raw = _read_json(path)
         if isinstance(raw, dict):
+            rt = raw.get("runtimeOptions") if isinstance(raw.get("runtimeOptions"), Mapping) else {}
+            cfg = raw.get("config") if isinstance(raw.get("config"), Mapping) else {}
+            eopts = cfg.get("evaluateOptions") if isinstance(cfg.get("evaluateOptions"), Mapping) else {}
+            copts = cfg.get("commandLineOptions") if isinstance(cfg.get("commandLineOptions"), Mapping) else {}
+            for cand_rep in (rt.get("repeat"), eopts.get("repeat"), copts.get("repeat")):
+                parsed_rep = _positive_int(cand_rep)
+                if parsed_rep is not None:
+                    global_repeat = max(global_repeat, parsed_rep)
             inner = raw.get("results")
             if isinstance(inner, dict) and isinstance(inner.get("results"), list):
                 items = inner["results"]
@@ -596,33 +724,80 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             raise InputError(f"{path}: not a promptfoo JSON output")
         rows = [(f"{path}[{i}]", r) for i, r in enumerate(items)]
 
+    # Detect promptfoo --repeat exports where each repeat gets a distinct
+    # testIdx and no explicit metadata.id / testCase.id was configured.
+    fp_test_idxs: dict[tuple[tuple[Any, Any], str], set[Any]] = {}
+    has_explicit_repeat = global_repeat > 1
+    parsed_rows: list[tuple[str, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], str | None, int]] = []
+    for where, row in rows:
+        if not isinstance(row, Mapping):
+            raise InputError(f"{where}: expected a JSON object")
+        tc = row.get("testCase") if isinstance(row.get("testCase"), Mapping) else {}
+        tc_meta = tc.get("metadata") if isinstance(tc.get("metadata"), Mapping) else {}
+        tc_opts = tc.get("options") if isinstance(tc.get("options"), Mapping) else {}
+        row_meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+        row_repeat = _positive_int(tc_opts.get("repeat")) or global_repeat
+        if (
+            row_repeat > 1
+            or row.get("repeatIndex") is not None
+            or row_meta.get("repeatIndex") is not None
+        ):
+            has_explicit_repeat = True
+        explicit_id = tc_meta.get("id")
+        if explicit_id is None or explicit_id == "":
+            explicit_id = tc.get("id")
+        fp = (
+            None
+            if (explicit_id is not None and explicit_id != "")
+            else _promptfoo_case_fingerprint(row, tc, tc_meta)
+        )
+        if fp is not None and row.get("testIdx") is not None:
+            fp_test_idxs.setdefault((_promptfoo_arm_sig(row), fp), set()).add(row["testIdx"])
+        parsed_rows.append((where, row, tc, tc_meta, fp, row_repeat))
+
+    has_repeat_grouping = has_explicit_repeat or any(
+        len(idxs) > 1 for idxs in fp_test_idxs.values()
+    )
+
     by_id: dict[str, list[float]] = {}
     arm_by_id: dict[str, tuple[Any, Any]] = {}
     tags_by_id: dict[str, dict[str, Any]] = {}
     costs_by_id: dict[str, list[float]] = {}
     lats_by_id: dict[str, list[float]] = {}
     viols_by_id: dict[str, list[str]] = {}
-    for where, row in rows:
-        if not isinstance(row, Mapping):
-            raise InputError(f"{where}: expected a JSON object")
-        tc = row.get("testCase") if isinstance(row.get("testCase"), Mapping) else {}
-        tc_meta = tc.get("metadata") if isinstance(tc.get("metadata"), Mapping) else {}
-        # Prefer explicit stable user IDs or testIdx; promptfoo's top-level
-        # row.id is a per-eval UUID that changes across runs.
+    for where, row, tc, tc_meta, fp, row_repeat in parsed_rows:
+        # Prefer explicit stable user IDs; when promptfoo repeats a test across
+        # distinct testIdx rows without metadata.id, group repeats by canonical
+        # testCase identity instead of silently inflating task count n.
         tid: Any = tc_meta.get("id")
         if tid is None or tid == "":
             tid = tc.get("id")
         if tid is None or tid == "":
-            if row.get("testIdx") is not None:
-                tid = f"test-{row['testIdx']}"
+            if has_repeat_grouping and fp is not None:
+                h = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:10]
+                desc = (
+                    tc.get("description")
+                    if tc.get("description") not in (None, "")
+                    else row.get("description")
+                )
+                tid = f"{str(desc)[:60]} [{h[:6]}]" if desc not in (None, "") else f"case-{h}"
+            elif row.get("testIdx") is not None:
+                raw_idx = row["testIdx"]
+                if (
+                    has_repeat_grouping
+                    and row_repeat > 1
+                    and isinstance(raw_idx, int)
+                    and not isinstance(raw_idx, bool)
+                ):
+                    tid = f"test-{raw_idx // row_repeat}"
+                else:
+                    tid = f"test-{raw_idx}"
             else:
                 tid = tc.get("description") or row.get("description") or row.get("id")
         if tid is None or tid == "":
             raise InputError(f"{where}: promptfoo row has no identifiable task id")
         tid = str(tid)
-        prov_raw = row.get("provider")
-        prov_id = prov_raw.get("id") if isinstance(prov_raw, Mapping) else prov_raw
-        arm_sig = (row.get("promptIdx"), prov_id)
+        arm_sig = _promptfoo_arm_sig(row)
         if tid in arm_by_id and arm_by_id[tid] != arm_sig:
             raise InputError(
                 f"{path}: duplicate task id {tid!r} "
@@ -686,8 +861,16 @@ def _load_promptfoo(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             id=tid,
             score=sum(vals) / len(vals),
             tags=tags_by_id[tid],
-            cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
-            latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
+            cost_usd=(
+                sum(costs_by_id[tid]) / len(vals)
+                if len(costs_by_id.get(tid, ())) == len(vals)
+                else None
+            ),
+            latency_ms=(
+                sum(lats_by_id[tid]) / len(vals)
+                if len(lats_by_id.get(tid, ())) == len(vals)
+                else None
+            ),
             violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
             trials=tuple(vals) if len(vals) > 1 else (),
         )
@@ -809,8 +992,16 @@ def _load_harbor_dir(path: Path, scorer: str | None) -> dict[str, EvalScore]:
             id=tid,
             score=sum(vals) / len(vals),
             tags=tags_by_id[tid],
-            cost_usd=(sum(costs_by_id[tid]) / len(costs_by_id[tid])) if tid in costs_by_id else None,
-            latency_ms=(sum(lats_by_id[tid]) / len(lats_by_id[tid])) if tid in lats_by_id else None,
+            cost_usd=(
+                sum(costs_by_id[tid]) / len(vals)
+                if len(costs_by_id.get(tid, ())) == len(vals)
+                else None
+            ),
+            latency_ms=(
+                sum(lats_by_id[tid]) / len(vals)
+                if len(lats_by_id.get(tid, ())) == len(vals)
+                else None
+            ),
             violations=tuple(dict.fromkeys(viols_by_id.get(tid, ()))),
             trials=tuple(vals) if len(vals) > 1 else (),
         )

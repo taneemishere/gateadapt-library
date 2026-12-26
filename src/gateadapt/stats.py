@@ -819,6 +819,61 @@ def inferiority_p(measure: PairedResult, margin: float) -> float:
     return _eb_p(measure.diff_se, measure.n, -margin - measure.diff)
 
 
+def non_inferiority_feasibility(
+    n: int,
+    margin: float,
+    *,
+    binary: bool,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Zero-difference feasibility floor for non-inferiority certification at
+    two-sided look level `alpha` (one-sided threshold `alpha / 2`).
+
+    Returns the smallest margin certifiable at `n` and the smallest `n` that can
+    certify `margin` under an ideal zero-diff, zero-variance panel.
+    """
+    method = "binary_exact" if binary else "empirical_bernstein"
+    if not (0.0 < alpha < 1.0) or not (0.0 < margin < 1.0):
+        return {
+            "method": method,
+            "n": n,
+            "margin": margin,
+            "alpha": alpha,
+            "zero_diff_feasible": False,
+            "min_margin_at_n": 1.0,
+            "min_n_for_margin": None,
+        }
+    delta = alpha / 2.0
+    if binary:
+        min_margin = 1.0 - (delta ** (1.0 / n)) if n >= 1 else 1.0
+        min_n = max(1, int(math.floor(math.log(delta) / math.log1p(-margin))) + 1)
+        while (1.0 - margin) ** min_n >= delta:
+            min_n += 1
+        return {
+            "method": method,
+            "n": n,
+            "margin": margin,
+            "alpha": alpha,
+            "zero_diff_feasible": n >= min_n,
+            "min_margin_at_n": min_margin,
+            "min_n_for_margin": min_n,
+        }
+    u = math.log(2.0 / delta)
+    min_margin = (14.0 / 3.0) * u / (n - 1) if n > 1 else 2.0
+    min_n = max(2, int(math.floor((14.0 / 3.0) * u / margin)) + 2)
+    while _eb_half_width(0.0, min_n, delta) >= margin:
+        min_n += 1
+    return {
+        "method": method,
+        "n": n,
+        "margin": margin,
+        "alpha": alpha,
+        "zero_diff_feasible": n >= min_n,
+        "min_margin_at_n": min_margin,
+        "min_n_for_margin": min_n,
+    }
+
+
 def non_inferiority_needed(
     measure: PairedResult,
     margin: float,
@@ -833,11 +888,29 @@ def non_inferiority_needed(
         return 0
     if measure.binary and measure.wins == 0 and measure.losses == 0:
         # Exact zero-loss threshold: (1 - margin)^N < alpha / 2
-        total = math.ceil(math.log(alpha / 2) / math.log1p(-margin))
+        total = max(1, int(math.floor(math.log(alpha / 2) / math.log1p(-margin))) + 1)
+        while (1.0 - margin) ** total >= alpha / 2:
+            total += 1
         return max(total - measure.n, 1)
     # Observed margin headroom: if diff is positive, headroom > margin; if diff
     # is already below -margin, estimate for a zero-diff panel at `margin`.
     headroom = measure.diff + margin if measure.diff > -margin else margin
+    if not measure.binary:
+        delta = alpha / 2.0
+        u = math.log(2.0 / delta)
+        var = (measure.diff_se**2) * measure.n if measure.n > 1 and measure.diff_se > 0 else 0.0
+        lo = max(2, int(math.floor((14.0 / 3.0) * u / headroom)) + 1)
+        hi = max(lo * 2, 4)
+        while _eb_half_width(math.sqrt(var / hi), hi, delta) >= headroom:
+            lo = hi
+            hi *= 2
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if _eb_half_width(math.sqrt(var / mid), mid, delta) < headroom:
+                hi = mid
+            else:
+                lo = mid
+        return max(hi - measure.n, 1)
     if measure.n > 1 and measure.diff_se > 0:
         z = NormalDist().inv_cdf(1 - alpha / 2)
         var = (measure.diff_se**2) * measure.n

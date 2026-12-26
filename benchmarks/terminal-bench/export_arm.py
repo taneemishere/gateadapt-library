@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import shutil
 import sys
-import tomllib
 from datetime import datetime
 from pathlib import Path
+
+import tomllib
 
 TASKS_ROOT = Path("/tmp/tb2-tasks")
 
