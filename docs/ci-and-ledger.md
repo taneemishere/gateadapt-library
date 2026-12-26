@@ -2,9 +2,15 @@
 
 ## Drop-in GitHub Action
 
-The repo ships a composite GitHub Action (`action.yml`) that runs `compare` (on pre-recorded eval outputs) or `admit` (live runner). It writes the Markdown verdict table to `$GITHUB_STEP_SUMMARY`, posts and updates one sticky PR comment with the verdict, confidence interval, and flipped tasks, optionally writes JUnit XML, and maps `ABSTAIN` (exit `3`) to a warning unless `fail-on-abstain` is `"true"`. Sticky comments require `pull-requests` write permission, so ordinary fork PRs may only receive a job summary.
+The repo ships a composite GitHub Action (`action.yml`) that runs `compare` (on pre-recorded eval outputs) or `admit` (live runner). In `compare` mode, your workflow must generate both a trusted baseline and a candidate on the same task set (or download a pinned baseline artifact); the Action compares existing files and does not run your eval harness itself.
+
+It writes the Markdown verdict table to `$GITHUB_STEP_SUMMARY`, posts and updates one sticky PR comment on pull request events (when `pull-requests: write` is available; ordinary fork PRs may only receive a job summary), optionally writes JUnit XML to `junit-path` (add `actions/upload-artifact` if you want to keep it), and maps `ABSTAIN` (exit `3`) to a warning unless `fail-on-abstain` is `"true"`. Set `comment-id` to separate comments when a PR runs multiple gates.
 
 ```yaml
+name: Eval Gate
+on:
+  pull_request:
+
 permissions:
   contents: read
   pull-requests: write
@@ -14,32 +20,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Run your evals
-        run: ./run_evals.sh   # writes base.eval and cand.eval (or jsonl/csv/promptfoo/harbor)
-      - uses: taneemishere/gateadapt-library@v0.8.1
+        run: |
+          # Export base.json and cand.json on the same task set (Inspect JSON,
+          # promptfoo JSON, Harbor job dirs, pytest-json-ctrf, JSONL, or CSV).
+          # Allow ordinary test-failure exits while preserving runner crashes.
+          ./run_evals.sh
+      - uses: taneemishere/gateadapt-library@v0.8.2
         with:
           mode: compare
-          baseline: base.eval
-          candidate: cand.eval
+          format: inspect
+          baseline: base.json
+          candidate: cand.json
+          pass-k: "3"
           junit-path: gateadapt-junit.xml
           fail-on-abstain: "false"
 ```
 
-Leaving `version` unset installs the bundled GateAdapt package matching the Action ref (set `version` to `"0.8.1"` to pin a specific PyPI release). To test unreleased source, install GateAdapt from your checkout in the same Python environment the Action uses, then set `version` to `skip` and use a matching Action ref.
+Leaving `version` unset installs the bundled GateAdapt package matching the Action ref (set `version` to `"0.8.2"` to pin a specific PyPI release). To test unreleased source, install GateAdapt from your checkout in the same Python environment the Action uses, then set `version` to `skip` and use a matching Action ref.
 
-Action inputs also cover multi-trial `admit` (`trials`, `workers`, `budget-usd`, `max-call-cost-usd`), non-inferiority and guardrails (`eval-mode`, `margin`, `max-cost`, `max-p95-latency-ms`, `zero-tolerance`), and cross-PR read-only ledger fragments (`ledger`, `ledger-read-only`, `fragment-dir`, `write-fragment`, `pr-number`). See [`action.yml`](../action.yml) for every input.
+Action inputs also cover multi-trial `admit` (`trials`, `workers`, `budget-usd`, `max-call-cost-usd`), non-inferiority and guardrails (`test-mode`, `margin`, `max-cost`, `max-cost-increase-pct`, `max-p95-latency-ms`, `max-latency-increase-pct`, `zero-tolerance`), multi-trial reporting (`pass-k` in `compare` mode), and cross-PR read-only ledger fragments (`ledger`, `ledger-read-only`, `fragment-dir`, `write-fragment`, `pr-number`). See [`action.yml`](../action.yml) for every input.
 
 ## Machine outputs and parallel execution
 
 `admit`, `compare`, `sequence`, and `audit` all support `--json`, `--json-out PATH`, `--markdown`, `--junit PATH`, and `--summary-file PATH`.
 
-- Each file flag overwrites its target path.
-- In `--json` or `--markdown` mode, Python `print()` output from a live runner is routed to stderr so stdout stays parseable. Use `--json-out PATH` when a runner spawns subprocesses or writes directly to OS file descriptors.
+- `--json` and `--markdown` are alternative stdout formats, while file flags (`--json-out`, `--junit`, `--summary-file`) can coexist. Each file flag overwrites its target path when emitted.
+- In `--json` or `--markdown` mode, Python `sys.stdout` output from a live runner is routed to stderr so stdout stays parseable. Subprocesses or direct OS file-descriptor writes are not captured by Python stdout redirection, so use `--json-out PATH` when a runner spawns child processes.
 - On live runs (`admit`, `sequence`, `audit`), pass `--workers N` to evaluate tasks concurrently across threads while keeping deterministic slot assignment and thread-safe single-process caching and rate limiting (assuming a deterministic, thread-safe runner).
 
 ## Cross-PR read-only ledger workflow
 
-`admit` exits `0` on commit or scope-correct, `1` on reject, and `3` on abstain. In a harness repo, the PR workflow renders the proposed harness edit as a mutation YAML (where `patch` holds the effective config diff) and runs the measurement. The repo's `.github/workflows/gateadapt.yml` dogfoods this pattern on the toy agent.
+`admit` exits `0` on commit or scope-correct, `1` on reject, and `3` on abstain. In a harness repo, the PR workflow renders the proposed harness edit as a mutation YAML (where `patch` holds the effective config diff) and runs the measurement. Note that this repo's own `.github/workflows/gateadapt.yml` smoke-tests toy admission outcomes; the full PR fragment publish and `main` merge workflows below are reference templates that require write permissions, trusted maintainer credentials, same-repo guards, and matching branch rules. Fork PRs may not receive live secrets and do not publish PR-branch fragments.
 
 `--run` and `--cmd` execute repo code. Always run them on `pull_request`, never on `pull_request_target` with secrets or write credentials on an untrusted checkout.
 
@@ -95,7 +110,7 @@ jobs:
             --fragment-dir /tmp/pr-fragments --pr-number "$GITHUB_PR_NUMBER" \
             --cache episodes.json --markdown > gateadapt-summary.md
           rc=$?
-          # abstain (3) is unknown: surface it without failing the build
+          # abstain (3) is unknown; surface it without failing the build
           if [ $rc -eq 3 ]; then echo "::warning::gateadapt abstained, not enough evidence"; exit 0; fi
           exit $rc
 
@@ -132,7 +147,7 @@ jobs:
 
 ### Main merge-order replay job (`push` to `main`)
 
-On `push` to `main` (with full history fetched), serialize replay with `concurrency` and retry against the latest `origin/main` on any non-fast-forward push conflict. The script collects all pending files in `eval/ledger.d/*.json` in original first-parent merge priority by tracking `A` and `D` transitions along `--reverse --first-parent --no-renames`. Refreshing a pending fragment replays its current contents without moving it behind later PRs, while deleting and re-adding a fragment assigns the new introduction position. Accepted ledger updates and deletions of merged fragments are committed even when a later fragment is refused, and the job exits non-zero so refused fragments remain visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, pass a GitHub App token or bot PAT with bypass permission to `actions/checkout` (such as `secrets.LEDGER_BOT_TOKEN`).
+On `push` to `main` (with full history fetched), serialize replay with `concurrency` and retry against the latest `origin/main` up to five times if `git push` fails (for example on a non-fast-forward conflict). The script collects all pending files in `eval/ledger.d/*.json` in original first-parent merge priority by tracking `A` and `D` transitions along `--reverse --first-parent --no-renames`. Refreshing a pending fragment replays its current contents without moving it behind later PRs, while deleting and re-adding a fragment assigns the new introduction position. Accepted ledger updates and deletions of merged fragments are committed even when a later fragment is refused, and the job exits non-zero so refused fragments remain visible in `eval/ledger.d/`. If branch protection blocks direct `GITHUB_TOKEN` pushes to `main`, pass a GitHub App token or bot PAT with bypass permission to `actions/checkout` (such as `secrets.LEDGER_BOT_TOKEN`).
 
 ```yaml
 # .github/workflows/gateadapt-merge.yml (runs on push to main)
@@ -163,8 +178,8 @@ jobs:
         run: |
           # Reload latest origin/main and replay all pending fragments in original
           # first-parent merge priority (A/D lifecycle: modifications keep priority;
-          # explicit deletion + reintroduction takes the new position). Retry on
-          # non-fast-forward push conflicts so overlapping pushes never strand fragments.
+          # explicit deletion + reintroduction takes the new position). Retry push
+          # failures up to 5 times so concurrent pushes do not strand fragments.
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             git reset --hard origin/main
@@ -196,7 +211,7 @@ jobs:
             if git push origin HEAD:refs/heads/main; then
               exit $rc
             fi
-            echo "Non-fast-forward push conflict (attempt $attempt/5); reloading origin/main and retrying..." >&2
+            echo "Push failed (attempt $attempt/5); reloading origin/main and retrying..." >&2
           done
           echo "::error::Failed to push ledger merge after 5 attempts" >&2
           exit 1
@@ -204,10 +219,10 @@ jobs:
 
 ## Notes that matter in CI
 
-- **PR jobs are read-only and provisional.** Two open PRs both read `main`'s `eval/ledger.jsonl` snapshot and see the same remaining family alpha. PR verdicts are labeled `PROVISIONAL` in text, JSON, and Markdown comments. Fragments are keyed by PR number and mutation ID (not commit SHA, which changes on rebase or force-push), and `gateadapt ledger merge` on `main` replays explicit fragment paths in merge order under a file lock, refusing any fragment whose spend no longer fits (`exit 1`).
+- **PR jobs are read-only and provisional.** Two open PRs both read `main`'s `eval/ledger.jsonl` snapshot and see the same remaining family alpha. PR verdicts are labeled `PROVISIONAL` in text, JSON, and Markdown comments. Fragments are keyed by PR number and mutation ID (not commit SHA, which changes on rebase or force-push), and `gateadapt ledger merge` on `main` replays explicit fragment paths in merge order under a file lock, refusing any fragment whose spend no longer fits (`exit 1`). Look spending in concurrent direct ledger writes is validated under lock when publishing, not reserved before evaluation, so racing processes can duplicate evaluation work and the loser may abstain at publish.
 - **`compare` vs `admit` ledger scope.** `gateadapt compare` loads prior family alpha budgets from `--ledger` to enforce multiplicity across PRs, but clears `committed` and `deferred` because offline two-arm files only hold scores for the current `(baseline, candidate)` pair and cannot re-measure stacked 4-arm combinations against earlier revisions.
-- **The episode cache is the budget.** Persist it between runs (`actions/cache` above) or every retry pays full price again. Caches are namespaced by task, config, ambient client params (model, temperature, seed), and a hash of the agent's code, so key rotation and agent edits are safe. If your agent spans several files, pass the rest with `--code harness/` so edits there count too.
-- **`admit` is resumable (including after `--budget-usd`).** Kill it mid-measure or hit `--budget-usd` (exit `4`) and completed episodes are flushed to `--cache`. The next run measures only what is missing.
+- **The episode cache is the budget.** Persist it between runs (`actions/cache` above) or every retry pays full price again. Caches are namespaced by task, config, draw slot, ambient client params (model, temperature, seed), and a hash of the agent's code, so key rotation and agent edits are safe. If your agent spans several files, pass the rest with `--code harness/` so edits there count too.
+- **Cache reuse and controlled budget stops.** Reuse an existing `--cache` to skip already saved episodes. Controlled `--budget-usd` stops (exit `4`) flush completed episodes before exiting and roll back the current admission's buffered alpha. Killing a process mid-flight with a signal like `SIGTERM` can lose episodes completed since the last flush.
 - **Stacking needs the ledger.** The committed set and pool budgets are loaded from `ledger.jsonl` on `admit`, so later mutations measure on top of earlier committed ones.
 - **Abstain is unknown, not passed.** It exits `3`, so a pipeline can tell it apart from a commit. The workflow above turns it into a warning; pass `--abstain-ok` to exit `0` instead. Wire `--reserve` for G2 synthesis if you want abstains to try resolving themselves before giving up.
-- **Crash isolation.** Exit semantics are `0` for commit or scope-correct, `1` for reject (or refused fragment merge), `2` for bad input, `3` for abstain, and `4` when your agent's `run()` fails or hits `--budget-usd`. A crash never exits `1`, so it cannot pass for a reject.
+- **Crash isolation.** Handled exit codes are `0` for commit or scope-correct, `1` for reject (or refused fragment merge / audit revocation), `2` for handled bad input, `3` for abstain, and `4` when a runner fails or hits `--budget-usd`. Unexpected exceptions are not guaranteed to follow this table, and any non-empty `GATEADAPT_DEBUG` re-raises tracebacks.

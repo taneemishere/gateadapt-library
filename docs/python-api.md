@@ -13,7 +13,7 @@ gate = Gate(
     reserve=load_tasks("tasks_reserve.jsonl"),   # consumable item pool for G2 synthesis
     # generate=my_forge,                         # OR a callable (region_fn, n, rng) -> [Task]
     draws=3, alpha=0.05, seed=0,
-    looks=4, items_per_round=24,                 # G2: synthesis rounds, fresh items per round
+    looks=4, items_per_round=24,                 # total budgeted looks (dev + up to 3 G2 rounds)
     cache_path="episodes.json", ledger_path="ledger.jsonl",
 )
 
@@ -39,17 +39,17 @@ gate.artifact_state("deferred-thing")
 gate.artifact_states()   # every known artifact, same shape
 ```
 
-Subsequent `admit` calls measure each candidate stacked on the committed harness. The base arm is the current admitted state, so a second commit must beat the first, not the unmutated origin.
+Subsequent `admit` calls measure each candidate stacked on the current committed harness (the base arm is the admitted state, not the unmutated origin). In superiority mode a second commit must beat the current committed set; in non-inferiority mode it must stay within `-margin` of it.
 
 For offline comparison or external runners from Python, `gateadapt` also exports `compare_runs(base, cand, ...)`, `load_eval_run(path)`, and `command_run(cmd)`.
 
-`gateadapt status --ledger ledger.jsonl` prints the same lifecycle map from the command line (pass `--json` for machines). It lists every artifact the ledger knows, its state, and its details (partner for conditional commits, retry count for deferred). States are `committed`, `conditional`, `deferred`, `expired`, `revoked`, `rejected`, and `unknown`. Live membership wins over history, so a revoked-then-recommitted artifact reads `committed`, and every `Decision.detail["state_after"]` carries the post-verdict state.
+`gateadapt status --ledger ledger.jsonl` prints the same lifecycle map from the command line (pass `--json` for machines). It lists only artifacts known to the ledger, along with their state and details (partner for conditional commits, retry count for deferred). States are `committed`, `conditional`, `deferred`, `expired`, `revoked`, `rejected`, and `unknown` (`gate.artifact_state("never-seen")` returns `LifecycleState.UNKNOWN`). Live membership wins over history, so a revoked-then-recommitted artifact reads `committed`, and every `Decision.detail["state_after"]` carries the post-verdict state.
 
 ## Inputs
 
 ### Tasks (JSONL)
 
-One JSON object per line. `id` is required, `tags` is the scope feature surface, and everything else is passed through to `run` as `task.data`.
+One JSON object per line. `id` (or alias `task_id`) is required, `tags` (or alias `features`) defines the scope feature surface, and all other fields are passed through to `run` as `task.data` (those reserved keys are stripped from `task.data`).
 
 ```jsonl
 {"id": "t-001", "tags": {"type": "refusal", "domain": "acme"}, "question": "...", "p": 0.52}
@@ -88,9 +88,9 @@ tags.difficulty in ["easy", "medium"]
 | code | meaning |
 |---|---|
 | `0` | commit or scope-corrected (and abstain with `--abstain-ok`) |
-| `1` | reject, or refused fragment merge in `ledger merge` |
-| `2` | bad input (missing or unparseable file, bad scope, duplicate or shared task IDs, mismatched `compare` task sets, invalid pricing or telemetry, corrupt cache or ledger, or missing ledger path for `status` or `audit`) |
-| `3` | abstain (not enough evidence) |
-| `4` | agent failure (`run()` or `--cmd` failed, returned a score outside `[0, 1]`, module failed to import, `generate()` raised, or `--budget-usd` stopped execution before dispatch) |
+| `1` | policy or structural rejection (`reject`, including G0 rejections such as unknown scope features), at least one revocation in `audit`, or a refused fragment merge in `ledger merge` |
+| `2` | handled input error (missing or unparseable file, malformed scope syntax, missing runner file/module/callable, duplicate or shared task IDs, mismatched `compare` task sets, invalid CLI pricing or telemetry such as negative cost, corrupt cache or ledger, or missing ledger path for `status` or `audit`) |
+| `3` | abstain (`abstain_with_record`, not enough evidence) |
+| `4` | handled execution error (`run()` or `--cmd` failed or returned an invalid score outside `[0, 1]`, an existing runner module failed during import including bad env pricing inside `examples/live_agent.py`, `generate()` raised, or `--budget-usd` stopped execution before dispatch) |
 
-Errors print one line (`gateadapt: error: ...`) with no traceback. Set `GATEADAPT_DEBUG=1` to see the traceback. `sequence` reports where each artifact ended, so a promoted abstain counts as passed and a revoked commit as failed. `gateadapt --version` prints the installed version.
+Handled errors print one line (`gateadapt: error: ...`) with no traceback. Unexpected exceptions are not guaranteed to follow this table. Setting `GATEADAPT_DEBUG` to any non-empty value re-raises tracebacks and alters normal exit handling. `sequence` reports where each artifact ended, so a promoted abstain counts as passed and a revoked commit as failed. `gateadapt --version` prints the installed version.

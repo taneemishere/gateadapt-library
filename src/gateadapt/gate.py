@@ -57,6 +57,7 @@ from .multiplicity import AlphaPool
 from .mutation import apply_mutation, effective_config
 from .scope import evaluate, infer_spec, to_jsonable, validate
 from .stats import (
+    MIN_NI_MARGIN,
     ConditionalResult,
     PairedResult,
     below_target_p,
@@ -66,6 +67,7 @@ from .stats import (
     fisher_p,
     gap_p,
     inferiority_p,
+    non_inferiority_feasibility,
     non_inferiority_needed,
     non_inferiority_p,
     sign_needed,
@@ -194,12 +196,22 @@ class Gate:
             raise InputError(
                 f"unknown mode {mode!r}; expected 'superiority' or 'non_inferior'"
             )
+        if isinstance(margin, bool):
+            raise InputError(
+                f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
+            )
         try:
             margin_f = float(margin)
         except (TypeError, ValueError) as e:
-            raise InputError(f"non-inferiority margin must be a number in (0, 1), got {margin!r}") from e
-        if norm_mode == "non_inferior" and not (0.0 < margin_f < 1.0):
-            raise InputError(f"non-inferiority margin must be in (0, 1), got {margin!r}")
+            raise InputError(
+                f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
+            ) from e
+        if norm_mode == "non_inferior" and (
+            not math.isfinite(margin_f) or not (MIN_NI_MARGIN <= margin_f < 1.0)
+        ):
+            raise InputError(
+                f"non-inferiority margin must be in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
+            )
         self.workers = int(workers)
         self.trials = int(trials)
         if pass_k is not None and int(pass_k) < 1:
@@ -1532,6 +1544,9 @@ class Gate:
             need = non_inferiority_needed(m, self.margin, alpha=alpha1)
             unit = "items"
             at_effect = self.margin
+            base_detail["ni_feasibility"] = non_inferiority_feasibility(
+                m.n, self.margin, binary=m.binary, alpha=alpha1
+            )
         elif m.decides_by_sign_test:
             # the deciding statistic here is the exact sign test, so the
             # honest hint is extra decisive pairs at the look's alpha, not

@@ -13,6 +13,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import math
 import os
 import sys
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ from .ledger import fragment_key, merge_fragments, write_fragment
 from .models import LifecycleState, Mutation, Verdict
 from .replay import format_replay, replay
 from .report import format_json, format_junit, format_markdown
-from .stats import tasks_needed
+from .stats import MIN_NI_MARGIN, tasks_needed
 from .surface import code_fingerprint
 
 EXIT_PASS, EXIT_REJECT, EXIT_INPUT, EXIT_ABSTAIN, EXIT_AGENT = 0, 1, 2, 3, 4
@@ -256,6 +257,22 @@ def _print_verdict(d) -> None:
             )
             parts.append(f"~{n['need']} more {what} at ±{n['at_effect']:.2f}")
         print(f"  underpowered: have {n['have']} in-scope · need " + " · ".join(parts))
+    ni_feas = det.get("ni_feasibility")
+    if isinstance(ni_feas, dict) and not ni_feas.get("zero_diff_feasible", True):
+        method = ni_feas.get("method", "non_inferior")
+        min_m = ni_feas.get("min_margin_at_n")
+        min_n = ni_feas.get("min_n_for_margin")
+        margin_v = ni_feas.get("margin")
+        n_v = ni_feas.get("n")
+        if isinstance(min_m, int | float) and min_m < 1.0:
+            at_n_msg = f"need margin > {min_m:.4f} at n={n_v}"
+        else:
+            at_n_msg = f"no margin < 1.0 is certifiable at n={n_v}"
+        n_msg = f", or n >= {min_n} for margin {margin_v:g}" if min_n is not None else ""
+        print(
+            f"  infeasible margin: {method} cannot certify margin {margin_v:g} at n={n_v} "
+            f"(alpha={ni_feas.get('alpha', 0.05):g}) even at zero diff; {at_n_msg}{n_msg}"
+        )
     if det.get("reason") == "family_budget_exhausted":
         print(
             f"  reason: family {det.get('family', '?')!r} has spent its alpha budget on "
@@ -504,9 +521,23 @@ def cmd_audit(args) -> int:
 
 
 def cmd_power(args) -> int:
+    if not (math.isfinite(args.effect) and MIN_NI_MARGIN <= abs(args.effect) <= 1.0):
+        raise InputError(
+            f"--effect must be finite with magnitude in [{MIN_NI_MARGIN:g}, 1], got {args.effect!r}"
+        )
+    if not (math.isfinite(args.base) and 0.0 <= args.base <= 1.0):
+        raise InputError(f"--base must be in [0, 1], got {args.base!r}")
+    if not (math.isfinite(args.alpha) and 0.0 < args.alpha < 1.0):
+        raise InputError(f"--alpha must be in (0, 1), got {args.alpha!r}")
+    if not (math.isfinite(args.power) and 0.0 < args.power < 1.0):
+        raise InputError(f"--power must be in (0, 1), got {args.power!r}")
     need = tasks_needed(
         effect=args.effect, base=args.base, alpha=args.alpha, power=args.power, stat=args.stat
     )
+    if need <= 0:
+        raise InputError(
+            f"cannot estimate paired tasks needed for effect={args.effect!r}, base={args.base!r}"
+        )
     print(f"paired tasks needed: {need} "
           f"(effect ±{args.effect}, base {args.base}, α {args.alpha}, power {args.power}, {args.stat}-test)")
     if args.tasks:
@@ -700,7 +731,7 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
         "--margin",
         type=float,
         default=0.02,
-        help="non-inferiority margin in (0, 1) (default 0.02)",
+        help=f"non-inferiority margin in [{MIN_NI_MARGIN:g}, 1) (default 0.02)",
     )
     p.add_argument("--max-cost", type=float, metavar="USD", help="ceiling on candidate mean cost per task")
     p.add_argument(
