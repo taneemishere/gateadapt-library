@@ -108,7 +108,8 @@ jobs:
         run: |
           # Publish ONLY the fragment onto the exact evaluated PR head SHA via a
           # clean worktree. Reject if the remote PR head moved while the job ran,
-          # and use an explicit non-force push so any later move is also rejected.
+          # and push with an exact HEAD_SHA lease so moves, rewinds, and deletes
+          # after the check are rejected atomically.
           if ! compgen -G "/tmp/pr-fragments/pr-${PR_NUMBER}-*.json" >/dev/null; then exit 0; fi
           git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
           REMOTE_SHA=$(git rev-parse "refs/remotes/origin/${HEAD_REF}")
@@ -125,7 +126,7 @@ jobs:
           git -C /tmp/pr-head add eval/ledger.d/
           if ! git -C /tmp/pr-head diff --cached --quiet; then
             git -C /tmp/pr-head commit -m "gateadapt: update PR #${PR_NUMBER} fragment [skip ci]"
-            git -C /tmp/pr-head push origin "HEAD:refs/heads/${HEAD_REF}"
+            git -C /tmp/pr-head push --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}" origin "HEAD:refs/heads/${HEAD_REF}"
           fi
 ```
 
