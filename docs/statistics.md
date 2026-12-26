@@ -1,6 +1,6 @@
 # Architecture, statistics, and limits
 
-## Pipeline and statistical methods (v0.8)
+## Pipeline and statistical methods
 
 - **Multi-trial case-clustered statistics (`--trials k`).** Keeps the task as the paired unit (`n = len(tasks)`, never `sum(k_i)`). Multi-trial superiority uses an exact sign-flip permutation test on per-task mean diffs (exact meet-in-the-middle enumeration for `m <= 20` non-zero diffs, and deterministic Phipson-Smyth `(ge + 1) / (B + 1)` Monte Carlo for larger panels) with a level-matched inversion CI pinned to agree with `p < alpha` at `0`. Multi-trial non-inferiority uses Maurer-Pontil empirical Bernstein on per-task means. Power hints count tasks, and unbiased `pass@k` and `pass^k` (`--pass-k`) are reported for information only on paired binary eligible tasks.
 - **Hard pre-dispatch spend cap (`--budget-usd`).** Thread-safe pre-dispatch reservation across `--workers N`, with cache flushing and exit `4` on stop so reruns resume without paying twice. Supports provider pricing on `ChatClient` (`input_cost_per_1m`, `output_cost_per_1m`, `cost_per_call_usd`, `model_pricing`) and explicit `--max-call-cost-usd` and `--max-generate-cost-usd` ceilings for custom runners and generators.

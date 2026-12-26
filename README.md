@@ -84,15 +84,6 @@ We ran 288 live episodes (24 tasks, 3 trials per task, 4 arms) on Terminal-Bench
 | Scaffold fix, 34 to 5 timeouts (PR 3) | Single-trial variance shows only +4.2pp on trial 0 | `COMMIT` (`0`), or `REJECT` (`1`) at `--max-cost 0.06` | `diff = +18.1pp`, `p = 0.0391`, `pass@3` 62.5% to 75.0%, p95 -47.9% |
 | 3 concurrent PRs in one family, `wealth=0.09` (PR 4) | Separate CI jobs spend past the family budget | `ledger merge` refuses `#103` (`1`) | `#101` and `#102` exhaust family alpha; provisional `#103` is refused at merge |
 
-## Features in v0.8
-
-- **Multi-trial task-clustered tests (`--trials k`, `--pass-k K`).** The task stays the paired unit (`n = len(tasks)`). Multi-trial superiority uses an exact sign-flip permutation test; multi-trial non-inferiority uses Maurer-Pontil empirical Bernstein. Power hints count tasks, and unbiased `pass@k` and `pass^k` are reported as informational numbers.
-- **Offline adapters and external commands (`compare`, `--cmd`).** Reads Inspect AI, promptfoo, Harbor, CTRF, JSONL, and CSV logs directly, or drives non-Python agents over stdin/stdout JSON.
-- **Non-inferiority and guardrails.** Supports `--mode non-inferior --margin M` with paired `--max-cost`, `--max-p95-latency-ms`, percentage increase caps, and `--zero-tolerance` safety rules.
-- **Pre-dispatch spend cap (`--budget-usd`).** Reserves a conservative cost bound per call across `--workers N`, supports token pricing on `ChatClient` and explicit ceilings (`--max-call-cost-usd`) for custom runners, flushes completed episodes to `--cache`, and exits `4` on stop so reruns resume without paying twice.
-- **Cross-PR read-only ledger (`--ledger-read-only`, `ledger merge`).** PR jobs evaluate against `main`'s ledger snapshot and emit deterministic PR-keyed fragments. `gateadapt ledger merge` replays them in merge order on `main` and refuses fragments whose family alpha no longer fits.
-- **Staged lifecycle (`admit`, `sequence`, `audit`, `status`).** Runs schema and leakage checks (G0), paired measurement with transfer probe and scope narrowing (G1), direction-blind fresh synthesis (G2), and pairwise interaction checks, deferred promotion, and drift audits (G3).
-
 ## Exit codes
 
 | code | meaning |
