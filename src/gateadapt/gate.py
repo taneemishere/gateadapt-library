@@ -43,6 +43,9 @@ from .ledger import (
     lifecycle_from_ledger,
     policies_from_ledger,
     pools_from_ledger,
+    read_ledger,
+    rebuild_fdr_pool,
+    validate_and_apply_fdr_steps,
 )
 from .models import (
     STATELESS_KINDS,
@@ -54,7 +57,7 @@ from .models import (
     Task,
     Verdict,
 )
-from .multiplicity import ADDIS, SAFFRON, AlphaPool, OnlineFDRPool
+from .multiplicity import SAFFRON, AlphaPool, OnlineFDRPool
 from .mutation import apply_mutation, effective_config
 from .scope import evaluate, infer_spec, to_jsonable, validate
 from .stats import (
@@ -199,10 +202,24 @@ class Gate:
                 f"unknown mode {mode!r}; expected 'superiority' or 'non_inferior'"
             )
         norm_mult = str(multiplicity).strip().lower().replace("-", "_")
-        if norm_mult not in ("alpha_pool", "saffron", "addis"):
+        if norm_mult == "addis":
+            raise InputError(
+                "multiplicity='addis' is not supported in Gate because ADDIS requires "
+                "null p-values to be conditionally super-uniform given P <= tau < 1, "
+                "which discrete sign/permutation tests do not satisfy; use "
+                "multiplicity='saffron' (online FDR valid for all discrete and continuous tests) "
+                "or 'alpha_pool'"
+            )
+        if norm_mult not in ("alpha_pool", "saffron"):
             raise InputError(
                 f"unknown multiplicity {multiplicity!r}; "
-                "expected 'alpha_pool', 'saffron', or 'addis'"
+                "expected 'alpha_pool' or 'saffron'"
+            )
+        if norm_mult == "saffron" and (generate is not None or reserve is not None):
+            raise InputError(
+                "multiplicity='saffron' cannot be combined with cumulative synthesis "
+                "(--generate / --reserve), which reuses observations across rounds; "
+                "use multiplicity='alpha_pool' for multi-round synthesis"
             )
         self.multiplicity = norm_mult
         if isinstance(margin, bool):
@@ -314,13 +331,10 @@ class Gate:
         )
         self._pools: dict[str, AlphaPool | OnlineFDRPool] = {}
         if ledger_path:
-            if self.multiplicity in ("saffron", "addis"):
-                for fam, fsteps in fdr_steps_from_ledger(ledger_path).items():
-                    pool = self._new_pool()
-                    assert isinstance(pool, OnlineFDRPool)
-                    for fs in fsteps:
-                        if fs.get("algorithm") == self.multiplicity:
-                            pool.observe(fs["p"], discovered=fs["discovered"])
+            if self.multiplicity == "saffron":
+                existing = read_ledger(ledger_path)
+                for fam in fdr_steps_from_ledger(ledger_path):
+                    pool, _ = rebuild_fdr_pool(existing, fam, self.multiplicity, self.alpha)
                     self._pools[fam] = pool
             else:
                 # pool spend/refunds persist too: a family's drained budget must
@@ -428,8 +442,6 @@ class Gate:
     def _new_pool(self) -> AlphaPool | OnlineFDRPool:
         if self.multiplicity == "saffron":
             return SAFFRON(alpha=self.alpha)
-        if self.multiplicity == "addis":
-            return ADDIS(alpha=self.alpha)
         # without an item source only the dev look can ever run, so it
         # prices at wealth/2 (the nominal alpha) instead of a quarter
         looks = self.looks if (self._generate or self._reserve) else 2
@@ -455,12 +467,8 @@ class Gate:
             return
         if isinstance(pool, OnlineFDRPool):
             with ledger_lock(self.ledger_path):
-                fsteps = fdr_steps_from_ledger(self.ledger_path).get(family, [])
-            fresh = self._new_pool()
-            assert isinstance(fresh, OnlineFDRPool)
-            for fs in fsteps:
-                if fs.get("algorithm") == self.multiplicity:
-                    fresh.observe(fs["p"], discovered=fs["discovered"])
+                existing = read_ledger(self.ledger_path)
+            fresh, _ = rebuild_fdr_pool(existing, family, self.multiplicity, self.alpha)
             pool.restore(fresh.snapshot())
             return
         with ledger_lock(self.ledger_path):
@@ -513,22 +521,24 @@ class Gate:
         p_fdr: float,
         *,
         discovered: bool,
+        scope_corrected: bool = False,
         detail: dict[str, Any] | None = None,
     ) -> None:
         if not isinstance(pool, OnlineFDRPool):
             return
         alpha_t, is_disc = pool.observe(p_fdr, discovered=discovered)
-        self._pending_alpha.append(
-            {
-                "event": "fdr_step",
-                "family": family,
-                "algorithm": self.multiplicity,
-                "target_alpha": self.alpha,
-                "alpha": alpha_t,
-                "p": min(1.0, max(0.0, float(p_fdr))),
-                "discovered": is_disc,
-            }
-        )
+        ev: dict[str, Any] = {
+            "event": "fdr_step",
+            "family": family,
+            "algorithm": self.multiplicity,
+            "target_alpha": self.alpha,
+            "alpha": alpha_t,
+            "p": min(1.0, max(0.0, float(p_fdr))),
+            "discovered": is_disc,
+        }
+        if scope_corrected:
+            ev["scope_corrected"] = True
+        self._pending_alpha.append(ev)
         if detail is not None:
             detail["multiplicity"] = self.multiplicity
             detail["fdr_hat"] = round(pool.fdp_hat, 6)
@@ -1512,7 +1522,12 @@ class Gate:
                 if corrected is not None:
                     self._refund(pool, mutation.family_name, alpha1)
                     self._observe_fdr(
-                        pool, mutation.family_name, p1_fdr, discovered=True, detail=base_detail
+                        pool,
+                        mutation.family_name,
+                        p1_fdr,
+                        discovered=True,
+                        scope_corrected=True,
+                        detail=base_detail,
                     )
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
             ok, probe_m, why, gr_probe = self._transfer_probe(
@@ -1547,6 +1562,7 @@ class Gate:
                         mutation.family_name,
                         self._fdr_commit_p(m_in, m_in.p),
                         discovered=True,
+                        scope_corrected=True,
                         detail=base_detail,
                     )
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
@@ -1576,6 +1592,7 @@ class Gate:
                     mutation.family_name,
                     self._fdr_commit_p(m_in, m_in.p),
                     discovered=True,
+                    scope_corrected=True,
                     detail=base_detail,
                 )
                 return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
@@ -1862,33 +1879,52 @@ class Gate:
             with ledger_lock(self.ledger_path):
                 if pending_alpha:
                     fam = mutation.family_name
-                    st = pools_from_ledger(self.ledger_path).get(fam)
-                    live_spent = st["spent"] if st is not None else 0.0
-                    # Replay the full pending spend/refund trace against the
-                    # latest ledger balance so concurrent multi-look admissions
-                    # can never overspend the family budget.
-                    sim_spent = live_spent
-                    fits = True
-                    for ev in pending_alpha:
-                        alpha_ev = float(ev["alpha"])
-                        if ev["event"] == "look_spend":
-                            if self.wealth - sim_spent < alpha_ev - 1e-12:
-                                fits = False
-                                break
-                            sim_spent += alpha_ev
-                        elif ev["event"] == "look_refund":
-                            sim_spent = max(0.0, sim_spent - alpha_ev)
-                    if not fits:
-                        # A concurrent process consumed budget while we measured.
+                    fdr_evs = [ev for ev in pending_alpha if ev.get("event") == "fdr_step"]
+                    if fdr_evs:
+                        live_events = read_ledger(self.ledger_path)
+                        live_pool, rec_t = rebuild_fdr_pool(
+                            live_events, fam, self.multiplicity, self.alpha
+                        )
+                        ok_fdr, fdr_refuse = validate_and_apply_fdr_steps(
+                            live_pool, rec_t, fdr_evs
+                        )
                         pool = self._pools.get(fam)
-                        if pool is not None:
-                            pool._spent = live_spent
-                            pool._look_index = st["looks"] if st is not None else 0
-                        if pre_commit_snap is not None:
-                            self._restore_lifecycle(pre_commit_snap)
-                        verdict = Verdict.ABSTAIN_WITH_RECORD
-                        detail = {"reason": "family_budget_exhausted", "family": fam}
-                        pending_alpha = []
+                        if isinstance(pool, OnlineFDRPool):
+                            pool.restore(live_pool.snapshot())
+                        if not ok_fdr:
+                            if pre_commit_snap is not None:
+                                self._restore_lifecycle(pre_commit_snap)
+                            verdict = Verdict.ABSTAIN_WITH_RECORD
+                            detail = {"family": fam, **fdr_refuse}
+                            pending_alpha = []
+                    else:
+                        st = pools_from_ledger(self.ledger_path).get(fam)
+                        live_spent = st["spent"] if st is not None else 0.0
+                        # Replay the full pending spend/refund trace against the
+                        # latest ledger balance so concurrent multi-look admissions
+                        # can never overspend the family budget.
+                        sim_spent = live_spent
+                        fits = True
+                        for ev in pending_alpha:
+                            alpha_ev = float(ev["alpha"])
+                            if ev["event"] == "look_spend":
+                                if self.wealth - sim_spent < alpha_ev - 1e-12:
+                                    fits = False
+                                    break
+                                sim_spent += alpha_ev
+                            elif ev["event"] == "look_refund":
+                                sim_spent = max(0.0, sim_spent - alpha_ev)
+                        if not fits:
+                            # A concurrent process consumed budget while we measured.
+                            pool = self._pools.get(fam)
+                            if isinstance(pool, AlphaPool):
+                                pool._spent = live_spent
+                                pool._look_index = st["looks"] if st is not None else 0
+                            if pre_commit_snap is not None:
+                                self._restore_lifecycle(pre_commit_snap)
+                            verdict = Verdict.ABSTAIN_WITH_RECORD
+                            detail = {"reason": "family_budget_exhausted", "family": fam}
+                            pending_alpha = []
                 self._publish_non_commit(mutation, verdict, detail)
                 for ev in pending_alpha:
                     _append(self.ledger_path, ev)

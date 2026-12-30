@@ -133,7 +133,7 @@ def pools_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
 
 def fdr_steps_from_ledger(path: str | Path) -> dict[str, list[dict[str, Any]]]:
     """Rebuild per-family online FDR step history (`fdr_step` events) from the
-    ledger so SAFFRON / ADDIS state carries across processes and CI runs."""
+    ledger so SAFFRON state carries across processes and CI runs."""
     steps: dict[str, list[dict[str, Any]]] = {}
     for ev in read_ledger(path):
         if ev.get("event") != "fdr_step":
@@ -148,9 +148,112 @@ def fdr_steps_from_ledger(path: str | Path) -> dict[str, list[dict[str, Any]]]:
                 "p": float(ev.get("p", 1.0)),
                 "discovered": bool(ev.get("discovered", False)),
                 "target_alpha": float(ev.get("target_alpha", 0.05)),
+                "scope_corrected": bool(ev.get("scope_corrected", False)),
             }
         )
     return steps
+
+
+def rebuild_fdr_pool(
+    events: Sequence[dict[str, Any]],
+    family: str,
+    algorithm: str,
+    target_alpha: float,
+) -> tuple[Any, float | None]:
+    """Authoritative online-FDR pool reconstruction shared by Gate and
+    `merge_fragments`.
+
+    Returns `(pool, recorded_target_alpha)` where `recorded_target_alpha` is
+    `None` if the family has no prior `fdr_step` events for `algorithm`.
+    Raises `InputError` if recorded history for `(family, algorithm)` used a
+    different `target_alpha` (changing `--alpha` mid-stream would rewrite
+    past discovery thresholds).
+    """
+    from .multiplicity import ADDIS, SAFFRON
+
+    fam_steps = [
+        ev
+        for ev in events
+        if ev.get("event") == "fdr_step"
+        and str(ev.get("family", "")) == family
+        and str(ev.get("algorithm", "saffron")) == algorithm
+    ]
+    recorded_target: float | None = None
+    if fam_steps:
+        recorded_target = float(fam_steps[0].get("target_alpha", target_alpha))
+        if abs(recorded_target - float(target_alpha)) > 1e-12:
+            raise InputError(
+                f"family {family!r} ({algorithm}) already recorded at target alpha "
+                f"{recorded_target:g}; cannot switch to {float(target_alpha):g} "
+                "(keep --alpha fixed for this family or start a new --family)"
+            )
+    eff_target = recorded_target if recorded_target is not None else float(target_alpha)
+    pool = ADDIS(alpha=eff_target) if algorithm == "addis" else SAFFRON(alpha=eff_target)
+    for ev in fam_steps:
+        ev_target = float(ev.get("target_alpha", eff_target))
+        if abs(ev_target - eff_target) > 1e-12:
+            raise InputError(
+                f"ledger has inconsistent target_alpha values for family {family!r} "
+                f"({eff_target:g} vs {ev_target:g})"
+            )
+        pool.observe(float(ev.get("p", 1.0)), discovered=bool(ev.get("discovered", False)))
+    return pool, recorded_target
+
+
+def validate_and_apply_fdr_steps(
+    pool: Any,
+    recorded_target: float | None,
+    fdr_events: Sequence[dict[str, Any]],
+) -> tuple[bool, dict[str, Any]]:
+    """Replay pending `fdr_step` events against `pool` atomically.
+
+    Shared by both writable-ledger publication (`Gate._record`) and cross-PR
+    `merge_fragments`. Refuses if:
+    - a step's `target_alpha` disagrees with the family's recorded target;
+    - a `scope_corrected` step's authoritative `alpha_now` dropped below the
+      threshold `alpha` it was evaluated at (subgroup + gap tests need fresh
+      re-evaluation); or
+    - a `discovered=True` step's `p` no longer clears `alpha_now`.
+    """
+    snap = pool.snapshot()
+    eff_target = recorded_target if recorded_target is not None else float(pool.alpha)
+    for ev in fdr_events:
+        algo = str(ev.get("algorithm", "saffron"))
+        ev_target = float(ev.get("target_alpha", eff_target))
+        if abs(ev_target - eff_target) > 1e-12:
+            pool.restore(snap)
+            return False, {
+                "reason": "fdr_target_mismatch",
+                "algorithm": algo,
+                "expected_alpha": eff_target,
+                "fragment_alpha": ev_target,
+            }
+        alpha_now = pool.peek_alpha()
+        alpha_ev = float(ev.get("alpha", 0.0))
+        p_ev = float(ev.get("p", 1.0))
+        disc_ev = bool(ev.get("discovered", False))
+        scope_corr = bool(ev.get("scope_corrected", False))
+        if scope_corr and alpha_now < alpha_ev - 1e-12:
+            pool.restore(snap)
+            return False, {
+                "reason": "fdr_level_changed",
+                "algorithm": algo,
+                "p": round(p_ev, 6),
+                "alpha_fragment": round(alpha_ev, 6),
+                "alpha_now": round(alpha_now, 6),
+                "scope_corrected": True,
+            }
+        if disc_ev and p_ev > alpha_now + 1e-12:
+            pool.restore(snap)
+            return False, {
+                "reason": "fdr_level_changed",
+                "algorithm": algo,
+                "p": round(p_ev, 6),
+                "alpha_fragment": round(alpha_ev, 6),
+                "alpha_now": round(alpha_now, 6),
+            }
+        pool.observe(p_ev, discovered=disc_ev)
+    return True, {}
 
 
 def policies_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
@@ -418,15 +521,15 @@ def merge_fragments(
             if ev.get("fragment_key")
         }
         pools: dict[str, dict[str, Any]] = {}
-        fdr_pools: dict[tuple[str, str], Any] = {}
-        from .multiplicity import ADDIS, SAFFRON
+        fdr_pools: dict[tuple[str, str], tuple[Any, float | None]] = {}
 
-        def _get_fdr_pool(family: str, algo: str, target_alpha: float) -> Any:
+        def _get_fdr_pool(family: str, algo: str, target_alpha: float) -> tuple[Any, float | None]:
             key = (family, algo)
             if key not in fdr_pools:
-                fdr_pools[key] = (
-                    ADDIS(alpha=target_alpha) if algo == "addis" else SAFFRON(alpha=target_alpha)
-                )
+                from .multiplicity import ADDIS, SAFFRON
+
+                p_obj = ADDIS(alpha=target_alpha) if algo == "addis" else SAFFRON(alpha=target_alpha)
+                fdr_pools[key] = (p_obj, None)
             return fdr_pools[key]
 
         for ev in existing_events:
@@ -439,9 +542,12 @@ def merge_fragments(
                 else:
                     st["spent"] = max(0.0, st["spent"] - float(ev["alpha"]))
             elif kind == "fdr_step":
+                fam_ev = str(ev["family"])
                 algo = str(ev.get("algorithm", "saffron"))
                 t_alpha = float(ev.get("target_alpha", 0.05))
-                fp_obj = _get_fdr_pool(str(ev["family"]), algo, t_alpha)
+                fp_obj, rec_t = _get_fdr_pool(fam_ev, algo, t_alpha)
+                if rec_t is None:
+                    fdr_pools[(fam_ev, algo)] = (fp_obj, t_alpha)
                 fp_obj.observe(float(ev.get("p", 1.0)), discovered=bool(ev.get("discovered", False)))
 
         for fp, frag in loaded:
@@ -467,7 +573,7 @@ def merge_fragments(
             sim_looks = int(st["looks"])
             fits = True
             refuse_info: dict[str, Any] = {}
-            fdr_snaps: dict[tuple[str, str], dict[str, Any]] = {}
+            fdr_snaps: dict[tuple[str, str], tuple[dict[str, Any], float | None]] = {}
 
             for ev in frag["events"]:
                 kind = ev.get("event")
@@ -487,31 +593,32 @@ def merge_fragments(
                     sim_looks += 1
                 elif kind == "look_refund":
                     sim_spent = max(0.0, sim_spent - float(ev["alpha"]))
-                elif kind == "fdr_step":
-                    algo = str(ev.get("algorithm", "saffron"))
-                    t_alpha = float(ev.get("target_alpha", 0.05))
+
+            if fits:
+                fdr_by_algo: dict[str, list[dict[str, Any]]] = {}
+                for ev in frag["events"]:
+                    if ev.get("event") == "fdr_step":
+                        algo = str(ev.get("algorithm", "saffron"))
+                        fdr_by_algo.setdefault(algo, []).append(ev)
+                for algo, fevs in fdr_by_algo.items():
+                    t_alpha = float(fevs[0].get("target_alpha", 0.05))
                     key = (fam, algo)
-                    fp_obj = _get_fdr_pool(fam, algo, t_alpha)
+                    fp_obj, rec_t = _get_fdr_pool(fam, algo, t_alpha)
                     if key not in fdr_snaps:
-                        fdr_snaps[key] = fp_obj.snapshot()
-                    alpha_now = fp_obj.peek_alpha()
-                    p_ev = float(ev.get("p", 1.0))
-                    disc_ev = bool(ev.get("discovered", False))
-                    if disc_ev and p_ev > alpha_now + 1e-12:
+                        fdr_snaps[key] = (fp_obj.snapshot(), rec_t)
+                    ok, info = validate_and_apply_fdr_steps(fp_obj, rec_t, fevs)
+                    if not ok:
                         fits = False
-                        refuse_info = {
-                            "reason": "fdr_level_changed",
-                            "algorithm": algo,
-                            "p": round(p_ev, 6),
-                            "alpha_fragment": round(float(ev.get("alpha", 0.0)), 6),
-                            "alpha_now": round(alpha_now, 6),
-                        }
+                        refuse_info = info
                         break
-                    fp_obj.observe(p_ev, discovered=disc_ev)
+                    if rec_t is None:
+                        fdr_pools[key] = (fp_obj, t_alpha)
 
             if not fits:
-                for key, snap in fdr_snaps.items():
-                    fdr_pools[key].restore(snap)
+                for key, (snap, old_rec) in fdr_snaps.items():
+                    fp_obj, _ = fdr_pools[key]
+                    fp_obj.restore(snap)
+                    fdr_pools[key] = (fp_obj, old_rec)
                 refused.append({
                     "path": str(fp),
                     "pr_number": pr_num,

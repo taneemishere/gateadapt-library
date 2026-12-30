@@ -199,7 +199,7 @@ def test_online_fdr_monte_carlo_calibration():
 
 
 def test_gate_online_fdr_persistence_and_rollback(tmp_path: Path):
-    """Gate(multiplicity='addis') persists fdr_step events across processes and rolls back on AgentError."""
+    """Gate(multiplicity='saffron') persists fdr_step events across processes and rolls back on AgentError."""
     ledger = tmp_path / "ledger.jsonl"
     tasks = [Task(id=f"t{i}", tags={}, data={}) for i in range(24)]
 
@@ -213,11 +213,11 @@ def test_gate_online_fdr_persistence_and_rollback(tmp_path: Path):
             return 0.0
         return 0.5
 
-    g1 = Gate(run=run, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="addis")
-    # Bad PR: rejected, ADDIS discards p=1.0 at zero wealth cost
+    g1 = Gate(run=run, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="saffron")
+    # Bad PR: rejected, recorded as non-discovery
     d_bad = g1.admit({"mode": "base"}, Mutation(id="m_bad", kind="prompt_patch", patch={"mode": "bad"}, family="f1"))
     assert d_bad.verdict == Verdict.REJECT
-    assert d_bad.detail["multiplicity"] == "addis"
+    assert d_bad.detail["multiplicity"] == "saffron"
 
     # Crashed PR: rolls back without writing fdr_step
     with pytest.raises(AgentError):
@@ -225,14 +225,144 @@ def test_gate_online_fdr_persistence_and_rollback(tmp_path: Path):
     fdr_events = [e for e in read_ledger(ledger) if e.get("event") == "fdr_step"]
     assert len(fdr_events) == 1
 
-    # Fresh process reloads ADDIS state from ledger and commits a strong PR
-    g2 = Gate(run=run, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="addis")
+    # Fresh process reloads SAFFRON state from ledger and commits a strong PR
+    g2 = Gate(run=run, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="saffron")
     d_good = g2.admit({"mode": "base"}, Mutation(id="m_good", kind="prompt_patch", patch={"mode": "good"}, family="f1"))
     assert d_good.verdict == Verdict.COMMIT
     assert d_good.detail["fdr_hat"] <= 0.05
     fdr_events_2 = [e for e in read_ledger(ledger) if e.get("event") == "fdr_step"]
     assert len(fdr_events_2) == 2
     assert fdr_events_2[-1]["discovered"] is True
+
+
+def test_devin_review_fixes_addis_synthesis_and_discrete_binary_calibration(tmp_path: Path):
+    """Regressions for Devin Review #1 & #4: Gate rejects ADDIS and cumulative synthesis with SAFFRON;
+    11-pair discrete binary sign-test null stream through Gate(SAFFRON) stays calibrated."""
+    tasks = [Task(id=f"t{i}", tags={}, data={}) for i in range(11)]
+    reserve = [Task(id=f"r{i}", tags={}, data={}) for i in range(11)]
+
+    with pytest.raises(InputError, match="addis"):
+        Gate(run=lambda t, c: 0.0, dev=tasks, multiplicity="addis")
+
+    with pytest.raises(InputError, match="synthesis"):
+        Gate(run=lambda t, c: 0.0, dev=tasks, reserve=reserve, multiplicity="saffron")
+
+    with pytest.raises(InputError, match="synthesis"):
+        Gate(run=lambda t, c: 0.0, dev=tasks, generate=lambda fn, n, rng: [], multiplicity="saffron")
+
+    # 11 fair binary discordances per comparison through actual Gate(multiplicity='saffron')
+    rng = random.Random(2026)
+    false_commits = 0
+    n_streams = 80
+    for s in range(n_streams):
+        g = Gate(run=lambda t, c: 0.0, dev=tasks, alpha=0.05, min_n=8, multiplicity="saffron")
+        committed_any = False
+        for k in range(25):
+            mid = f"s{s}_m{k}"
+            flips = [1 if rng.random() < 0.5 else 0 for _ in range(11)]
+            g.surface.run = (
+                lambda _flips=flips: lambda t, c: (
+                    (0.0 if c.get("mid") is None else 1.0)
+                    if _flips[int(t.id[1:])]
+                    else (1.0 if c.get("mid") is None else 0.0)
+                )
+            )()
+            d = g.admit({}, Mutation(id=mid, kind="prompt_patch", patch={"mid": mid}, family="bin11"))
+            if d.verdict in (Verdict.COMMIT, Verdict.SCOPE_CORRECT):
+                committed_any = True
+        if committed_any:
+            false_commits += 1
+    assert false_commits / n_streams <= 0.05
+
+
+def test_devin_review_writable_ledger_concurrent_fdr_revalidation(tmp_path: Path):
+    """Regression for Devin Review #2: overlapping writable-ledger SAFFRON admissions cannot
+    publish a stale commit after another admission lowers alpha_t below its p-value."""
+    ledger = tmp_path / "ledger.jsonl"
+    tasks = [Task(id=f"t{i}", tags={}, data={}) for i in range(20)]
+
+    # Admission B measures 10 wins, 0 losses (p = 0.001953 < alpha_1 = 0.00547).
+    # While B is mid-measurement, Admission A finishes a non-candidate (12 wins, 8 losses,
+    # p = 0.5034 > lam = 0.5), lowering alpha_2 to 0.00180 < 0.001953.
+    injected = {"done": False}
+
+    def run_a(t: Task, cfg: dict) -> float:
+        i = int(t.id[1:])
+        base = 0.0 if i < 12 else 1.0
+        if cfg.get("cand"):
+            return 1.0 if i < 12 else 0.0
+        return base
+
+    def run_b(t: Task, cfg: dict) -> float:
+        if not injected["done"]:
+            injected["done"] = True
+            ga = Gate(run=run_a, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="saffron")
+            da = ga.admit({}, Mutation(id="pr-a", kind="prompt_patch", patch={"cand": True}, family="fam"))
+            assert da.verdict == Verdict.ABSTAIN_WITH_RECORD
+        i = int(t.id[1:])
+        base = 0.0 if i < 12 else 1.0
+        if cfg.get("cand"):
+            return 1.0 if i < 10 else base
+        return base
+
+    gb = Gate(run=run_b, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="saffron")
+    db = gb.admit({}, Mutation(id="pr-b", kind="prompt_patch", patch={"cand": True}, family="fam"))
+    assert db.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert db.detail["reason"] == "fdr_level_changed"
+    assert not any(m.id == "pr-b" for m in gb.committed)
+
+
+def test_devin_review_stale_scope_correct_and_target_alpha_mismatch(tmp_path: Path):
+    """Regressions for Devin Review #3 & #5: stale scope_correct fragments are refused when
+    alpha_t drops, and mid-stream --alpha changes fail closed in Gate and merge_fragments."""
+    ledger = tmp_path / "ledger.jsonl"
+    tasks = [
+        Task(id=f"a{i}", tags={"grp": "A"}, data={}) for i in range(11)
+    ] + [
+        Task(id=f"b{i}", tags={"grp": "B"}, data={}) for i in range(11)
+    ]
+
+    # Fragment 1: homogeneous non-candidate (6 wins, 5 losses in A; 6 wins, 5 losses in B -> p = 0.83 > 0.5)
+    def run_noop(t: Task, cfg: dict) -> float:
+        idx = int(t.id[1:])
+        win = idx < 6
+        if cfg.get("cand"):
+            return 1.0 if win else 0.0
+        return 0.0 if win else 1.0
+
+    g1 = Gate(run=run_noop, dev=tasks, ledger_path=str(ledger), ledger_read_only=True, alpha=0.05, multiplicity="saffron")
+    d1 = g1.admit({}, Mutation(id="pr1-noop", kind="prompt_patch", patch={"cand": True}, family="fam"))
+    assert d1.verdict == Verdict.ABSTAIN_WITH_RECORD
+    p1 = write_fragment(tmp_path / "f1.json", {**g1.last_fragment, "pr_number": 201})
+
+    # Fragment 2: 11 wins in A, 11 losses in B -> SCOPE_CORRECT at alpha_1 = 0.00547 (subgroup p = 0.000977)
+    def run_sc(t: Task, cfg: dict) -> float:
+        if t.tags["grp"] == "A":
+            return 1.0 if cfg.get("cand") else 0.0
+        return 0.0 if cfg.get("cand") else 1.0
+
+    g2 = Gate(run=run_sc, dev=tasks, ledger_path=str(ledger), ledger_read_only=True, alpha=0.05, multiplicity="saffron")
+    d2 = g2.admit({}, Mutation(id="pr2-sc", kind="prompt_patch", patch={"cand": True}, family="fam"))
+    assert d2.verdict == Verdict.SCOPE_CORRECT
+    p2 = write_fragment(tmp_path / "f2.json", {**g2.last_fragment, "pr_number": 202})
+
+    # Merge PR 201 then PR 202: PR 202 must be REFUSED because alpha dropped from 0.00547 to 0.00180
+    res = merge_fragments(ledger, [p1, p2])
+    assert len(res["merged"]) == 1
+    assert len(res["refused"]) == 1
+    assert res["refused"][0]["reason"] == "fdr_level_changed"
+    assert res["refused"][0]["scope_corrected"] is True
+
+    # Finding #5: changing --alpha from 0.05 to 0.10 on the same family fails closed in Gate AND merge_fragments
+    with pytest.raises(InputError, match="target alpha"):
+        Gate(run=run_noop, dev=tasks, ledger_path=str(ledger), alpha=0.10, multiplicity="saffron")
+
+    g3 = Gate(run=run_noop, dev=tasks, alpha=0.10, multiplicity="saffron", ledger_read_only=True)
+    g3.admit({}, Mutation(id="pr3-wrong-alpha", kind="prompt_patch", patch={"cand": True}, family="fam"))
+    p3 = write_fragment(tmp_path / "f3.json", {**g3.last_fragment, "pr_number": 203})
+    res3 = merge_fragments(ledger, [p3])
+    assert len(res3["refused"]) == 1
+    assert res3["refused"][0]["reason"] == "fdr_target_mismatch"
 
 
 def test_cross_pr_online_fdr_fragment_merge_refuses_stale_commit(tmp_path: Path, capsys):

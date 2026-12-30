@@ -762,9 +762,9 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--multiplicity",
-        choices=("alpha-pool", "alpha_pool", "saffron", "addis"),
+        choices=("alpha-pool", "alpha_pool", "saffron"),
         default="alpha-pool",
-        help="multiplicity policy: alpha-pool (default), saffron (online FDR), or addis (online FDR with discarding)",
+        help="multiplicity policy: alpha-pool (default) or saffron (online FDR)",
     )
 
 
@@ -824,6 +824,13 @@ def cmd_ledger_merge(args) -> int:
                     f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
                     f"family {item['family']} {item['algorithm']} threshold is now "
                     f"{item['alpha_now']:.6f}, fragment p={item['p']:.6f})",
+                    file=sys.stderr,
+                )
+            elif item.get("reason") == "fdr_target_mismatch":
+                print(
+                    f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
+                    f"family {item['family']} {item['algorithm']} target alpha is "
+                    f"{item['expected_alpha']:g}, fragment used {item['fragment_alpha']:g})",
                     file=sys.stderr,
                 )
             else:

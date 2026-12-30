@@ -11,10 +11,12 @@ Provides three explicit, provable policies:
    online FDR control with wealth replenishment on discoveries (commits).
    Adapts to the proportion of non-nulls via candidate threshold ``lam``.
 
-3. ``ADDIS`` (Tian & Ramdas, NeurIPS 2019): genuine online FDR control with
-   adaptive discarding (``tau``) in addition to candidate thresholding
-   (``lam``), regaining power when null p-values are conservative (e.g.
-   discrete sign tests, betting martingales, or one-sided commit tests).
+3. ``ADDIS`` (Tian & Ramdas, NeurIPS 2019): standalone online FDR controller
+   with adaptive discarding (``tau``) in addition to candidate thresholding
+   (``lam``). Requires null p-values to be conditionally super-uniform given
+   ``P <= tau`` (Tian & Ramdas 2019, Eq. 6), which holds for continuous or
+   randomized p-values but not arbitrary discrete tests (e.g. exact sign tests);
+   ``Gate`` therefore uses ``SAFFRON`` (``tau = 1.0``) for online FDR.
 """
 
 from __future__ import annotations

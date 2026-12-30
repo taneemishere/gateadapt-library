@@ -166,7 +166,7 @@ inputs:
     required: false
     default: ""
   multiplicity:
-    description: "Multiplicity policy: 'alpha-pool' (default), 'saffron', or 'addis'"
+    description: "Multiplicity policy: 'alpha-pool' (default) or 'saffron' (online FDR)"
     required: false
     default: "alpha-pool"
   max-cost:
