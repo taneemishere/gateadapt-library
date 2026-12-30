@@ -165,6 +165,7 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         guardrails=_build_guardrails(args),
         trials=getattr(args, "trials", 1),
         pass_k=getattr(args, "pass_k", None),
+        multiplicity=getattr(args, "multiplicity", "alpha_pool"),
         budget_usd=getattr(args, "budget_usd", None),
         max_call_cost_usd=getattr(args, "max_call_cost_usd", None),
         max_generate_cost_usd=getattr(args, "max_generate_cost_usd", None),
@@ -438,6 +439,7 @@ def cmd_compare(args) -> int:
             fragment_out=frag_box,
             pass_k=getattr(args, "pass_k", None),
             intersect=args.intersect,
+            multiplicity=getattr(args, "multiplicity", "alpha_pool"),
         )
         _maybe_write_fragment(args, frag_box or None)
         _emit_single(
@@ -758,6 +760,12 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
         metavar="RULE",
         help="violation label that always rejects (repeatable; '*' rejects any violation)",
     )
+    p.add_argument(
+        "--multiplicity",
+        choices=("alpha-pool", "alpha_pool", "saffron", "addis"),
+        default="alpha-pool",
+        help="multiplicity policy: alpha-pool (default), saffron (online FDR), or addis (online FDR with discarding)",
+    )
 
 
 def _add_report_flags(p: argparse.ArgumentParser) -> None:
@@ -811,11 +819,19 @@ def cmd_ledger_merge(args) -> int:
             print(f"skipped: {pr_s}{item['mutation_id']} ({item['reason']})")
         for item in res["refused"]:
             pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
-            print(
-                f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
-                f"family {item['family']} has {item['remaining']:.4f} remaining, needs {item['needed']:.4f})",
-                file=sys.stderr,
-            )
+            if item.get("reason") == "fdr_level_changed":
+                print(
+                    f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
+                    f"family {item['family']} {item['algorithm']} threshold is now "
+                    f"{item['alpha_now']:.6f}, fragment p={item['p']:.6f})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
+                    f"family {item['family']} has {item['remaining']:.4f} remaining, needs {item['needed']:.4f})",
+                    file=sys.stderr,
+                )
     return EXIT_REJECT if res["refused"] else EXIT_PASS
 
 

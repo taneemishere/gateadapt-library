@@ -131,6 +131,28 @@ def pools_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
     return pools
 
 
+def fdr_steps_from_ledger(path: str | Path) -> dict[str, list[dict[str, Any]]]:
+    """Rebuild per-family online FDR step history (`fdr_step` events) from the
+    ledger so SAFFRON / ADDIS state carries across processes and CI runs."""
+    steps: dict[str, list[dict[str, Any]]] = {}
+    for ev in read_ledger(path):
+        if ev.get("event") != "fdr_step":
+            continue
+        fam = str(ev.get("family", ""))
+        if not fam:
+            continue
+        steps.setdefault(fam, []).append(
+            {
+                "algorithm": str(ev.get("algorithm", "saffron")),
+                "alpha": float(ev.get("alpha", 0.0)),
+                "p": float(ev.get("p", 1.0)),
+                "discovered": bool(ev.get("discovered", False)),
+                "target_alpha": float(ev.get("target_alpha", 0.05)),
+            }
+        )
+    return steps
+
+
 def policies_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
     """Rebuild the admission policy stored for each currently committed
     artifact (mode, margin, guardrails). Old ledger entries without a stored
@@ -396,16 +418,31 @@ def merge_fragments(
             if ev.get("fragment_key")
         }
         pools: dict[str, dict[str, Any]] = {}
+        fdr_pools: dict[tuple[str, str], Any] = {}
+        from .multiplicity import ADDIS, SAFFRON
+
+        def _get_fdr_pool(family: str, algo: str, target_alpha: float) -> Any:
+            key = (family, algo)
+            if key not in fdr_pools:
+                fdr_pools[key] = (
+                    ADDIS(alpha=target_alpha) if algo == "addis" else SAFFRON(alpha=target_alpha)
+                )
+            return fdr_pools[key]
+
         for ev in existing_events:
             kind = ev.get("event")
-            if kind not in ("look_spend", "look_refund"):
-                continue
-            st = pools.setdefault(ev["family"], {"spent": 0.0, "looks": 0})
-            if kind == "look_spend":
-                st["spent"] += float(ev["alpha"])
-                st["looks"] += 1
-            else:
-                st["spent"] = max(0.0, st["spent"] - float(ev["alpha"]))
+            if kind in ("look_spend", "look_refund"):
+                st = pools.setdefault(ev["family"], {"spent": 0.0, "looks": 0})
+                if kind == "look_spend":
+                    st["spent"] += float(ev["alpha"])
+                    st["looks"] += 1
+                else:
+                    st["spent"] = max(0.0, st["spent"] - float(ev["alpha"]))
+            elif kind == "fdr_step":
+                algo = str(ev.get("algorithm", "saffron"))
+                t_alpha = float(ev.get("target_alpha", 0.05))
+                fp_obj = _get_fdr_pool(str(ev["family"]), algo, t_alpha)
+                fp_obj.observe(float(ev.get("p", 1.0)), discovered=bool(ev.get("discovered", False)))
 
         for fp, frag in loaded:
             fam = frag["family"]
@@ -429,8 +466,8 @@ def merge_fragments(
             sim_spent = float(st["spent"])
             sim_looks = int(st["looks"])
             fits = True
-            failed_needed = 0.0
-            failed_remaining = 0.0
+            refuse_info: dict[str, Any] = {}
+            fdr_snaps: dict[tuple[str, str], dict[str, Any]] = {}
 
             for ev in frag["events"]:
                 kind = ev.get("event")
@@ -439,24 +476,48 @@ def merge_fragments(
                     rem = eff_wealth - sim_spent
                     if rem < alpha_ev - 1e-12:
                         fits = False
-                        failed_needed = alpha_ev
-                        failed_remaining = max(0.0, rem)
+                        refuse_info = {
+                            "reason": "family_budget_exhausted",
+                            "remaining": round(max(0.0, rem), 6),
+                            "needed": round(alpha_ev, 6),
+                            "wealth": eff_wealth,
+                        }
                         break
                     sim_spent += alpha_ev
                     sim_looks += 1
                 elif kind == "look_refund":
                     sim_spent = max(0.0, sim_spent - float(ev["alpha"]))
+                elif kind == "fdr_step":
+                    algo = str(ev.get("algorithm", "saffron"))
+                    t_alpha = float(ev.get("target_alpha", 0.05))
+                    key = (fam, algo)
+                    fp_obj = _get_fdr_pool(fam, algo, t_alpha)
+                    if key not in fdr_snaps:
+                        fdr_snaps[key] = fp_obj.snapshot()
+                    alpha_now = fp_obj.peek_alpha()
+                    p_ev = float(ev.get("p", 1.0))
+                    disc_ev = bool(ev.get("discovered", False))
+                    if disc_ev and p_ev > alpha_now + 1e-12:
+                        fits = False
+                        refuse_info = {
+                            "reason": "fdr_level_changed",
+                            "algorithm": algo,
+                            "p": round(p_ev, 6),
+                            "alpha_fragment": round(float(ev.get("alpha", 0.0)), 6),
+                            "alpha_now": round(alpha_now, 6),
+                        }
+                        break
+                    fp_obj.observe(p_ev, discovered=disc_ev)
 
             if not fits:
+                for key, snap in fdr_snaps.items():
+                    fdr_pools[key].restore(snap)
                 refused.append({
                     "path": str(fp),
                     "pr_number": pr_num,
                     "mutation_id": mid,
                     "family": fam,
-                    "reason": "family_budget_exhausted",
-                    "remaining": round(failed_remaining, 6),
-                    "needed": round(failed_needed, 6),
-                    "wealth": eff_wealth,
+                    **refuse_info,
                 })
                 continue
 

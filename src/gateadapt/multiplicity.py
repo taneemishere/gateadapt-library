@@ -1,22 +1,41 @@
-"""Per-family look budget with refund-on-decision.
+"""Multiplicity control for sequential and cross-PR evaluation streams.
 
-Every gated look spends from a shared per-family pool priced in equal
-shares (wealth / looks per look). A look runs only while a full share
-remains; a decided look (COMMIT or REJECT) refunds its share and an
-unresolved look forfeits it, so a family that churns inconclusively drains
-its budget in `looks` unresolved looks.
+Provides three explicit, provable policies:
 
-This is not alpha-investing (Foster and Stine) and not SAFFRON: neither
-the payout rule nor adaptive discarding is implemented. Its guarantee is
-the one it can prove. A null look decides with probability at most
-alpha = wealth/looks, and spent wealth only grows on unresolved looks, so a
-family's expected number of false decisions satisfies
-E[D] <= looks * alpha / (1 - alpha), given valid conditional p-values.
+1. ``AlphaPool`` (default): fixed per-family look budget priced in equal shares
+   (``wealth / looks``) with optional refund-on-decision. Under valid
+   conditional p-values, a family's expected false decisions satisfy
+   ``E[D] <= looks * alpha / (1 - alpha)``.
+
+2. ``SAFFRON`` (Ramdas, Zrnic, Wainwright & Jordan, NeurIPS 2018): genuine
+   online FDR control with wealth replenishment on discoveries (commits).
+   Adapts to the proportion of non-nulls via candidate threshold ``lam``.
+
+3. ``ADDIS`` (Tian & Ramdas, NeurIPS 2019): genuine online FDR control with
+   adaptive discarding (``tau``) in addition to candidate thresholding
+   (``lam``), regaining power when null p-values are conservative (e.g.
+   discrete sign tests, betting martingales, or one-sided commit tests).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from typing import Any
+
+from .errors import InputError
+
+# Discount sequence gamma_j = c / j^1.6 (Ramdas et al. 2018, Tian & Ramdas 2019).
+# Since zeta(1.6) = 2.2857656335839..., c = 0.437490165 < 1 / zeta(1.6) guarantees
+# sum_{j=1}^inf gamma_j < 1 strictly.
+_GAMMA_C = 0.437490165
+_GAMMA_EXP = 1.6
+
+
+def _gamma(j: int) -> float:
+    if j < 1:
+        return 0.0
+    return _GAMMA_C / (j**_GAMMA_EXP)
 
 
 @dataclass
@@ -61,13 +80,166 @@ class AlphaPool:
         self._spent = max(0.0, self._spent - alpha)
 
 
+@dataclass
+class OnlineFDRPool:
+    """Unified exact online FDR controller implementing SAFFRON (tau = 1.0)
+    and ADDIS (0 < lam < tau < 1).
+
+    For every prefix t >= 1, the empirical FDP estimator satisfies
+    ``fdp_hat <= alpha`` identically, guaranteeing ``FDR(t) <= alpha`` under
+    independent (or conditionally super-uniform) null p-values.
+    """
+
+    alpha: float = 0.05
+    tau: float = 1.0
+    lam: float = 0.5
+    w0: float | None = None
+    _non_cand_total: int = field(init=False, default=0, repr=False)
+    _discovery_non_cand: list[int] = field(init=False, default_factory=list, repr=False)
+    _steps: int = field(init=False, default=0, repr=False)
+    _candidates: int = field(init=False, default=0, repr=False)
+    _discarded: int = field(init=False, default=0, repr=False)
+    _fdp_num: float = field(init=False, default=0.0, repr=False)
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.alpha) and 0.0 < self.alpha < 1.0):
+            raise InputError(f"online FDR alpha must be in (0, 1), got {self.alpha!r}")
+        if not (math.isfinite(self.tau) and 0.0 < self.tau <= 1.0):
+            raise InputError(f"online FDR tau must be in (0, 1], got {self.tau!r}")
+        if not (math.isfinite(self.lam) and 0.0 < self.lam < self.tau):
+            raise InputError(
+                f"online FDR lam must be in (0, tau={self.tau}), got {self.lam!r}"
+            )
+        reward = (self.tau - self.lam) * self.alpha
+        if self.w0 is None:
+            self.w0 = 0.5 * reward
+        elif not (math.isfinite(self.w0) and 0.0 < self.w0 < reward):
+            raise InputError(
+                f"online FDR w0 must be in (0, (tau - lam) * alpha = {reward:.6g}), "
+                f"got {self.w0!r}"
+            )
+
+    @property
+    def algorithm(self) -> str:
+        return "saffron" if self.tau >= 1.0 else "addis"
+
+    @property
+    def steps(self) -> int:
+        return self._steps
+
+    @property
+    def discoveries(self) -> int:
+        return len(self._discovery_non_cand)
+
+    @property
+    def candidates(self) -> int:
+        return self._candidates
+
+    @property
+    def discarded(self) -> int:
+        return self._discarded
+
+    @property
+    def fdp_hat(self) -> float:
+        denom = (self.tau - self.lam) * max(1, len(self._discovery_non_cand))
+        return self._fdp_num / denom
+
+    def peek_alpha(self) -> float:
+        """Exact test level alpha_t for the next hypothesis without mutating state."""
+        assert self.w0 is not None
+        reward = (self.tau - self.lam) * self.alpha
+        val = self.w0 * _gamma(1 + self._non_cand_total)
+        if self._discovery_non_cand:
+            val += (reward - self.w0) * _gamma(
+                1 + self._non_cand_total - self._discovery_non_cand[0]
+            )
+            for nc in self._discovery_non_cand[1:]:
+                val += reward * _gamma(1 + self._non_cand_total - nc)
+        return min(self.lam, val)
+
+    def allocate(self) -> float:
+        return self.peek_alpha()
+
+    def observe(
+        self,
+        p: float,
+        *,
+        discovered: bool | None = None,
+    ) -> tuple[float, bool]:
+        """Record one hypothesis test outcome `p` in [0, 1] at the current
+        level `alpha_t`, updating wealth/candidate/discarding state.
+
+        `discovered` may only suppress a discovery (e.g. guardrail reject or
+        insufficient `min_n`), never invent one when `p > alpha_t`.
+        Returns `(alpha_t, is_discovery)`.
+        """
+        alpha_t = self.peek_alpha()
+        p_val = min(1.0, max(0.0, float(p))) if math.isfinite(p) else 1.0
+        is_disc = (p_val <= alpha_t) if discovered is None else bool(discovered and p_val <= alpha_t)
+        self._steps += 1
+        if p_val > self.tau:
+            self._discarded += 1
+        elif p_val <= self.lam:
+            self._candidates += 1
+            if is_disc:
+                self._discovery_non_cand.append(self._non_cand_total)
+        else:
+            # Non-discarded, non-candidate: lam < p <= tau
+            self._fdp_num += alpha_t
+            self._non_cand_total += 1
+        return alpha_t, is_disc
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "non_cand_total": self._non_cand_total,
+            "discovery_non_cand": list(self._discovery_non_cand),
+            "steps": self._steps,
+            "candidates": self._candidates,
+            "discarded": self._discarded,
+            "fdp_num": self._fdp_num,
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self._non_cand_total = int(snap["non_cand_total"])
+        self._discovery_non_cand = list(snap["discovery_non_cand"])
+        self._steps = int(snap["steps"])
+        self._candidates = int(snap["candidates"])
+        self._discarded = int(snap["discarded"])
+        self._fdp_num = float(snap["fdp_num"])
+
+
+class SAFFRON(OnlineFDRPool):
+    """SAFFRON online FDR controller (Ramdas et al., NeurIPS 2018)."""
+
+    def __init__(
+        self,
+        alpha: float = 0.05,
+        lam: float = 0.5,
+        w0: float | None = None,
+    ) -> None:
+        super().__init__(alpha=alpha, tau=1.0, lam=lam, w0=w0)
+
+
+class ADDIS(OnlineFDRPool):
+    """ADDIS online FDR controller with adaptive discarding (Tian & Ramdas, NeurIPS 2019)."""
+
+    def __init__(
+        self,
+        alpha: float = 0.05,
+        tau: float = 0.5,
+        lam: float = 0.25,
+        w0: float | None = None,
+    ) -> None:
+        super().__init__(alpha=alpha, tau=tau, lam=lam, w0=w0)
+
+
 def __getattr__(name: str):
     # the pre-rename alias still imports, with a warning, until 1.0
     if name == "SaffronPool":
         import warnings
 
         warnings.warn(
-            "SaffronPool is deprecated, use AlphaPool (the pool is not SAFFRON)",
+            "SaffronPool is deprecated, use AlphaPool (or SAFFRON / ADDIS for online FDR)",
             DeprecationWarning,
             stacklevel=2,
         )

@@ -165,6 +165,10 @@ inputs:
     description: "Explicit k (>= 2) for informational pass@k and pass^k reporting in compare mode"
     required: false
     default: ""
+  multiplicity:
+    description: "Multiplicity policy: 'alpha-pool' (default), 'saffron', or 'addis'"
+    required: false
+    default: "alpha-pool"
   max-cost:
     description: "Ceiling on candidate mean cost per task (USD)"
     required: false
@@ -282,6 +286,7 @@ runs:
         GA_TEST_MODE: ${{ inputs.test-mode }}
         GA_MARGIN: ${{ inputs.margin }}
         GA_PASS_K: ${{ inputs.pass-k }}
+        GA_MULTIPLICITY: ${{ inputs.multiplicity }}
         GA_MAX_COST: ${{ inputs.max-cost }}
         GA_MAX_COST_INCREASE_PCT: ${{ inputs.max-cost-increase-pct }}
         GA_MAX_P95_LATENCY_MS: ${{ inputs.max-p95-latency-ms }}
@@ -358,6 +363,7 @@ runs:
         for flag, key in (
             ("--mode", "GA_TEST_MODE"),
             ("--margin", "GA_MARGIN"),
+            ("--multiplicity", "GA_MULTIPLICITY"),
             ("--max-cost", "GA_MAX_COST"),
             ("--max-cost-increase-pct", "GA_MAX_COST_INCREASE_PCT"),
             ("--max-p95-latency-ms", "GA_MAX_P95_LATENCY_MS"),

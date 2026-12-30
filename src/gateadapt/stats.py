@@ -142,9 +142,13 @@ class PairedResult:
             lo = _binary_ni_lower(self.wins, self.losses, self.n, level)
             hi = -_binary_ni_lower(self.losses, self.wins, self.n, level)
             return min(lo, self.diff), max(hi, self.diff)
-        if self.n == 1:
+        if self.n == 1 and len(self.per_item) != self.n:
             return (-1.0, 1.0)
         delta = (1.0 - level) / 2.0
+        if len(self.per_item) == self.n:
+            diffs = [float(r["diff"]) for r in self.per_item]
+            lo, hi = _betting_ni_ci(diffs, delta)
+            return min(lo, self.diff), max(hi, self.diff)
         hw = _eb_half_width(self.diff_se, self.n, delta)
         lo = max(-1.0, self.diff - hw)
         hi = min(1.0, self.diff + hw)
@@ -768,6 +772,143 @@ def _binary_ni_lower(wins: int, losses: int, n: int, level: float) -> float:
     return lo
 
 
+# Fixed, data-independent grid of Kelly betting fractions f in (0, 1) for the
+# diversified betting martingale of Waudby-Smith & Ramdas (2024, JRSS-B).
+# For each f_g, lam_g = f_g / m in (0, 1/m) is a constant predictable bet, so
+# prod_i (1 + lam_g (X_i - m)) = prod_i (1 - f_g + f_g X_i / m) is an exact
+# nonnegative e-value under H0: E[X] <= m for ANY bounded X_i in [0, 1] and ANY
+# sample size n >= 1. The uniform mixture over the grid is an exact,
+# permutation-invariant, strictly decreasing e-value in m.
+_BETTING_FRACTIONS: tuple[float, ...] = (
+    0.005, 0.01, 0.02, 0.04, 0.07, 0.11, 0.16, 0.22, 0.29, 0.37,
+    0.46, 0.55, 0.64, 0.72, 0.79, 0.85, 0.90, 0.94, 0.97, 0.99,
+)
+_LOG_BETTING_GRID = math.log(len(_BETTING_FRACTIONS))
+
+
+def _betting_log_e(xs: Sequence[float], m: float) -> float:
+    """Log e-value log K_n^+(m) for H0: E[X] <= m with X_i in [0, 1]."""
+    if not xs or m >= 1.0:
+        return 0.0
+    if m <= 0.0:
+        return math.inf if any(x > 0.0 for x in xs) else 0.0
+    inv_m = 1.0 / m
+    log_vals: list[float] = []
+    for f in _BETTING_FRACTIONS:
+        one_minus_f = 1.0 - f
+        f_over_m = f * inv_m
+        lk = 0.0
+        for x in xs:
+            lk += math.log(one_minus_f + f_over_m * x)
+        log_vals.append(lk)
+    mx = max(log_vals)
+    avg = sum(math.exp(v - mx) for v in log_vals) / len(_BETTING_FRACTIONS)
+    return mx + math.log(avg)
+
+
+def _betting_zero_diff_log_e(n: int, margin: float) -> float:
+    """Exact log e-value for an ideal zero-diff panel (all D_i = 0, X_i = 0.5)
+    at H0: E[D] <= -margin, computed in O(G) via log1p without cancellation."""
+    if n <= 0 or margin <= 0.0:
+        return 0.0
+    if margin >= 1.0:
+        return math.inf
+    ratio = margin / (1.0 - margin)
+    if not math.isfinite(ratio):
+        return math.inf
+    log_vals = [n * math.log1p(f * ratio) for f in _BETTING_FRACTIONS]
+    mx = max(log_vals)
+    avg = sum(math.exp(v - mx) for v in log_vals) / len(_BETTING_FRACTIONS)
+    return mx + math.log(avg)
+
+
+def _betting_ni_lower_m(xs: Sequence[float], delta: float) -> float:
+    """Exact lower confidence bound on E[X] in [0, 1] at one-sided tail `delta`,
+    dual to `_betting_log_e(xs, m) > -log(delta)`."""
+    if not xs or not (0.0 < delta < 1.0):
+        return 0.0
+    target = -math.log(delta)
+    if _betting_log_e(xs, 1e-12) <= target:
+        return 0.0
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _betting_log_e(xs, mid) > target:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _betting_ni_ci(diffs: Sequence[float], delta: float) -> tuple[float, float]:
+    """Two-sided finite-sample betting CI for E[D], D_i in [-1, 1], with each
+    tail controlled at `delta` (two-sided level 1 - 2 * delta)."""
+    if not diffs or not (0.0 < delta < 1.0):
+        return (-1.0, 1.0)
+    xs = sorted(min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs)
+    xs_neg = sorted(1.0 - x for x in xs)
+    lo_m = _betting_ni_lower_m(xs, delta)
+    lo_neg_m = _betting_ni_lower_m(xs_neg, delta)
+    return (max(-1.0, 2.0 * lo_m - 1.0), min(1.0, 1.0 - 2.0 * lo_neg_m))
+
+
+def _betting_ni_p(diffs: Sequence[float], margin: float) -> float:
+    """One-sided betting p-value for H0: E[D] <= -margin (D_i in [-1, 1])."""
+    if not diffs or margin <= 0.0:
+        return 1.0
+    if margin >= 1.0:
+        return 0.0
+    xs = sorted(min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs)
+    le = _betting_log_e(xs, 0.5 * (1.0 - margin))
+    if le <= 0.0:
+        return 1.0
+    return math.exp(-le)
+
+
+def _betting_inf_p(diffs: Sequence[float], margin: float) -> float:
+    """One-sided betting p-value for H0: E[D] >= -margin (D_i in [-1, 1])."""
+    if not diffs or margin <= 0.0 or margin >= 1.0:
+        return 1.0
+    xs_neg = sorted(min(1.0, max(0.0, 0.5 * (1.0 - d))) for d in diffs)
+    le = _betting_log_e(xs_neg, 0.5 * (1.0 + margin))
+    if le <= 0.0:
+        return 1.0
+    return math.exp(-le)
+
+
+def _betting_zero_diff_min_n(margin: float, delta: float) -> int | None:
+    """Smallest integer N >= 1 with `_betting_zero_diff_log_e(N, margin) > -log(delta)`."""
+    if not (math.isfinite(margin) and 0.0 < margin < 1.0):
+        return None
+    if not (math.isfinite(delta) and 0.0 < delta < 1.0):
+        return None
+    ratio = margin / (1.0 - margin)
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        return None
+    target = -math.log(delta)
+    f_max = _BETTING_FRACTIONS[-1]
+    step_max = math.log1p(f_max * ratio)
+    if not (math.isfinite(step_max) and step_max > 0.0):
+        return None
+    raw_hi = (target + _LOG_BETTING_GRID) / step_max
+    if not math.isfinite(raw_hi):
+        return None
+    hi = max(1, int(math.ceil(raw_hi)) + 2)
+    while _betting_zero_diff_log_e(hi, margin) <= target:
+        nxt = _step_int_ulp(hi)
+        if nxt == hi or hi > 10**300:
+            return None
+        hi = nxt
+    lo = 0
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _betting_zero_diff_log_e(mid, margin) > target:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
 def _eb_half_width(diff_se: float, n: int, delta: float) -> float:
     """Maurer-Pontil (2009) empirical Bernstein one-sided half-width at tail
     probability `delta` for paired differences bounded in [-1, 1]."""
@@ -798,6 +939,8 @@ def non_inferiority_p(measure: PairedResult, margin: float) -> float:
         return 0.0
     if measure.binary:
         return _binary_ni_p(measure.wins, measure.losses, measure.n, -margin)
+    if len(measure.per_item) == measure.n:
+        return _betting_ni_p([float(r["diff"]) for r in measure.per_item], margin)
     if measure.n == 1:
         return 1.0
     return _eb_p(measure.diff_se, measure.n, measure.diff + margin)
@@ -814,6 +957,8 @@ def inferiority_p(measure: PairedResult, margin: float) -> float:
         return 1.0
     if measure.binary:
         return _binary_ni_p(measure.losses, measure.wins, measure.n, margin)
+    if len(measure.per_item) == measure.n:
+        return _betting_inf_p([float(r["diff"]) for r in measure.per_item], margin)
     if measure.n == 1:
         return 1.0
     return _eb_p(measure.diff_se, measure.n, -margin - measure.diff)
@@ -865,7 +1010,7 @@ def non_inferiority_feasibility(
     Returns the smallest margin certifiable at `n` and the smallest `n` that can
     certify `margin` under an ideal zero-diff, zero-variance panel.
     """
-    method = "binary_exact" if binary else "empirical_bernstein"
+    method = "binary_exact" if binary else "betting_martingale"
     if (
         not (math.isfinite(alpha) and 0.0 < alpha < 1.0)
         or not (math.isfinite(margin) and 0.0 < margin < 1.0)
@@ -892,17 +1037,19 @@ def non_inferiority_feasibility(
             "min_margin_at_n": min_margin,
             "min_n_for_margin": min_n,
         }
-    u = math.log(2.0 / delta)
-    min_margin = (14.0 / 3.0) * u / (n - 1) if n > 1 else 2.0
-    raw_eb = (14.0 / 3.0) * u / margin
-    if not math.isfinite(raw_eb):
-        min_n = None
+    target = -math.log(delta)
+    if n < 1:
+        min_margin = 1.0
     else:
-        min_n = max(2, int(math.floor(raw_eb)) + 2)
-        for _ in range(8):
-            if _eb_half_width(0.0, min_n, delta) < margin:
-                break
-            min_n = _step_int_ulp(min_n)
+        lo, hi = 0.0, 1.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if _betting_zero_diff_log_e(n, mid) > target:
+                hi = mid
+            else:
+                lo = mid
+        min_margin = hi
+    min_n = _betting_zero_diff_min_n(margin, delta)
     return {
         "method": method,
         "n": n,
@@ -942,6 +1089,44 @@ def non_inferiority_needed(
         return 0
     if not measure.binary:
         delta = alpha / 2.0
+        target = -math.log(delta)
+        if len(measure.per_item) == measure.n and measure.n >= 1 and measure.diff > -margin:
+            xs = [min(1.0, max(0.0, 0.5 * (float(r["diff"]) + 1.0))) for r in measure.per_item]
+            m0 = 0.5 * (1.0 - margin)
+            inv_m0 = 1.0 / m0
+            rates = [
+                sum(math.log(1.0 - f + f * inv_m0 * x) for x in xs) / measure.n
+                for f in _BETTING_FRACTIONS
+            ]
+            max_rate = max(rates)
+            if math.isfinite(max_rate) and max_rate > 0.0:
+                def _scaled_log_e(total_n: int) -> float:
+                    vals = [total_n * r for r in rates]
+                    mx = max(vals)
+                    avg = sum(math.exp(v - mx) for v in vals) / len(_BETTING_FRACTIONS)
+                    return mx + math.log(avg)
+
+                raw_hi = (target + _LOG_BETTING_GRID) / max_rate
+                if not math.isfinite(raw_hi):
+                    return 0
+                hi = max(measure.n + 1, int(math.ceil(raw_hi)) + 2)
+                while hi <= 10**300 and _scaled_log_e(hi) <= target:
+                    hi = max(hi * 2, _step_int_ulp(hi))
+                if hi > 10**300:
+                    return 0
+                lo = measure.n
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    if _scaled_log_e(mid) > target:
+                        hi = mid
+                    else:
+                        lo = mid
+                return max(hi - measure.n, 1)
+        if len(measure.per_item) == measure.n or measure.diff <= -margin:
+            total = _betting_zero_diff_min_n(margin, delta)
+            if total is None:
+                return 0
+            return max(total - measure.n, 1)
         u = math.log(2.0 / delta)
         var = (measure.diff_se**2) * measure.n if measure.n > 1 and measure.diff_se > 0 else 0.0
         raw_lo = (14.0 / 3.0) * u / headroom
