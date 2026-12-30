@@ -450,6 +450,19 @@ class Gate:
             wealth=self.wealth, looks=looks, refund_decided=self.refund_decided
         )
 
+    def preflight_families(self, mutations: list[Mutation]) -> None:
+        """Validate recorded online-FDR target alpha for every family in a
+        planned sequence before running the first admission, so a later family
+        mismatch cannot leave earlier sequence writes unreported."""
+        if self.multiplicity != "saffron":
+            return
+        seen: set[str] = set()
+        for m in mutations:
+            fam = m.family_name
+            if fam not in seen:
+                seen.add(fam)
+                self._pool(m)
+
     def _pool(self, mutation: Mutation) -> AlphaPool | OnlineFDRPool:
         """One multiplicity controller per mutation family."""
         fam = mutation.family_name

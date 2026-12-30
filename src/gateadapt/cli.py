@@ -571,8 +571,9 @@ def cmd_sequence(args) -> int:
             raise InputError(
                 "--write-fragment supports a single mutation; use --fragment-dir with sequence"
             )
-        for path in args.mutations:
-            mut = _load_mutation(path)
+        loaded_muts = [_load_mutation(path) for path in args.mutations]
+        gate.preflight_families(loaded_muts)
+        for mut in loaded_muts:
             d = gate.admit(cfg, mut)
             _maybe_write_fragment(args, gate.last_fragment)
             decisions.append(d)

@@ -375,6 +375,51 @@ def test_devin_review_stale_scope_correct_and_target_alpha_mismatch(tmp_path: Pa
     assert len(res3["refused"]) == 1
     assert res3["refused"][0]["reason"] == "fdr_target_mismatch"
 
+    # Sequence preflight: [new_family, conflicting_family] at alpha=0.10 must exit 2
+    # with ZERO writes to the ledger (no partial write for the first mutation).
+    before_count = len(read_ledger(ledger))
+    cfg_p = tmp_path / "cfg.json"
+    cfg_p.write_text("{}\n", encoding="utf-8")
+    tasks_p = tmp_path / "tasks.jsonl"
+    tasks_p.write_text(
+        "\n".join(json.dumps({"id": t.id, "tags": t.tags, "data": {}}) for t in tasks) + "\n",
+        encoding="utf-8",
+    )
+    agent_p = tmp_path / "agent.py"
+    agent_p.write_text("def run(t, c):\n    return 0.5\n", encoding="utf-8")
+    m_new = tmp_path / "m_new.json"
+    m_new.write_text(
+        json.dumps({"id": "m-new", "kind": "prompt_patch", "patch": {"x": 1}, "family": "brand-new"}) + "\n",
+        encoding="utf-8",
+    )
+    m_bad = tmp_path / "m_bad.json"
+    m_bad.write_text(
+        json.dumps({"id": "m-bad", "kind": "prompt_patch", "patch": {"x": 2}, "family": "fam"}) + "\n",
+        encoding="utf-8",
+    )
+    rc_seq = main(
+        [
+            "sequence",
+            str(m_new),
+            str(m_bad),
+            "--config",
+            str(cfg_p),
+            "--tasks",
+            str(tasks_p),
+            "--run",
+            f"{agent_p}:run",
+            "--ledger",
+            str(ledger),
+            "--multiplicity",
+            "saffron",
+            "--alpha",
+            "0.10",
+            "--json",
+        ]
+    )
+    assert rc_seq == 2
+    assert len(read_ledger(ledger)) == before_count
+
 
 def test_cross_pr_online_fdr_fragment_merge_refuses_stale_commit(tmp_path: Path, capsys):
     """Two concurrent PRs evaluated in read-only SAFFRON mode: if PR #1 drains alpha_t, PR #2's borderline commit is refused at merge."""
