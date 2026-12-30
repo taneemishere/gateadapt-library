@@ -1905,9 +1905,16 @@ class Gate:
                     fdr_evs = [ev for ev in pending_alpha if ev.get("event") == "fdr_step"]
                     if fdr_evs:
                         live_events = read_ledger(self.ledger_path)
-                        live_pool, rec_t = rebuild_fdr_pool(
-                            live_events, fam, self.multiplicity, self.alpha
-                        )
+                        try:
+                            live_pool, rec_t = rebuild_fdr_pool(
+                                live_events, fam, self.multiplicity, self.alpha
+                            )
+                        except InputError:
+                            if pre_commit_snap is not None:
+                                self._restore_lifecycle(pre_commit_snap)
+                            self._pools.pop(fam, None)
+                            self._ledger_fdr_snapshot = live_events
+                            raise
                         ok_fdr, fdr_refuse = validate_and_apply_fdr_steps(
                             live_pool, rec_t, fdr_evs
                         )

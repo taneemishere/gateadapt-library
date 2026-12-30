@@ -468,3 +468,39 @@ def test_cross_pr_online_fdr_fragment_merge_refuses_stale_commit(tmp_path: Path,
     res = merge_fragments(ledger, [p2])
     assert len(res["refused"]) == 1
     assert res["refused"][0]["reason"] == "fdr_level_changed"
+
+
+def test_concurrent_new_saffron_family_alpha_race_rolls_back_in_memory_commit(tmp_path: Path):
+    """If a concurrent writer creates the same new SAFFRON family at a different alpha
+    while our Gate is measuring, InputError must roll back our in-memory commit."""
+    ledger = tmp_path / "ledger.jsonl"
+    tasks = [Task(id=f"t{i}", tags={}, data={}) for i in range(16)]
+    mut_a = Mutation(id="m_a", kind="prompt_patch", family="race_fam", patch={"v": 1})
+    mut_b = Mutation(id="m_b", kind="prompt_patch", family="race_fam", patch={"v": 2})
+
+    def run_g1(task: Task, cfg: dict) -> float:
+        return 1.0 if cfg.get("v") else 0.0
+
+    g1 = Gate(run=run_g1, dev=tasks, alpha=0.05, multiplicity="saffron", ledger_path=str(ledger))
+
+    raced = {"done": False}
+
+    def run_g2(task: Task, cfg: dict) -> float:
+        # Simulate g1 racing in and creating race_fam at alpha=0.05 while g2 is measuring.
+        if not raced["done"]:
+            raced["done"] = True
+            d1 = g1.admit({"v": 0}, mut_a)
+            assert d1.verdict == Verdict.COMMIT
+        return 1.0 if cfg.get("v") else 0.0
+
+    g2 = Gate(run=run_g2, dev=tasks, alpha=0.10, multiplicity="saffron", ledger_path=str(ledger))
+
+    # g2 started before race_fam existed, measured a COMMIT, then hit InputError under ledger_lock.
+    # Its in-memory committed set and policies must be rolled back cleanly.
+    with pytest.raises(InputError, match="target alpha"):
+        g2.admit({"v": 0}, mut_b)
+    assert raced["done"] is True
+    assert g2.committed == []
+    assert "m_b" not in g2._artifact_policies
+    assert "race_fam" not in g2._pools
+
