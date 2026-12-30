@@ -98,7 +98,7 @@ jobs:
           # test-failure exit 1 while preserving crashes.
           (cd base-ref && { pytest tests --ctrf ../base.json || [ $? -eq 1 ]; })
           pytest tests --ctrf cand.json || [ $? -eq 1 ]
-      - uses: taneemishere/gateadapt-library@v0.8.2
+      - uses: taneemishere/gateadapt-library@v0.9.0
         with:
           mode: compare
           format: ctrf
@@ -129,7 +129,7 @@ We ran 288 live episodes (24 tasks, 3 trials per task, 4 arms) on Terminal-Bench
 | PR scenario | Naive pass-rate gate | GateAdapt verdict (exit) | Evidence |
 |---|---|---|---|
 | No-op prompt tweak (PR 1) | Ships +8.3pp (+16.7pp on 1 trial) or blocks on noise | `ABSTAIN` (`3`) | `p = 0.3149`; forward `-8.3pp` (`[-22.2pp, +6.7pp]`), reversed `+8.3pp` (`[-6.7pp, +22.2pp]`) |
-| Cheaper/faster swap, -59.8% ref cost, -25.5% p95 (PR 2) | Cost-only approval ships a -26.4pp drop | `ABSTAIN` (`3`) under NI `--margin 0.03` | `diff = -26.4pp` (45.8% to 19.4%), `p = 1.0`; empirical Bernstein NI is also infeasible at `n = 24, k = 3` |
+| Cheaper/faster swap, -59.8% ref cost, -25.5% p95 (PR 2) | Cost-only approval ships a -26.4pp drop | `ABSTAIN` (`3`) under NI `--margin 0.03` | `diff = -26.4pp` (45.8% to 19.4%), `p = 1.0`, betting 95% CI `[-53.1pp, +1.3pp]`; zero-diff NI at `0.03` needs `n >= 169` |
 | Scaffold plus `enable_thinking: false` under 360s timeout, 34 to 5 timeouts (PR 3) | Single-trial variance shows only +4.2pp on trial 0 | `COMMIT` (`0`), or `REJECT` (`1`) at `--max-cost 0.06` | `diff = +18.1pp`, `p = 0.0391`, `pass@3` 62.5% to 75.0%, p95 -47.9% |
 | 3 concurrent PRs in one family, `wealth=0.09` (PR 4) | Separate CI jobs spend past the family budget | `ledger merge` refuses `#103` (`1`) | `#101` and `#102` exhaust family alpha; provisional `#103` is refused at merge |
 
@@ -153,5 +153,5 @@ Unexpected exceptions are not guaranteed to follow this table. Setting `GATEADAP
 | [Eval runners and guardrails](https://github.com/taneemishere/gateadapt-library/blob/main/docs/runners-and-guardrails.md) | Inspect AI, promptfoo, Harbor, CTRF, JSONL, and CSV adapters, `--cmd`, `--trials` and `--pass-k`, `--mode non-inferior`, guardrails, `--budget-usd` |
 | [CI and cross-PR ledger](https://github.com/taneemishere/gateadapt-library/blob/main/docs/ci-and-ledger.md) | GitHub Action, `--json`, `--markdown`, `--junit`, `--workers N`, PR fragment publishing and `main` merge-order replay |
 | [Python API and input schemas](https://github.com/taneemishere/gateadapt-library/blob/main/docs/python-api.md) | `Gate`, `Mutation`, `compare_runs`, `tasks.jsonl`, `mutation.yaml`, Scope DSL, exit code details |
-| [Architecture, statistics, and limits](https://github.com/taneemishere/gateadapt-library/blob/main/docs/statistics.md) | Exact McNemar, sign-flip permutation, Maurer-Pontil NI, family alpha pool bound, honesty notes, assumptions and limits |
+| [Architecture, statistics, and limits](https://github.com/taneemishere/gateadapt-library/blob/main/docs/statistics.md) | Exact McNemar, sign-flip permutation, betting martingale NI, `AlphaPool` / `SAFFRON` / `ADDIS` online FDR, honesty notes, assumptions and limits |
 | [Terminal-Bench 2.0 proof](https://github.com/taneemishere/gateadapt-library/blob/main/benchmarks/terminal-bench/README.md) | 288-episode Harbor and NVIDIA NIM benchmark artifacts and offline replay script |

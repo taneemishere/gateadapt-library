@@ -1417,6 +1417,7 @@ def compare_runs(
     fragment_out: dict[str, Any] | None = None,
     pass_k: int | None = None,
     intersect: bool = False,
+    multiplicity: str = "alpha_pool",
 ) -> Decision:
     """Gate two pre-recorded eval runs through GateAdapt's statistical core.
 
@@ -1547,6 +1548,7 @@ def compare_runs(
         guardrails=guardrails,
         task_trials=task_trials_map or None,
         pass_k=pass_k,
+        multiplicity=multiplicity,
     )
     # Offline score files only carry two arms for THIS (base, cand) pair; they
     # cannot re-run hypothetical 4-arm combinations against earlier unrelated

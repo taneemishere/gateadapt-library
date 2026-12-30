@@ -42,7 +42,7 @@ from .models import (
     Task,
     Verdict,
 )
-from .multiplicity import AlphaPool
+from .multiplicity import ADDIS, SAFFRON, AlphaPool, OnlineFDRPool
 from .report import format_json, format_junit, format_markdown
 from .scope import evaluate, infer_spec, parse, validate
 from .stats import (
@@ -83,6 +83,9 @@ __all__ = [
     "PairedResult",
     "ConditionalResult",
     "AlphaPool",
+    "OnlineFDRPool",
+    "SAFFRON",
+    "ADDIS",
     "load_tasks",
     "dump_tasks",
     "g0_check",

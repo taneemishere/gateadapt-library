@@ -242,12 +242,12 @@
         "alpha": 0.05,
         "base_mean": 0.4583333333333333,
         "ci": [
-          -1.0,
-          0.8473020048894786
+          -0.5308636949915349,
+          0.012833878787175013
         ],
         "ci95": [
-          -1.0,
-          0.8473020048894786
+          -0.5308636949915349,
+          0.012833878787175013
         ],
         "ci_level": 0.95,
         "dev_n": 24,
@@ -303,15 +303,15 @@
         "needed": {
           "at_effect": 0.03,
           "have": 24,
-          "need": 2469,
+          "need": 145,
           "unit": "items"
         },
         "ni_feasibility": {
           "alpha": 0.05,
           "margin": 0.03,
-          "method": "empirical_bernstein",
-          "min_margin_at_n": 0.889106853412092,
-          "min_n_for_margin": 683,
+          "method": "betting_martingale",
+          "min_margin_at_n": 0.1914460612511488,
+          "min_n_for_margin": 169,
           "n": 24,
           "zero_diff_feasible": false
         },
@@ -574,12 +574,12 @@
         "alpha": 0.05,
         "base_mean": 0.4583333333333333,
         "ci": [
-          -0.9306353382228119,
-          1.0
+          -0.07905892627106015,
+          0.46885624707044915
         ],
         "ci95": [
-          -0.9306353382228119,
-          1.0
+          -0.07905892627106015,
+          0.46885624707044915
         ],
         "ci_level": 0.95,
         "dev_n": 24,
@@ -632,19 +632,19 @@
         "needed": {
           "at_effect": 0.03,
           "have": 24,
-          "need": 140,
+          "need": 8,
           "unit": "items"
         },
         "ni_feasibility": {
           "alpha": 0.05,
           "margin": 0.03,
-          "method": "empirical_bernstein",
-          "min_margin_at_n": 0.889106853412092,
-          "min_n_for_margin": 683,
+          "method": "betting_martingale",
+          "min_margin_at_n": 0.1914460612511488,
+          "min_n_for_margin": 169,
           "n": 24,
           "zero_diff_feasible": false
         },
-        "p": 1.0,
+        "p": 0.07208905889881737,
         "reason": "inconclusive",
         "region_n": 24,
         "state_after": "deferred",

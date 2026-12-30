@@ -695,13 +695,13 @@ def test_partial_trial_telemetry_fails_closed_across_adapters(tmp_path: Path):
 
 def test_ni_feasibility_math_and_abstain_reporting(tmp_path: Path, capsys):
     f24 = non_inferiority_feasibility(24, 0.03, binary=False, alpha=0.05)
-    assert f24["method"] == "empirical_bernstein"
+    assert f24["method"] == "betting_martingale"
     assert f24["zero_diff_feasible"] is False
-    assert f24["min_margin_at_n"] == pytest.approx(0.889107, abs=1e-4)
-    assert f24["min_n_for_margin"] == 683
+    assert f24["min_margin_at_n"] == pytest.approx(0.1914, abs=1e-3)
+    assert f24["min_n_for_margin"] == 169
 
     f50 = non_inferiority_feasibility(50, 0.03, binary=False, alpha=0.05)
-    assert f50["min_margin_at_n"] == pytest.approx(0.417336, abs=1e-4)
+    assert f50["min_margin_at_n"] == pytest.approx(0.0972, abs=1e-3)
 
     fb24 = non_inferiority_feasibility(24, 0.03, binary=True, alpha=0.05)
     assert fb24["method"] == "binary_exact"
@@ -709,9 +709,9 @@ def test_ni_feasibility_math_and_abstain_reporting(tmp_path: Path, capsys):
     assert fb24["min_margin_at_n"] == pytest.approx(0.14247, abs=1e-4)
     assert fb24["min_n_for_margin"] == 122
 
-    # non_inferiority_needed must honor empirical Bernstein floor (>= 683 - 24 = 659)
+    # non_inferiority_needed must honor betting martingale floor (169 - 24 = 145)
     m_zero = eval_pair_trials(list(range(24)), lambda _: ([1.0, 0.0, 1.0], [1.0, 0.0, 1.0]))
-    assert non_inferiority_needed(m_zero, 0.03, alpha=0.05) == 659
+    assert non_inferiority_needed(m_zero, 0.03, alpha=0.05) == 145
 
     # CLI & Markdown rendering on an n=24, k=3 multi-trial NI ABSTAIN
     base = tmp_path / "b.jsonl"
@@ -727,16 +727,16 @@ def test_ni_feasibility_math_and_abstain_reporting(tmp_path: Path, capsys):
     rc = main(["compare", str(base), str(cand), "--mode", "non-inferior", "--margin", "0.03"])
     out = capsys.readouterr().out
     assert rc == 3
-    assert "infeasible margin: empirical_bernstein cannot certify margin 0.03 at n=24" in out
-    assert "0.8891" in out
-    assert "n >= 683" in out
+    assert "infeasible margin: betting_martingale cannot certify margin 0.03 at n=24" in out
+    assert "0.1914" in out
+    assert "n >= 169" in out
 
     dec = compare_runs(base, cand, mode="non_inferior", margin=0.03)
-    assert dec.detail["ni_feasibility"]["min_n_for_margin"] == 683
+    assert dec.detail["ni_feasibility"]["min_n_for_margin"] == 169
     md = format_markdown(dec)
-    assert "infeasible under `empirical_bernstein`" in md
-    assert "0.8891" in md
-    assert "683" in md
+    assert "infeasible under `betting_martingale`" in md
+    assert "0.1914" in md
+    assert "169" in md
 
 
     # Near-zero margin (where 1.0 - margin == 1.0 in float64) must terminate immediately
