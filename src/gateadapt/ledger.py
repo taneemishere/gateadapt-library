@@ -278,6 +278,11 @@ def policies_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
     return policies
 
 
+NON_DEFERABLE_REASONS: frozenset[str] = frozenset(
+    {"family_budget_exhausted", "fdr_level_changed", "fdr_target_mismatch"}
+)
+
+
 def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
     """Rebuild the G3 lifecycle sets the way committed_from_ledger rebuilds
     the committed set: promoted partners, recorded interactions, revocations,
@@ -314,7 +319,7 @@ def lifecycle_from_ledger(path: str | Path) -> dict[str, Any]:
                 if (
                     aid
                     and art.get("serializable", True)
-                    and det.get("reason") != "family_budget_exhausted"
+                    and det.get("reason") not in NON_DEFERABLE_REASONS
                 ):
                     deferred[aid] = [Mutation.from_dict(art), 0]
                     pol = ev.get("policy")

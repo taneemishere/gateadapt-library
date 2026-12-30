@@ -310,6 +310,10 @@ def test_devin_review_writable_ledger_concurrent_fdr_revalidation(tmp_path: Path
     assert db.verdict == Verdict.ABSTAIN_WITH_RECORD
     assert db.detail["reason"] == "fdr_level_changed"
     assert not any(m.id == "pr-b" for m in gb.committed)
+    # Publication-time FDR refusal must NOT be queued for deferred promotion (in-memory or on reload)
+    assert not any(m.id == "pr-b" for m, _ in gb.deferred)
+    gc = Gate(run=run_b, dev=tasks, ledger_path=str(ledger), alpha=0.05, multiplicity="saffron")
+    assert not any(m.id == "pr-b" for m, _ in gc.deferred)
 
 
 def test_devin_review_stale_scope_correct_and_target_alpha_mismatch(tmp_path: Path):
@@ -353,9 +357,16 @@ def test_devin_review_stale_scope_correct_and_target_alpha_mismatch(tmp_path: Pa
     assert res["refused"][0]["reason"] == "fdr_level_changed"
     assert res["refused"][0]["scope_corrected"] is True
 
-    # Finding #5: changing --alpha from 0.05 to 0.10 on the same family fails closed in Gate AND merge_fragments
+    # Finding #5: changing --alpha from 0.05 to 0.10 on the SAME family fails closed in Gate AND merge_fragments,
+    # while an UNRELATED new family at 0.10 is not blocked by 'fam's history at 0.05.
+    g_same = Gate(run=run_noop, dev=tasks, ledger_path=str(ledger), alpha=0.10, multiplicity="saffron")
     with pytest.raises(InputError, match="target alpha"):
-        Gate(run=run_noop, dev=tasks, ledger_path=str(ledger), alpha=0.10, multiplicity="saffron")
+        g_same.admit({}, Mutation(id="pr3-same-fam", kind="prompt_patch", patch={"cand": True}, family="fam"))
+
+    d_other = g_same.admit(
+        {}, Mutation(id="pr3-new-fam", kind="prompt_patch", patch={"cand": True}, family="retrieval")
+    )
+    assert d_other.verdict == Verdict.ABSTAIN_WITH_RECORD
 
     g3 = Gate(run=run_noop, dev=tasks, alpha=0.10, multiplicity="saffron", ledger_read_only=True)
     g3.admit({}, Mutation(id="pr3-wrong-alpha", kind="prompt_patch", patch={"cand": True}, family="fam"))

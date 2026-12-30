@@ -34,11 +34,11 @@ from .decks import Deck, DeckRole, check_disjoint, check_unique_ids
 from .errors import AgentError, InputError
 from .guardrails import Guardrails, evaluate_guardrails
 from .ledger import (
+    NON_DEFERABLE_REASONS,
     _append,
     append_event,
     build_fragment,
     committed_from_ledger,
-    fdr_steps_from_ledger,
     ledger_lock,
     lifecycle_from_ledger,
     policies_from_ledger,
@@ -330,12 +330,13 @@ class Gate:
             policies_from_ledger(ledger_path) if ledger_path else {}
         )
         self._pools: dict[str, AlphaPool | OnlineFDRPool] = {}
+        self._ledger_fdr_snapshot: list[dict[str, Any]] = []
         if ledger_path:
             if self.multiplicity == "saffron":
-                existing = read_ledger(ledger_path)
-                for fam in fdr_steps_from_ledger(ledger_path):
-                    pool, _ = rebuild_fdr_pool(existing, fam, self.multiplicity, self.alpha)
-                    self._pools[fam] = pool
+                # Snapshot raw ledger events and load each family lazily in
+                # _pool() so an unrelated family recorded at a different alpha
+                # never blocks a new family from running at its own alpha.
+                self._ledger_fdr_snapshot = read_ledger(ledger_path)
             else:
                 # pool spend/refunds persist too: a family's drained budget must
                 # not refill just because a new process started (CI runs per-PR)
@@ -451,7 +452,16 @@ class Gate:
 
     def _pool(self, mutation: Mutation) -> AlphaPool | OnlineFDRPool:
         """One multiplicity controller per mutation family."""
-        return self._pools.setdefault(mutation.family_name, self._new_pool())
+        fam = mutation.family_name
+        if fam not in self._pools:
+            if self.multiplicity == "saffron" and self._ledger_fdr_snapshot:
+                pool, _ = rebuild_fdr_pool(
+                    self._ledger_fdr_snapshot, fam, self.multiplicity, self.alpha
+                )
+                self._pools[fam] = pool
+            else:
+                self._pools[fam] = self._new_pool()
+        return self._pools[fam]
 
     def _emit_ledger(self, event: dict[str, Any]) -> None:
         if self._ledger_buffer is not None:
@@ -1853,7 +1863,7 @@ class Gate:
             self._deferred_policies.pop(mutation.id, None)
         elif (
             verdict == Verdict.ABSTAIN_WITH_RECORD
-            and detail.get("reason") != "family_budget_exhausted"
+            and detail.get("reason") not in NON_DEFERABLE_REASONS
         ):
             for idx, entry in enumerate(self.deferred):
                 if entry[0].id == mutation.id:
