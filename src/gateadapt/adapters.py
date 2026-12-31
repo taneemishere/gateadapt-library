@@ -39,17 +39,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .decks import load_tasks
+from .decks import check_disjoint, load_tasks
 from .errors import AgentError, InputError
-from .gate import Gate
+from .gate import Gate, g0_check
 from .guardrails import Guardrails, normalize_telemetry, validate_telemetry_completeness
-from .models import Decision, Mutation, Task
+from .ledger import _append, build_fragment, ledger_lock
+from .models import Decision, Mutation, Task, Verdict
 from .multimetric import (
     MetricSpec,
     evaluate_multi_metric,
     parse_metric_spec,
     resolve_metric_policy,
 )
+from .scope import infer_spec
 from .stats import PairedResult, eval_pair, eval_pair_trials
 
 SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf")
@@ -1666,21 +1668,18 @@ def _normalize_multi_metric_input(
     raise InputError(f"{label}: expected a file path or mapping, got {type(src).__name__}")
 
 
-def _pair_multi_metric_stage(
+def _load_multi_metric_stage(
     base_src: str | Path | Mapping[str, Any],
     cand_src: str | Path | Mapping[str, Any],
     specs: Sequence[MetricSpec],
     fmt: str,
     tag_map: dict[str, dict[str, Any]],
-    mut: Mutation,
     *,
     label: str,
     intersect: bool,
-    pass_k: int | None,
 ) -> tuple[
-    dict[str, PairedResult],
-    list[tuple[str, dict[str, Any], dict[str, Any]]],
-    int,
+    list[Task],
+    dict[str, dict[str, tuple[EvalScore, EvalScore]]],
     dict[str, int],
 ]:
     per_metric_tasks: dict[str, list[Task]] = {}
@@ -1729,7 +1728,25 @@ def _pair_multi_metric_stage(
         ordered_tasks = per_metric_tasks[ref_name]
         dropped_across = 0
 
-    dev_n = len(ordered_tasks)
+    stage_pmeta = dict(per_metric_meta[ref_name])
+    stage_pmeta["paired"] = len(ordered_tasks)
+    if dropped_across:
+        stage_pmeta["dropped_cross_metric"] = dropped_across
+    return ordered_tasks, per_metric_scores, stage_pmeta
+
+
+def _measure_multi_metric_stage(
+    ordered_tasks: list[Task],
+    per_metric_scores: dict[str, dict[str, tuple[EvalScore, EvalScore]]],
+    specs: Sequence[MetricSpec],
+    mut: Mutation,
+    *,
+    label: str,
+    pass_k: int | None,
+) -> tuple[
+    dict[str, PairedResult],
+    list[tuple[str, dict[str, Any], dict[str, Any]]],
+]:
     in_scope = [t for t in ordered_tasks if mut.fires(t)]
 
     metric_results: dict[str, PairedResult] = {}
@@ -1771,11 +1788,7 @@ def _pair_multi_metric_stage(
         metric_results[sp.name] = res
 
     meta_pairs = [(t.id, base_meta_by_id[t.id], cand_meta_by_id[t.id]) for t in in_scope]
-    stage_pmeta = dict(per_metric_meta[ref_name])
-    stage_pmeta["paired"] = dev_n
-    if dropped_across:
-        stage_pmeta["dropped_cross_metric"] = dropped_across
-    return metric_results, meta_pairs, dev_n, stage_pmeta
+    return metric_results, meta_pairs
 
 
 def _compare_runs_multi_metric(
@@ -1824,34 +1837,78 @@ def _compare_runs_multi_metric(
         family=family,
     )
 
-    dev_results, dev_meta_pairs, dev_n, dev_pmeta = _pair_multi_metric_stage(
-        base,
-        cand,
-        specs,
-        fmt,
-        tag_map,
-        mut,
-        label="dev",
-        intersect=intersect,
-        pass_k=pass_k,
+    dev_tasks, dev_scores, dev_pmeta = _load_multi_metric_stage(
+        base, cand, specs, fmt, tag_map, label="dev", intersect=intersect
+    )
+    probe_tasks: list[Task] | None = None
+    probe_scores: dict[str, dict[str, tuple[EvalScore, EvalScore]]] | None = None
+    probe_pmeta: dict[str, int] | None = None
+    if probe_base is not None and probe_cand is not None:
+        probe_tasks, probe_scores, probe_pmeta = _load_multi_metric_stage(
+            probe_base, probe_cand, specs, fmt, tag_map, label="probe", intersect=intersect
+        )
+        check_disjoint({"dev": dev_tasks, "probe": probe_tasks})
+
+    # G0 structural validation (scope features, stateful-kind global constraint, dev-ID leakage)
+    # runs before scope filtering or spending any family alpha, matching Gate.admit().
+    all_stage_tasks = [*dev_tasks, *(probe_tasks or [])]
+    feature_spec = infer_spec(all_stage_tasks)
+    g0_violations = g0_check(mut, feature_spec, {t.id for t in dev_tasks})
+    if g0_violations:
+        g0_detail: dict[str, Any] = {
+            "mode": "multi_metric",
+            "metric_policy": policy,
+            "g0_violations": g0_violations,
+        }
+        fam_name = mut.family_name
+        eff_wealth = alpha * 2.0 if wealth is None else float(wealth)
+        g0_ev: dict[str, Any] = {
+            "event": "verdict",
+            "artifact": mut.to_dict(),
+            "verdict": Verdict.REJECT.value,
+            "detail": g0_detail,
+            "policy": {
+                "mode": "multi_metric",
+                "metric_policy": policy,
+                "metrics": [sp.to_dict() for sp in specs],
+                "guardrails": (
+                    guardrails.to_dict()
+                    if guardrails is not None and guardrails.active
+                    else None
+                ),
+            },
+        }
+        if ledger_read_only:
+            g0_detail["provisional"] = True
+            if fragment_out is not None:
+                frag = build_fragment(
+                    mutation_id=cid,
+                    family=fam_name,
+                    wealth=eff_wealth,
+                    events=[g0_ev],
+                )
+                fragment_out.clear()
+                fragment_out.update(frag)
+        elif ledger_path:
+            with ledger_lock(ledger_path):
+                _append(ledger_path, g0_ev)
+        return Decision(artifact_id=cid, verdict=Verdict.REJECT, detail=g0_detail)
+
+    dev_n = len(dev_tasks)
+    dev_results, dev_meta_pairs = _measure_multi_metric_stage(
+        dev_tasks, dev_scores, specs, mut, label="dev", pass_k=pass_k
     )
 
     probe_results: dict[str, PairedResult] | None = None
     probe_meta_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-    probe_pmeta: dict[str, int] | None = None
-    if probe_base is not None and probe_cand is not None:
-        probe_results, probe_meta_pairs, _, probe_pmeta = _pair_multi_metric_stage(
-            probe_base,
-            probe_cand,
-            specs,
-            fmt,
-            tag_map,
-            mut,
-            label="probe",
-            intersect=intersect,
-            pass_k=pass_k,
+    if probe_tasks is not None and probe_scores is not None:
+        probe_results, probe_meta_pairs = _measure_multi_metric_stage(
+            probe_tasks, probe_scores, specs, mut, label="probe", pass_k=pass_k
         )
 
+    # Without G2 synthesis only the dev look runs, so AlphaPool prices at wealth/2
+    # (nominal alpha), matching Gate._new_pool() when no reserve/generator is set.
+    _ = looks
     extra: dict[str, Any] = {"dev_n": dev_n}
     decision = evaluate_multi_metric(
         dev_results,
@@ -1863,7 +1920,7 @@ def _compare_runs_multi_metric(
         family=family,
         alpha=alpha,
         wealth=wealth,
-        looks=looks,
+        looks=2,
         min_n=min_n,
         guardrails=guardrails,
         meta_pairs=dev_meta_pairs,

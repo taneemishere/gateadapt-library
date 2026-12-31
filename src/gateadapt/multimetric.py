@@ -223,7 +223,18 @@ def _validate_metric_results(
         res = metric_results[sp.name]
         if not isinstance(res, PairedResult):
             raise InputError(f"metric {sp.name!r} ({stage}): expected PairedResult")
-        if res.per_item:
+        if res.n != ref_res.n:
+            raise InputError(
+                f"metric {sp.name!r} ({stage}) has n={res.n}, expected n={ref_res.n} "
+                f"(matching {ref_name!r})"
+            )
+        cur_has_rows = bool(res.per_item)
+        if cur_has_rows != ref_has_rows and res.n > 0:
+            raise InputError(
+                f"metric {sp.name!r} ({stage}) per_item task IDs do not match {ref_name!r} "
+                f"({'present' if cur_has_rows else 'missing'} vs {'present' if ref_has_rows else 'missing'})"
+            )
+        if cur_has_rows:
             ids = [row["id"] for row in res.per_item]
             id_set = set(ids)
             if len(id_set) != len(ids):
@@ -242,7 +253,7 @@ def _validate_metric_results(
                             f"metric {sp.name!r} ({stage}), task {row.get('id')!r}: "
                             f"{side} score must be finite in [0, 1], got {val!r}"
                         )
-            if ref_has_rows and id_set != ref_id_set:
+            if id_set != ref_id_set:
                 miss_in_cur = sorted(ref_id_set - id_set)
                 extra_in_cur = sorted(id_set - ref_id_set)
                 parts = []
@@ -254,17 +265,50 @@ def _validate_metric_results(
                     f"metric {sp.name!r} ({stage}) task IDs do not match {ref_name!r}: "
                     + "; ".join(parts)
                 )
-        else:
-            if ref_has_rows:
-                raise InputError(
-                    f"metric {sp.name!r} ({stage}) is missing per_item task IDs present in {ref_name!r}"
-                )
-            if res.n != ref_res.n:
-                raise InputError(
-                    f"metric {sp.name!r} ({stage}) has n={res.n}, expected n={ref_res.n} "
-                    f"(matching {ref_name!r})"
-                )
     return ref_res.n
+
+
+def _validate_guardrail_telemetry(
+    guardrails: Guardrails | None,
+    meta_pairs: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]],
+    expected_n: int,
+    expected_ids: set[str] | None,
+    *,
+    stage: str,
+) -> None:
+    """Require complete paired telemetry for every measured task when cost/latency caps apply."""
+    if guardrails is None or not guardrails.active:
+        return
+    need_telemetry = any(
+        x is not None
+        for x in (
+            guardrails.max_cost_usd,
+            guardrails.max_cost_increase_pct,
+            guardrails.max_p95_latency_ms,
+            guardrails.max_latency_increase_pct,
+        )
+    )
+    if need_telemetry and expected_n > 0:
+        if len(meta_pairs) != expected_n:
+            raise InputError(
+                f"incomplete guardrail telemetry: expected {expected_n} {stage} meta_pairs, "
+                f"got {len(meta_pairs)}"
+            )
+        if expected_ids is not None:
+            got_ids = {tid for tid, _, _ in meta_pairs}
+            if got_ids != expected_ids:
+                missing = sorted(expected_ids - got_ids)
+                extra = sorted(got_ids - expected_ids)
+                parts = []
+                if missing:
+                    parts.append(f"missing {len(missing)}: {_fmt_ids(missing)}")
+                if extra:
+                    parts.append(f"extra {len(extra)}: {_fmt_ids(extra)}")
+                raise InputError(
+                    f"incomplete guardrail telemetry ({stage}): task ID mismatch: "
+                    + "; ".join(parts)
+                )
+    validate_telemetry_completeness(guardrails, meta_pairs, stage=stage)
 
 
 def _metric_policy_dict(
@@ -389,36 +433,18 @@ def evaluate_multi_metric(
     min_n = int(min_n)
 
     region_n = _validate_metric_results(norm_specs, metric_results, stage="dev")
+    ref_dev_rows = metric_results[norm_specs[0].name].per_item
+    dev_ids = {row["id"] for row in ref_dev_rows} if ref_dev_rows else None
+    _validate_guardrail_telemetry(guardrails, meta_pairs, region_n, dev_ids, stage="dev")
     if probe_results is not None:
-        _validate_metric_results(norm_specs, probe_results, stage="probe")
-
-    if guardrails is not None and guardrails.active:
-        need_telemetry = any(
-            x is not None
-            for x in (
-                guardrails.max_cost_usd,
-                guardrails.max_cost_increase_pct,
-                guardrails.max_p95_latency_ms,
-                guardrails.max_latency_increase_pct,
-            )
+        probe_n = _validate_metric_results(norm_specs, probe_results, stage="probe")
+        ref_probe_rows = probe_results[norm_specs[0].name].per_item
+        probe_ids = {row["id"] for row in ref_probe_rows} if ref_probe_rows else None
+        _validate_guardrail_telemetry(
+            guardrails, probe_meta_pairs, probe_n, probe_ids, stage="probe"
         )
-        if need_telemetry and region_n > 0 and len(meta_pairs) != region_n:
-            raise InputError(
-                f"incomplete guardrail telemetry: expected {region_n} dev meta_pairs, "
-                f"got {len(meta_pairs)}"
-            )
-        validate_telemetry_completeness(guardrails, meta_pairs, stage="dev")
-        if probe_results is not None:
-            probe_n = next(iter(probe_results.values())).n
-            if need_telemetry and probe_n > 0 and len(probe_meta_pairs) != probe_n:
-                raise InputError(
-                    f"incomplete guardrail telemetry: expected {probe_n} probe meta_pairs, "
-                    f"got {len(probe_meta_pairs)}"
-                )
-            if probe_meta_pairs:
-                validate_telemetry_completeness(guardrails, probe_meta_pairs, stage="probe")
 
-    fam_name = family or kind
+    fam_name = family or artifact_id
     policy_record = _metric_policy_dict(norm_specs, policy, guardrails)
     art_blob = Mutation(
         id=artifact_id,
@@ -454,7 +480,7 @@ def evaluate_multi_metric(
                 pool._look_index = st["looks"]
         look_alpha = pool.allocate()
 
-    # Budget exhausted before testing
+    # Budget exhausted before testing (omit region_n since nothing was measured)
     if look_alpha <= 0.0:
         detail: dict[str, Any] = {
             "mode": "multi_metric",
@@ -462,7 +488,6 @@ def evaluate_multi_metric(
             "multiplicity": mult,
             "family": fam_name,
             "reason": "family_budget_exhausted",
-            "region_n": region_n,
         }
         if extra_detail:
             detail.update(extra_detail)
@@ -786,8 +811,9 @@ def audit_multi_metric(
     pol_gr = Guardrails.from_dict(stored.get("guardrails"))
 
     n = _validate_metric_results(specs, metric_results, stage="audit")
-    if pol_gr is not None and pol_gr.active:
-        validate_telemetry_completeness(pol_gr, meta_pairs, stage="audit")
+    ref_audit_rows = metric_results[specs[0].name].per_item
+    audit_ids = {row["id"] for row in ref_audit_rows} if ref_audit_rows else None
+    _validate_guardrail_telemetry(pol_gr, meta_pairs, n, audit_ids, stage="audit")
 
     gr = evaluate_guardrails(pol_gr, meta_pairs, stage="audit") if meta_pairs else None
     k_total = len(specs)

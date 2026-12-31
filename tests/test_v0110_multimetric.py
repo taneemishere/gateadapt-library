@@ -576,3 +576,151 @@ def test_episode_cache_erofs_read_only_mount(tmp_path: Path):
         c2 = EpisodeCache(str(cache_path))
     assert c2._data["k1"] == [0.75]
     assert c2.get_meta("k1", 0) == {"cost_usd": 0.01}
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #8 Devin Review regressions (all 7 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_pr8_review_disjoint_probe_and_g0_scope_validation(tmp_path: Path):
+    n = 12
+    base = {"accuracy": {f"t{i}": 0.0 for i in range(n)}, "faith": {f"t{i}": 1.0 for i in range(n)}}
+    cand = {"accuracy": {f"t{i}": 1.0 for i in range(n)}, "faith": {f"t{i}": 1.0 for i in range(n)}}
+
+    # 1. Probe reusing dev task IDs must fail with InputError before spending alpha
+    ledger = tmp_path / "ledger.jsonl"
+    with pytest.raises(InputError, match="dev and probe decks share"):
+        compare_runs(
+            base,
+            cand,
+            probe_base=base,
+            probe_cand=cand,
+            metrics=["accuracy:superiority", "faith:non-inferior:0.05"],
+            ledger_path=ledger,
+        )
+    assert not ledger.exists() or read_ledger(ledger) == []
+
+    # 2a. Unknown negated tag in scope must G0-REJECT without spending alpha
+    tasks = [Task(id=f"t{i}", tags={"domain": "math"}) for i in range(n)]
+    d_typo = compare_runs(
+        base,
+        cand,
+        tasks=tasks,
+        scope="not(tags.typo == true)",
+        metrics=["accuracy:superiority"],
+        ledger_path=ledger,
+    )
+    assert d_typo.verdict == Verdict.REJECT
+    assert d_typo.detail.get("g0_violations")
+
+    # 2b. Stateful kind on partial scope must G0-REJECT
+    d_stateful = compare_runs(
+        base,
+        cand,
+        tasks=tasks,
+        kind="memory_rule",
+        scope="tags.domain == 'math'",
+        metrics=["accuracy:superiority"],
+    )
+    assert d_stateful.verdict == Verdict.REJECT
+    assert d_stateful.detail.get("g0_violations")
+
+
+def test_pr8_review_default_family_alpha_and_exhausted_reports(tmp_path: Path):
+    from gateadapt.cli import _print_verdict
+
+    ledger = tmp_path / "ledger.jsonl"
+    n = 20
+    # 10 wins / 2 losses -> p = 0.038574... (< 0.05, > 0.025)
+    base_win = {"acc": {f"t{i}": (0.0 if i < 10 else 1.0) for i in range(n)}}
+    cand_win = {"acc": {f"t{i}": (0.0 if 10 <= i < 12 else 1.0) for i in range(n)}}
+    flat = {"acc": {f"t{i}": 1.0 for i in range(n)}}
+
+    # 5. Default compare_runs with --metric must use nominal alpha = 0.05 (looks=2), matching --scorer
+    d_single = compare_runs(base_win["acc"], cand_win["acc"])
+    d_multi = compare_runs(base_win, cand_win, metrics=["acc:superiority"])
+    assert d_single.verdict == Verdict.COMMIT
+    assert d_multi.verdict == Verdict.COMMIT
+    assert d_multi.detail["alpha"] == pytest.approx(0.05)
+
+    # 3. Without --family, unrelated artifact IDs do not share an alpha pool
+    for _ in range(3):
+        compare_runs(
+            flat,
+            flat,
+            artifact_id="pr-alpha",
+            metrics=["acc:superiority"],
+            ledger_path=ledger,
+        )
+    d_other = compare_runs(
+        base_win,
+        cand_win,
+        artifact_id="pr-beta",
+        metrics=["acc:superiority"],
+        ledger_path=ledger,
+    )
+    assert d_other.verdict == Verdict.COMMIT
+
+    # 6. Exhausted family budget renders cleanly in text, Markdown, JUnit, and JSON
+    d_ex = compare_runs(
+        base_win,
+        cand_win,
+        artifact_id="pr-alpha",
+        metrics=["acc:superiority"],
+        ledger_path=ledger,
+    )
+    assert d_ex.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d_ex.detail["reason"] == "family_budget_exhausted"
+    assert "region_n" not in d_ex.detail
+    _print_verdict(d_ex)
+    assert "alpha budget" in format_markdown(d_ex).lower()
+    assert "exhausted" in format_junit(d_ex).lower()
+    assert json.loads(format_json(d_ex))["detail"]["reason"] == "family_budget_exhausted"
+
+
+def test_pr8_review_audit_telemetry_and_empty_first_metric(tmp_path: Path):
+    ledger = tmp_path / "ledger.jsonl"
+    n = 12
+    acc_win = _make_pair([0.0] * n, [1.0] * n)
+    meta_ok = [(f"t{i}", {"cost_usd": 0.01}, {"cost_usd": 0.02}) for i in range(n)]
+
+    d = evaluate_multi_metric(
+        {"accuracy": acc_win},
+        ["accuracy:superiority"],
+        artifact_id="pr-cost",
+        guardrails=Guardrails(max_cost_usd=0.05),
+        meta_pairs=meta_ok,
+        alpha=0.05,
+        wealth=0.20,
+        looks=4,
+        ledger_path=ledger,
+    )
+    assert d.verdict == Verdict.COMMIT
+
+    # 4. Re-audit without telemetry (or partial telemetry) must fail closed with InputError
+    with pytest.raises(InputError, match="incomplete guardrail telemetry"):
+        audit_multi_metric(ledger, "pr-cost", {"accuracy": acc_win})
+    with pytest.raises(InputError, match="incomplete guardrail telemetry"):
+        audit_multi_metric(ledger, "pr-cost", {"accuracy": acc_win}, meta_pairs=meta_ok[:-1])
+    d_ok = audit_multi_metric(ledger, "pr-cost", {"accuracy": acc_win}, meta_pairs=meta_ok)
+    assert d_ok.detail["status"] == "kept"
+
+    # 7. Empty first metric + populated second metric must raise InputError in BOTH orders
+    empty_res = eval_pair([], lambda t: (0.0, 0.0))
+    ledger2 = tmp_path / "ledger2.jsonl"
+    with pytest.raises(InputError, match="expected n=0"):
+        evaluate_multi_metric(
+            {"empty": empty_res, "full": acc_win},
+            ["empty:superiority", "full:superiority"],
+            metric_policy="iut",
+            ledger_path=ledger2,
+        )
+    with pytest.raises(InputError, match="expected n=12"):
+        evaluate_multi_metric(
+            {"full": acc_win, "empty": empty_res},
+            ["full:superiority", "empty:superiority"],
+            metric_policy="iut",
+            ledger_path=ledger2,
+        )
+    assert not ledger2.exists() or read_ledger(ledger2) == []
