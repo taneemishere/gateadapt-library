@@ -90,6 +90,12 @@ def test_sign_flip_ci_mirrors_and_holds_coverage_above_20():
     lo136, hi136 = sign_flip_ci(d136, level=0.975)
     assert lo136 <= 0.625 <= hi136
 
+    # Strict SAFFRON look alpha between 2/10001 and 2/5001 (e.g. 0.000311):
+    # 30 consistent +0.5 gains must produce informative bounds, not [1e-9, 1.0].
+    lo_strict, hi_strict = sign_flip_ci([0.5] * 30, level=1.0 - 0.000311)
+    assert lo_strict == pytest.approx(0.5)
+    assert hi_strict == pytest.approx(0.5)
+
 
 def test_continuous_sign_flip_calibration_under_exchangeability():
     """Under per-task arm exchangeability on heavy-tailed/skewed continuous scores

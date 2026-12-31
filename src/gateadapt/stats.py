@@ -368,7 +368,7 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
         # never narrows coverage below nominal.
         mags = sorted(abs(d) for d in sorted_diffs if abs(d) > 1e-12)
         rng = random.Random(_sign_flip_seed(mags))
-        n_mc = _SIGN_FLIP_MC_SAMPLES // 2
+        n_mc = _SIGN_FLIP_MC_SAMPLES
         sub_fwd: list[float] = []
         sub_rev: list[float] = []
         nz_fwd = nz_rev = 0
