@@ -724,3 +724,127 @@ def test_pr8_review_audit_telemetry_and_empty_first_metric(tmp_path: Path):
             ledger_path=ledger2,
         )
     assert not ledger2.exists() or read_ledger(ledger2) == []
+
+
+def test_ctrf_rejects_metric_flag(tmp_path: Path):
+    """CTRF reports carry one pass/fail status per test and reject --metric with exit 2."""
+    ctrf_payload = {
+        "results": {
+            "tests": [{"name": f"t{i}", "status": "passed"} for i in range(12)]
+        }
+    }
+    base_p = tmp_path / "base.json"
+    cand_p = tmp_path / "cand.json"
+    base_p.write_text(json.dumps(ctrf_payload), encoding="utf-8")
+    cand_p.write_text(json.dumps(ctrf_payload), encoding="utf-8")
+
+    with pytest.raises(InputError, match="CTRF format does not support --scorer or --metric"):
+        compare_runs(base_p, cand_p, fmt="ctrf", metrics=["accuracy:superiority"])
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gateadapt",
+            "compare",
+            str(base_p),
+            str(cand_p),
+            "--format",
+            "ctrf",
+            "--metric",
+            "accuracy:superiority",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 2
+    assert "CTRF format does not support --scorer or --metric" in proc.stderr
+
+
+def test_mode_non_inferior_and_margin_rejected_with_metric(tmp_path: Path):
+    """Passing --mode non-inferior or --margin alongside --metric exits 2 instead of ignoring them."""
+    base_rows = [{"id": f"t{i}", "scores": {"accuracy": 0.0}} for i in range(12)]
+    cand_rows = [{"id": f"t{i}", "scores": {"accuracy": 1.0}} for i in range(12)]
+    base_p = tmp_path / "base.jsonl"
+    cand_p = tmp_path / "cand.jsonl"
+    base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
+    cand_p.write_text("\n".join(json.dumps(r) for r in cand_rows) + "\n", encoding="utf-8")
+    ledger = tmp_path / "ledger.jsonl"
+
+    with pytest.raises(InputError, match="cannot combine --mode"):
+        compare_runs(
+            base_p,
+            cand_p,
+            metrics=["accuracy:superiority"],
+            mode="non-inferior",
+            ledger_path=ledger,
+        )
+    with pytest.raises(InputError, match="cannot combine --margin"):
+        compare_runs(
+            base_p,
+            cand_p,
+            metrics=["accuracy:superiority"],
+            margin=0.02,
+            ledger_path=ledger,
+        )
+    assert not ledger.exists()
+
+    for extra_flags in (
+        ["--mode", "non-inferior"],
+        ["--mode", "non_inferior"],
+        ["--margin", "0.03"],
+        ["--margin", "0.02"],
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "gateadapt",
+                "compare",
+                str(base_p),
+                str(cand_p),
+                "--metric",
+                "accuracy:superiority",
+                "--ledger",
+                str(ledger),
+                *extra_flags,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.returncode == 2, (
+            f"expected exit 2 for {extra_flags}, got {proc.returncode}: {proc.stderr}"
+        )
+    assert not ledger.exists()
+
+
+def test_audit_multi_metric_validates_alpha_and_min_n(tmp_path: Path):
+    """audit_multi_metric rejects invalid alpha (not in (0, 1)) and min_n (< 1 or non-int)."""
+    ledger = tmp_path / "ledger.jsonl"
+    specs = [MetricSpec("accuracy", "superiority")]
+    acc = _make_pair([0.0] * 14, [1.0] * 14)
+    dec = evaluate_multi_metric(
+        {"accuracy": acc},
+        specs,
+        artifact_id="m_audit_val",
+        ledger_path=ledger,
+    )
+    assert dec.verdict == Verdict.COMMIT
+    before = ledger.read_text(encoding="utf-8")
+
+    for bad_alpha in (0.0, 1.0, -0.05, 1.5, float("nan"), float("inf"), True, False):
+        with pytest.raises(InputError, match=r"alpha must be finite in \(0, 1\)"):
+            audit_multi_metric(ledger, "m_audit_val", {"accuracy": acc}, alpha=bad_alpha)
+
+    for bad_min_n in (0, -1, -10, False, True, 1.5):
+        with pytest.raises(InputError, match="min_n must be an integer >= 1"):
+            audit_multi_metric(
+                ledger,
+                "m_audit_val",
+                {"accuracy": acc},
+                min_n=bad_min_n,  # type: ignore[arg-type]
+            )
+
+    assert ledger.read_text(encoding="utf-8") == before

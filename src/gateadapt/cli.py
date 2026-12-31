@@ -161,7 +161,7 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         name=name,
         workers=getattr(args, "workers", 1),
         mode=getattr(args, "mode", "superiority"),
-        margin=getattr(args, "margin", 0.02),
+        margin=0.02 if getattr(args, "margin", None) is None else args.margin,
         guardrails=_build_guardrails(args),
         trials=getattr(args, "trials", 1),
         pass_k=getattr(args, "pass_k", None),
@@ -813,7 +813,7 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--margin",
         type=float,
-        default=0.02,
+        default=None,
         help=f"non-inferiority margin in [{MIN_NI_MARGIN:g}, 1) (default 0.02)",
     )
     p.add_argument("--max-cost", type=float, metavar="USD", help="ceiling on candidate mean cost per task")

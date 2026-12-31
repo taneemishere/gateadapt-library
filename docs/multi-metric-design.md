@@ -1,6 +1,6 @@
 # Multi-Metric Gating: Statistical Theory & Implementation (`v0.11.0`)
 
-Real evaluation suites (Inspect AI, promptfoo, Harbor, CTRF, JSONL, CSV) routinely record several scores per task—for example `accuracy`, `faithfulness`, and `format`. GateAdapt supports multi-metric gating alongside cost, latency, and zero-tolerance safety guardrails, cleanly separating **conjunctive** gates from **simultaneous-win** and **hybrid** gates.
+Real evaluation suites (Inspect AI, promptfoo, Harbor, JSONL, CSV) routinely record several scores per task—for example `accuracy`, `faithfulness`, and `format` (CTRF reports only carry a single pass/fail test status per case, so CTRF does not support `--scorer` or `--metric`). GateAdapt supports multi-metric gating alongside cost, latency, and zero-tolerance safety guardrails, cleanly separating **conjunctive** gates from **simultaneous-win** and **hybrid** gates.
 
 ## 1. Statistical Foundation & Literature
 

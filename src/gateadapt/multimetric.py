@@ -419,18 +419,21 @@ def evaluate_multi_metric(
     policy = resolve_metric_policy(norm_specs, metric_policy)
     mult = _validate_multiplicity(multiplicity)
 
-    if isinstance(alpha, bool) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) < 1.0):
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, int | float)
+        or not math.isfinite(float(alpha))
+        or not (0.0 < float(alpha) < 1.0)
+    ):
         raise InputError(f"alpha must be finite in (0, 1), got {alpha!r}")
     alpha = float(alpha)
     eff_wealth = alpha * 2.0 if wealth is None else float(wealth)
     if not math.isfinite(eff_wealth) or eff_wealth <= 0.0:
         raise InputError(f"wealth must be finite > 0, got {wealth!r}")
-    if isinstance(looks, bool) or int(looks) < 1:
-        raise InputError(f"looks must be >= 1, got {looks!r}")
-    looks = int(looks)
-    if isinstance(min_n, bool) or int(min_n) < 1:
-        raise InputError(f"min_n must be >= 1, got {min_n!r}")
-    min_n = int(min_n)
+    if isinstance(looks, bool) or not isinstance(looks, int) or looks < 1:
+        raise InputError(f"looks must be an integer >= 1, got {looks!r}")
+    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
+        raise InputError(f"min_n must be an integer >= 1, got {min_n!r}")
 
     region_n = _validate_metric_results(norm_specs, metric_results, stage="dev")
     ref_dev_rows = metric_results[norm_specs[0].name].per_item
@@ -799,6 +802,17 @@ def audit_multi_metric(
     Revokes (appending a ``revoke`` event to the ledger) if any metric shows
     confirmed harm or any stored guardrail breaches.
     """
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, int | float)
+        or not math.isfinite(float(alpha))
+        or not (0.0 < float(alpha) < 1.0)
+    ):
+        raise InputError(f"alpha must be finite in (0, 1), got {alpha!r}")
+    alpha = float(alpha)
+    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
+        raise InputError(f"min_n must be an integer >= 1, got {min_n!r}")
+
     policies = policies_from_ledger(ledger_path)
     stored = policies.get(artifact_id)
     if stored is None or stored.get("mode") != "multi_metric":

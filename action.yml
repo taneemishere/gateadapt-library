@@ -166,9 +166,9 @@ inputs:
     required: false
     default: "superiority"
   margin:
-    description: "Non-inferiority margin in [1e-9, 1) when test-mode is 'non-inferior'"
+    description: "Non-inferiority margin in [1e-9, 1) when test-mode is 'non-inferior' (default: 0.02)"
     required: false
-    default: "0.02"
+    default: ""
   pass-k:
     description: "Explicit k (>= 2) for informational pass@k and pass^k reporting in compare mode"
     required: false

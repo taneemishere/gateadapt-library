@@ -1209,7 +1209,7 @@ def _load_harbor(path: Path, scorer: str | None) -> dict[str, EvalScore]:
 
 def _load_ctrf(path: Path, scorer: str | None = None) -> dict[str, EvalScore]:
     if scorer is not None:
-        raise InputError(f"{path}: CTRF format does not support --scorer ({scorer!r})")
+        raise InputError(f"{path}: CTRF format does not support --scorer or --metric ({scorer!r})")
     raw = _read_json(path)
     tests = (raw.get("results") or {}).get("tests") if isinstance(raw, Mapping) else None
     if not isinstance(tests, list):
@@ -1413,7 +1413,7 @@ def compare_runs(
     kind: str = "prompt_patch",
     family: str = "",
     mode: str = "superiority",
-    margin: float = 0.02,
+    margin: float | None = None,
     guardrails: Guardrails | None = None,
     alpha: float = 0.05,
     wealth: float | None = None,
@@ -1447,6 +1447,16 @@ def compare_runs(
     if metrics:
         if scorer is not None:
             raise InputError("cannot combine --scorer with --metric; specify metric names via --metric")
+        if mode != "superiority":
+            raise InputError(
+                f"cannot combine --mode {mode!r} with --metric; "
+                "specify per-metric mode via --metric NAME[:superiority|:non-inferior:MARGIN]"
+            )
+        if margin is not None:
+            raise InputError(
+                "cannot combine --margin with --metric; "
+                "specify per-metric margins via --metric NAME:non-inferior:MARGIN"
+            )
         if reserve_base is not None:
             raise InputError("multi-metric gating does not support G2 reserve synthesis (--reserve-base/--reserve-cand)")
         return _compare_runs_multi_metric(
@@ -1589,7 +1599,7 @@ def compare_runs(
         ledger_path=str(ledger_path) if ledger_path else None,
         ledger_read_only=ledger_read_only,
         mode=mode,
-        margin=margin,
+        margin=0.02 if margin is None else margin,
         guardrails=guardrails,
         task_trials=task_trials_map or None,
         pass_k=pass_k,
