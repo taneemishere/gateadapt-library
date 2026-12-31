@@ -29,7 +29,7 @@ jobs:
           # promptfoo JSON, Harbor job dirs, pytest-json-ctrf, JSONL, or CSV).
           # Allow ordinary test-failure exits while preserving runner crashes.
           ./run_evals.sh
-      - uses: taneemishere/gateadapt-library@v0.9.0
+      - uses: taneemishere/gateadapt-library@v0.10.0
         with:
           mode: compare
           format: inspect

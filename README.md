@@ -98,7 +98,7 @@ jobs:
           # test-failure exit 1 while preserving crashes.
           (cd base-ref && { pytest tests --ctrf ../base.json || [ $? -eq 1 ]; })
           pytest tests --ctrf cand.json || [ $? -eq 1 ]
-      - uses: taneemishere/gateadapt-library@v0.9.0
+      - uses: taneemishere/gateadapt-library@v0.10.0
         with:
           mode: compare
           format: ctrf

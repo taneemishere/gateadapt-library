@@ -533,15 +533,63 @@ def cmd_power(args) -> int:
         raise InputError(f"--alpha must be in (0, 1), got {args.alpha!r}")
     if not (math.isfinite(args.power) and 0.0 < args.power < 1.0):
         raise InputError(f"--power must be in (0, 1), got {args.power!r}")
-    need = tasks_needed(
-        effect=args.effect, base=args.base, alpha=args.alpha, power=args.power, stat=args.stat
-    )
-    if need <= 0:
-        raise InputError(
-            f"cannot estimate paired tasks needed for effect={args.effect!r}, base={args.base!r}"
+    rho = getattr(args, "rho", 0.0)
+    if not (math.isfinite(rho) and -1.0 <= rho <= 1.0):
+        raise InputError(f"--rho must be in [-1, 1], got {rho!r}")
+    pilot_base = getattr(args, "baseline", None)
+    pilot_cand = getattr(args, "candidate", None)
+    if bool(pilot_base) != bool(pilot_cand):
+        raise InputError("--baseline and --candidate must be supplied together for pilot power estimation")
+    if pilot_base and pilot_cand:
+        from .adapters import load_eval_run
+
+        fmt = getattr(args, "format", "auto")
+        scorer = getattr(args, "scorer", None)
+        b_map = load_eval_run(pilot_base, fmt=fmt, scorer=scorer)
+        c_map = load_eval_run(pilot_cand, fmt=fmt, scorer=scorer)
+        shared = sorted(set(b_map) & set(c_map))
+        if len(shared) < 2:
+            raise InputError(
+                f"pilot power estimation needs at least 2 shared tasks, found {len(shared)}"
+            )
+        from statistics import stdev
+
+        diffs = [c_map[tid].score - b_map[tid].score for tid in shared]
+        diff_sd = stdev(diffs)
+        if diff_sd <= 0.0:
+            raise InputError(
+                "pilot paired diffs have zero variance; supply a larger pilot or use --rho"
+            )
+        need = tasks_needed(
+            effect=args.effect, alpha=args.alpha, power=args.power, diff_sd=diff_sd
         )
-    print(f"paired tasks needed: {need} "
-          f"(effect ±{args.effect}, base {args.base}, α {args.alpha}, power {args.power}, {args.stat}-test)")
+        if need <= 0:
+            raise InputError(
+                f"cannot estimate paired tasks needed for effect={args.effect!r}, diff_sd={diff_sd:.4f}"
+            )
+        print(
+            f"paired tasks needed: {need} "
+            f"(effect ±{args.effect}, pilot diff_sd {diff_sd:.4f} on {len(shared)} paired tasks, "
+            f"α {args.alpha}, power {args.power})"
+        )
+    else:
+        need = tasks_needed(
+            effect=args.effect,
+            base=args.base,
+            alpha=args.alpha,
+            power=args.power,
+            stat=args.stat,
+            rho=rho,
+        )
+        if need <= 0:
+            raise InputError(
+                f"cannot estimate paired tasks needed for effect={args.effect!r}, base={args.base!r}, rho={rho!r}"
+            )
+        rho_note = f", ρ {rho}" if rho != 0.0 else ""
+        print(
+            f"paired tasks needed: {need} "
+            f"(effect ±{args.effect}, base {args.base}{rho_note}, α {args.alpha}, power {args.power}, {args.stat}-test)"
+        )
     if args.tasks:
         tasks = load_tasks(args.tasks)
         if args.scope:
@@ -986,9 +1034,14 @@ def main(argv: list[str] | None = None) -> int:
     _add_report_flags(p)
     p.set_defaults(fn=cmd_audit)
 
-    p = sub.add_parser("power", help="how many in-scope tasks a verdict needs")
+    p = sub.add_parser("power", help="how many in-scope tasks a verdict needs (planning approximation)")
     p.add_argument("--effect", type=float, required=True, help="effect size, e.g. 0.10")
     p.add_argument("--base", type=float, default=0.5, help="base solve rate")
+    p.add_argument("--rho", type=float, default=0.0, help="assumed paired arm correlation in [-1, 1] (default 0.0)")
+    p.add_argument("--baseline", help="optional pilot baseline eval run to estimate empirical paired diff SD")
+    p.add_argument("--candidate", help="optional pilot candidate eval run to estimate empirical paired diff SD")
+    p.add_argument("--format", choices=SUPPORTED_FORMATS, default="auto", help="pilot eval format (default auto)")
+    p.add_argument("--scorer", help="scorer name when pilot logs carry multiple scorers")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--power", type=float, default=0.8)
     p.add_argument("--stat", choices=["z", "sign"], default="z")
