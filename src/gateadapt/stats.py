@@ -298,17 +298,14 @@ def sign_flip_p(diffs: Sequence[float]) -> float:
         tail = _sign_flip_one_sided_p(nz if obs > 0 else [-d for d in nz])
         return min(1.0, 2.0 * tail)
     mags = sorted(abs(d) for d in nz)
-    total_mag = sum(mags)
-    obs_abs = abs(obs)
+    obs_abs = abs(math.fsum(nz))
+    tol = max(1e-12, 1e-12 * math.fsum(mags))
     rng = random.Random(_sign_flip_seed(mags))
     ge = 0
     for _ in range(_SIGN_FLIP_MC_SAMPLES):
         bits = rng.getrandbits(m)
-        s_neg = 0.0
-        for i, d in enumerate(mags):
-            if not ((bits >> i) & 1):
-                s_neg += d
-        if abs(total_mag - 2.0 * s_neg) >= obs_abs - 1e-12:
+        s = math.fsum(d if ((bits >> i) & 1) else -d for i, d in enumerate(mags))
+        if abs(s) >= obs_abs - tol:
             ge += 1
     return (ge + 1) / (_SIGN_FLIP_MC_SAMPLES + 1)
 
@@ -365,26 +362,29 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
                     a = mid
             hi = b
     else:
-        # Order-invariant algebraic inversion of the Monte Carlo sign-flip test:
-        # sum(s_i * (d_i - theta)) >= sum(d_i - theta)  <=>  k * theta >= sum_{s_i = -1} d_i
-        # where k = #{i : s_i = -1}. Matches _SIGN_FLIP_MC_SAMPLES = 10_000.
+        # Order-invariant and sign-mirroring algebraic inversion of the Monte Carlo
+        # sign-flip test: sum(s_i * (d_i - theta)) >= sum(d_i - theta) <=>
+        # k * theta >= sum_{s_i = -1} d_i. Pairing each mask with its index-reversed
+        # counterpart ensures sign_flip_ci(-diffs) == (-hi, -lo) exactly.
         mags = sorted(abs(d) for d in sorted_diffs if abs(d) > 1e-12)
         rng = random.Random(_sign_flip_seed(mags))
-        n_mc = _SIGN_FLIP_MC_SAMPLES
+        n_pairs = _SIGN_FLIP_MC_SAMPLES // 2
+        n_mc = 2 * n_pairs
         sub_means: list[float] = []
         n_zero = 0
-        for _ in range(n_mc):
+        rev_diffs = list(reversed(sorted_diffs))
+        for _ in range(n_pairs):
             bits = rng.getrandbits(n)
-            s_neg = 0.0
-            k_neg = 0
-            for i, d in enumerate(sorted_diffs):
-                if not ((bits >> i) & 1):
-                    s_neg += d
-                    k_neg += 1
-            if k_neg == 0:
+            neg_fwd = [d for i, d in enumerate(sorted_diffs) if not ((bits >> i) & 1)]
+            if not neg_fwd:
                 n_zero += 1
             else:
-                sub_means.append(s_neg / k_neg)
+                sub_means.append(math.fsum(neg_fwd) / len(neg_fwd))
+            neg_rev = [d for i, d in enumerate(rev_diffs) if not ((bits >> i) & 1)]
+            if not neg_rev:
+                n_zero += 1
+            else:
+                sub_means.append(math.fsum(neg_rev) / len(neg_rev))
         sub_means.sort()
         max_ge = math.ceil(alpha_half * (n_mc + 1) - 1e-12) - 2
         allow = max_ge - n_zero

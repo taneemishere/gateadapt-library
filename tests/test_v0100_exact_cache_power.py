@@ -60,6 +60,28 @@ def test_sign_flip_ci_exact_endpoints_for_15_to_20_pairs():
     assert lo < -0.25001 and hi > 0.25001
 
 
+def test_sign_flip_p_counts_equal_magnitude_ties_accurately():
+    """300 paired scores with 167 of +0.7 and 133 of -0.7 must count all exact
+    sign-count ties via math.fsum instead of dropping them below 0.05."""
+    from gateadapt.stats import sign_flip_p
+
+    diffs = [0.7] * 167 + [-0.7] * 133
+    p_val = sign_flip_p(diffs)
+    assert p_val > 0.05
+
+
+def test_sign_flip_ci_mirrors_when_arms_swapped_above_20():
+    """Swapping baseline and candidate (negating all diffs) must reflect the
+    sign_flip_ci endpoints exactly for n > 20."""
+    from gateadapt.stats import sign_flip_ci
+
+    diffs = [-0.25] * 10 + [0.5] * 10 + [0.125]
+    lo, hi = sign_flip_ci(diffs, level=0.95)
+    lo_rev, hi_rev = sign_flip_ci([-d for d in diffs], level=0.95)
+    assert lo_rev == pytest.approx(-hi, abs=1e-12)
+    assert hi_rev == pytest.approx(-lo, abs=1e-12)
+
+
 def test_continuous_sign_flip_calibration_under_exchangeability():
     """Under per-task arm exchangeability on heavy-tailed/skewed continuous scores
     (where paired z-test drifts), empirical Type-I error holds <= alpha."""
