@@ -299,7 +299,7 @@ def sign_flip_p(diffs: Sequence[float]) -> float:
         return min(1.0, 2.0 * tail)
     mags = sorted(abs(d) for d in nz)
     obs_abs = abs(math.fsum(nz))
-    tol = max(1e-12, 1e-12 * math.fsum(mags))
+    tol = math.ulp(obs_abs)
     rng = random.Random(_sign_flip_seed(mags))
     ge = 0
     for _ in range(_SIGN_FLIP_MC_SAMPLES):
@@ -362,39 +362,43 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
                     a = mid
             hi = b
     else:
-        # Order-invariant and sign-mirroring algebraic inversion of the Monte Carlo
-        # sign-flip test: sum(s_i * (d_i - theta)) >= sum(d_i - theta) <=>
-        # k * theta >= sum_{s_i = -1} d_i. Pairing each mask with its index-reversed
-        # counterpart ensures sign_flip_ci(-diffs) == (-hi, -lo) exactly.
+        # Order-invariant, sign-mirroring algebraic inversion of the Monte Carlo
+        # sign-flip test: compute valid independent-mask CIs on both sorted_diffs
+        # and reversed(sorted_diffs), then take their union envelope so mirroring
+        # never narrows coverage below nominal.
         mags = sorted(abs(d) for d in sorted_diffs if abs(d) > 1e-12)
         rng = random.Random(_sign_flip_seed(mags))
-        n_pairs = _SIGN_FLIP_MC_SAMPLES // 2
-        n_mc = 2 * n_pairs
-        sub_means: list[float] = []
-        n_zero = 0
+        n_mc = _SIGN_FLIP_MC_SAMPLES // 2
+        sub_fwd: list[float] = []
+        sub_rev: list[float] = []
+        nz_fwd = nz_rev = 0
         rev_diffs = list(reversed(sorted_diffs))
-        for _ in range(n_pairs):
+        for _ in range(n_mc):
             bits = rng.getrandbits(n)
             neg_fwd = [d for i, d in enumerate(sorted_diffs) if not ((bits >> i) & 1)]
             if not neg_fwd:
-                n_zero += 1
+                nz_fwd += 1
             else:
-                sub_means.append(math.fsum(neg_fwd) / len(neg_fwd))
+                sub_fwd.append(math.fsum(neg_fwd) / len(neg_fwd))
             neg_rev = [d for i, d in enumerate(rev_diffs) if not ((bits >> i) & 1)]
             if not neg_rev:
-                n_zero += 1
+                nz_rev += 1
             else:
-                sub_means.append(math.fsum(neg_rev) / len(neg_rev))
-        sub_means.sort()
+                sub_rev.append(math.fsum(neg_rev) / len(neg_rev))
         max_ge = math.ceil(alpha_half * (n_mc + 1) - 1e-12) - 2
-        allow = max_ge - n_zero
-        if allow < 0:
-            lo, hi = -1.0, 1.0
-        elif allow >= len(sub_means):
-            lo, hi = mean_d, mean_d
-        else:
-            lo = sub_means[allow]
-            hi = sub_means[len(sub_means) - 1 - allow]
+
+        def _bounds(subs: list[float], n_zero_cnt: int) -> tuple[float, float]:
+            subs.sort()
+            allow = max_ge - n_zero_cnt
+            if allow < 0:
+                return -1.0, 1.0
+            if allow >= len(subs):
+                return mean_d, mean_d
+            return subs[allow], subs[len(subs) - 1 - allow]
+
+        lo_f, hi_f = _bounds(sub_fwd, nz_fwd)
+        lo_r, hi_r = _bounds(sub_rev, nz_rev)
+        lo, hi = min(lo_f, lo_r), max(hi_f, hi_r)
 
     # Pin sign agreement at 0 so Monte Carlo variance never disagrees with sign_flip_p
     p0 = sign_flip_p(diffs)
