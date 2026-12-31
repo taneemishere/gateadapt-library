@@ -7,6 +7,7 @@ cached data.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -64,9 +65,11 @@ class EpisodeCache:
                 with ledger_lock(self.path):
                     if self.path.exists():
                         self._data, self.generated, self.meta = _read_cache_blob(self.path)
-            except PermissionError:
-                # Read-only cache directory: cannot create a sidecar .lock file,
-                # so load the existing cache snapshot directly without locking.
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                # Read-only cache directory or mount (:ro): cannot create a sidecar
+                # .lock file, so load the existing cache snapshot directly without locking.
                 self._data, self.generated, self.meta = _read_cache_blob(self.path)
 
     def key(self, run_name: str, task_fp: str, config: dict) -> str:
