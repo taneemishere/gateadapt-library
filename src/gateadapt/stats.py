@@ -3,8 +3,10 @@
 The pairing is the point: every in-scope item produces a (base, mutated)
 score pair from the same task, and the diff distribution, not the pass
 rate, is what the test consumes. Binary scores decide by exact McNemar
-(the two-sided sign test on discordant pairs); continuous scores use the
-paired z-test, with the sign test as the small-count fallback.
+(the two-sided sign test on discordant pairs); continuous and multi-trial
+scores use the sign-flip permutation test (exact under per-task arm
+exchangeability for <= 20 non-zero diffs, Phipson-Smyth Monte Carlo above
+that), with the sign test as the fallback when per-item rows are absent.
 """
 
 from __future__ import annotations
@@ -17,9 +19,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Any
-
-# below this many discordant pairs the paired z-test is anti-conservative
-_MIN_DISCORDANT = 8
 
 
 @dataclass
@@ -134,7 +133,8 @@ class PairedResult:
         Binary panels use the exact Clopper-Pearson bound when one discordant
         side is empty and a Student-t/boundary-guarded Tango (1998) score
         interval otherwise; continuous bounded panels (diffs in [-1, 1]) use
-        Maurer-Pontil (2009) empirical Bernstein for non-asymptotic coverage."""
+        Waudby-Smith & Ramdas (2024) diversified betting (falling back to
+        Maurer-Pontil empirical Bernstein only without per-item scores)."""
         if self.n == 0:
             return (-1.0, 1.0)
         if self.binary:

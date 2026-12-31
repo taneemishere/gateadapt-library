@@ -184,6 +184,25 @@ def test_episode_cache_does_not_mix_score_and_meta_on_conflicting_slot(tmp_path:
     assert reloaded.get_meta(k, 1) == {"cost_usd": 0.02}
 
 
+def test_episode_cache_loads_from_read_only_directory(tmp_path: Path):
+    """Loading an existing EpisodeCache from a read-only directory must succeed
+    without failing on sidecar .lock creation."""
+    ro_dir = tmp_path / "readonly"
+    ro_dir.mkdir()
+    cache_path = ro_dir / "episodes.json"
+    c = EpisodeCache(cache_path)
+    k = c.key("agent", "t0", {"v": 1})
+    c.append(k, 0.75)
+    c.save()
+    (ro_dir / "episodes.json.lock").unlink(missing_ok=True)
+    ro_dir.chmod(0o555)
+    try:
+        loaded = EpisodeCache(cache_path)
+        assert loaded._data[k] == [0.75]
+    finally:
+        ro_dir.chmod(0o755)
+
+
 def test_paired_power_rho_and_pilot_files(tmp_path: Path, capsys):
     """tasks_needed and `gateadapt power` support paired --rho and empirical pilot files."""
     n_ind = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="z", rho=0.0)

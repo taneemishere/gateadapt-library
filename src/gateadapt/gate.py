@@ -9,7 +9,8 @@
 
 Pipeline (G0 + G1):
   G0  schema + scope validity + held-out ID leakage
-  G1  paired base-vs-mutated runs on the DECLARED region only; z-test on the
+  G1  paired base-vs-mutated runs on the DECLARED region only; exact McNemar
+      (binary) or sign-flip permutation test (continuous/multi-trial) on the
       paired diff; COMMIT/REJECT on significance; a pre-COMMIT transfer
       probe on the fresh probe deck; a heterogeneity/scope-correction scan
       that can narrow a commit to the subregion that actually carries the

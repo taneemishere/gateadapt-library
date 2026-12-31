@@ -8,7 +8,7 @@ rewriting the agent into a Python ``run(task, config) -> float`` function:
    JSONL/CSV, Inspect AI (``.eval`` zip or ``.json``), promptfoo (JSON/JSONL),
    Harbor (job directory or ``result.json``), or CTRF (``ctrf.json``) — and
    feed them through the exact same ``Gate`` pipeline (paired exact McNemar
-   / z-test, level-matched CI, scope filtering, heterogeneity narrowing,
+   / sign-flip permutation test, level-matched CI, scope filtering, heterogeneity narrowing,
    transfer probe, reserve synthesis, family alpha budgets, ledger).
 
 2. **External command runner** (``command_run`` / ``--cmd``):
@@ -1423,7 +1423,7 @@ def compare_runs(
 
     Accepts file/directory paths (in any supported adapter format) or in-memory
     ``{task_id: score}`` dicts. Uses ``Gate`` directly, so exact McNemar /
-    paired z-test, level-matched CIs, scope filtering, heterogeneity narrowing,
+    sign-flip permutation, level-matched CIs, scope filtering, heterogeneity narrowing,
     transfer probes, G2 reserve synthesis, and family alpha pools behave
     identically to live ``Gate.admit``.
     """

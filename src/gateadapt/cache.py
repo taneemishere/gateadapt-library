@@ -60,9 +60,14 @@ class EpisodeCache:
         self.generated: dict[str, list[dict[str, Any]]] = {}
         self.meta: dict[str, list[dict[str, Any]]] = {}
         if self.path and self.path.exists():
-            with ledger_lock(self.path):
-                if self.path.exists():
-                    self._data, self.generated, self.meta = _read_cache_blob(self.path)
+            try:
+                with ledger_lock(self.path):
+                    if self.path.exists():
+                        self._data, self.generated, self.meta = _read_cache_blob(self.path)
+            except PermissionError:
+                # Read-only cache directory: cannot create a sidecar .lock file,
+                # so load the existing cache snapshot directly without locking.
+                self._data, self.generated, self.meta = _read_cache_blob(self.path)
 
     def key(self, run_name: str, task_fp: str, config: dict) -> str:
         return f"{run_name}|{task_fp}|{_fp(config)}"
