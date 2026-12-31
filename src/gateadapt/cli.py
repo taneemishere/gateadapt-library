@@ -552,10 +552,10 @@ def cmd_power(args) -> int:
             raise InputError(
                 f"pilot power estimation needs at least 2 shared tasks, found {len(shared)}"
             )
+        from statistics import stdev
+
         diffs = [c_map[tid].score - b_map[tid].score for tid in shared]
-        mean_d = sum(diffs) / len(diffs)
-        var_d = sum((d - mean_d) ** 2 for d in diffs) / (len(diffs) - 1)
-        diff_sd = math.sqrt(var_d)
+        diff_sd = stdev(diffs)
         if diff_sd <= 0.0:
             raise InputError(
                 "pilot paired diffs have zero variance; supply a larger pilot or use --rho"

@@ -33,9 +33,31 @@ def test_single_trial_continuous_uses_sign_flip_exact_and_mc():
     tasks_big = [Task(id=f"t{i}", tags={}, data={}) for i in range(30)]
     res_big = eval_pair(tasks_big, lambda _: (0.3, 0.7))
     assert res_big.decides_by_sign_flip
-    assert res_big.p == pytest.approx(2.0 / 10001.0)
+    assert res_big.p == pytest.approx(1.0 / 10001.0)
     lo_b, hi_b = res_big.ci(level=0.95)
     assert lo_b > 0 and lo_b <= res_big.diff <= hi_b
+
+
+def test_sign_flip_p_and_ci_invariant_to_task_order_above_20():
+    """Reordering identical continuous pairs with m > 20 must produce the exact
+    same p-value and CI (Devin Review regression)."""
+    from gateadapt.stats import sign_flip_ci, sign_flip_p
+
+    d1 = [x / 8.0 for x in [-2, 2, 1, 1, 2, 2, -2, 2, 2, 2, 2, 1, -1, 1, 2, -3, -2, 1, 2, 3, 2]]
+    d2 = [x / 8.0 for x in [2, 2, 2, 2, 3, 2, 1, 1, 2, 2, 2, -2, -1, 1, 2, -3, 1, -2, -2, 2, 1]]
+    assert sorted(d1) == sorted(d2)
+    assert sign_flip_p(d1) == sign_flip_p(d2)
+    assert sign_flip_ci(d1, level=0.95) == sign_flip_ci(d2, level=0.95)
+
+
+def test_sign_flip_ci_exact_endpoints_for_15_to_20_pairs():
+    """For 15-20 pairs, sign_flip_ci uses exact tail inversion so unrejected
+    nonzero hypothesized effects remain inside the CI (Devin Review regression)."""
+    from gateadapt.stats import sign_flip_ci
+
+    diffs = [-0.5] * 8 + [0.5] * 8
+    lo, hi = sign_flip_ci(diffs, level=0.95)
+    assert lo < -0.25001 and hi > 0.25001
 
 
 def test_continuous_sign_flip_calibration_under_exchangeability():
@@ -103,6 +125,28 @@ def test_episode_cache_concurrent_lock_and_merge(tmp_path: Path):
     assert "batch_1" in reloaded.generated and "batch_2" in reloaded.generated
 
 
+def test_episode_cache_does_not_mix_score_and_meta_on_conflicting_slot(tmp_path: Path):
+    """When job 1 saves score 0.9 with no telemetry and job 2 saves score 0.2
+    with cost $0.01 for the same slot, slot 0 must retain (0.9, {}) and only
+    newly appended slots take job 2's telemetry (Devin Review regression)."""
+    cache_path = tmp_path / "episodes.json"
+    c1 = EpisodeCache(cache_path)
+    c2 = EpisodeCache(cache_path)
+    k = c1.key("agent", "t0", {"v": 1})
+
+    c1.append(k, 0.9)  # no metadata
+    c1.save()
+
+    c2.append(k, 0.2, meta={"cost_usd": 0.01})
+    c2.append(k, 0.5, meta={"cost_usd": 0.02})
+    c2.save()
+
+    reloaded = EpisodeCache(cache_path)
+    assert reloaded._data[k] == [0.9, 0.5]
+    assert reloaded.get_meta(k, 0) == {}
+    assert reloaded.get_meta(k, 1) == {"cost_usd": 0.02}
+
+
 def test_paired_power_rho_and_pilot_files(tmp_path: Path, capsys):
     """tasks_needed and `gateadapt power` support paired --rho and empirical pilot files."""
     n_ind = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="z", rho=0.0)
@@ -113,6 +157,11 @@ def test_paired_power_rho_and_pilot_files(tmp_path: Path, capsys):
     s_ind = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="sign", rho=0.0)
     s_pos = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="sign", rho=0.6)
     assert s_pos < s_ind
+
+    # Fréchet-Hoeffding feasibility clamping: base=0.7, effect=0.2 -> p_m=0.9,
+    # minimum feasible p_disc = 0.2, min variance = 0.2 - 0.04 = 0.16 -> 32 tasks (not 5!)
+    assert tasks_needed(effect=0.2, base=0.7, alpha=0.05, power=0.8, stat="z", rho=1.0) == 32
+    assert tasks_needed(effect=0.2, base=0.7, alpha=0.05, power=0.8, stat="z", rho=-1.0) >= 32
 
     # CLI --rho works and rejects out-of-range rho
     assert main(["power", "--effect", "0.10", "--base", "0.5", "--rho", "0.6"]) == 0
@@ -146,6 +195,13 @@ def test_paired_power_rho_and_pilot_files(tmp_path: Path, capsys):
     assert main(["power", "--effect", "0.10", "--baseline", str(base_f)]) == 2
     capsys.readouterr()
 
-    # Zero-variance pilot exits 2
+    # Zero-variance pilot (identical zero diffs AND identical nonzero float diffs) exits 2
     assert main(["power", "--effect", "0.10", "--baseline", str(base_f), "--candidate", str(base_f)]) == 2
+    capsys.readouterr()
+
+    const_b = tmp_path / "const_b.jsonl"
+    const_c = tmp_path / "const_c.jsonl"
+    const_b.write_text("\n".join(json.dumps({"id": f"t{i}", "score": 0.0}) for i in range(10)) + "\n", encoding="utf-8")
+    const_c.write_text("\n".join(json.dumps({"id": f"t{i}", "score": 0.1}) for i in range(10)) + "\n", encoding="utf-8")
+    assert main(["power", "--effect", "0.10", "--baseline", str(const_b), "--candidate", str(const_c)]) == 2
     capsys.readouterr()

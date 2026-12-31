@@ -95,17 +95,25 @@ class EpisodeCache:
             if self.path.exists():
                 disk_data, disk_gen, disk_meta = _read_cache_blob(self.path)
                 for k, draws in self._data.items():
+                    local_meta = self.meta.get(k)
                     existing = disk_data.get(k)
                     if existing is None:
                         disk_data[k] = list(draws)
+                        if local_meta is not None:
+                            disk_meta[k] = [dict(m) for m in local_meta]
                     elif len(draws) > len(existing):
-                        disk_data[k] = existing + list(draws[len(existing):])
-                for k, mlist in self.meta.items():
-                    existing_m = disk_meta.get(k)
-                    if existing_m is None:
-                        disk_meta[k] = [dict(m) for m in mlist]
-                    elif len(mlist) > len(existing_m):
-                        disk_meta[k] = existing_m + [dict(m) for m in mlist[len(existing_m):]]
+                        # Keep existing on-disk scores and their paired metadata
+                        # untouched for overlapping slots; only append (score, meta)
+                        # together for newly added tail slots.
+                        base_len = len(existing)
+                        disk_data[k] = existing + list(draws[base_len:])
+                        if local_meta is not None and len(local_meta) > base_len:
+                            existing_m = list(disk_meta.get(k, []))
+                            while len(existing_m) < base_len:
+                                existing_m.append({})
+                            disk_meta[k] = existing_m + [
+                                dict(m) for m in local_meta[base_len:]
+                            ]
                 for k, batch in self.generated.items():
                     if k not in disk_gen:
                         disk_gen[k] = batch

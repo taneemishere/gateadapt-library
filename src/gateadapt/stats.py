@@ -226,8 +226,14 @@ def _signed_sums(vals: Sequence[float]) -> list[float]:
     return sums
 
 
-def _sign_flip_seed(n: int) -> int:
-    return int.from_bytes(hashlib.sha256(f"gateadapt-sign-flip-{n}".encode()).digest()[:8], "big")
+def _sign_flip_seed(mags: Sequence[float]) -> int:
+    # Seed deterministically from the sorted ancillary magnitude multiset so the
+    # resampling distribution is 100% invariant to task order and overall sign.
+    key = ",".join(f"{x:.12g}" for x in mags)
+    return int.from_bytes(
+        hashlib.sha256(f"gateadapt-sign-flip-{len(mags)}-{key}".encode()).digest()[:8],
+        "big",
+    )
 
 
 def _sign_flip_one_sided_p(
@@ -237,7 +243,7 @@ def _sign_flip_one_sided_p(
 ) -> float:
     """One-sided upper tail P(sum(s_i * d_i) >= sum(d_i)) under uniform random
     sign flips s_i in {-1, +1}. Exact via meet-in-the-middle for <= 20 non-zero
-    diffs; deterministic Phipson-Smyth Monte Carlo for larger panels."""
+    diffs; order-invariant Phipson-Smyth Monte Carlo for larger panels."""
     nz = [float(d) for d in diffs if abs(d) > 1e-12]
     m = len(nz)
     if m == 0:
@@ -251,19 +257,22 @@ def _sign_flip_one_sided_p(
         ge = sum(n_r - bisect.bisect_left(right, obs - 1e-12 - s_l) for s_l in left)
         return ge / (1 << m)
     if mc_signs is None:
-        rng = random.Random(_sign_flip_seed(m))
+        mags = sorted(abs(d) for d in nz)
+        total_mag = sum(mags)
+        rng = random.Random(_sign_flip_seed(mags))
         ge = 0
-        # sum(s_i * d_i) >= sum(d_i) <=> sum_{s_i = -1} d_i <= 0
+        # sum(s_i * mag_i) = total_mag - 2 * sum_{s_i = -1} mag_i >= obs
+        thresh = 0.5 * (total_mag - obs) + 1e-12
         for _ in range(_SIGN_FLIP_MC_SAMPLES):
             bits = rng.getrandbits(m)
             s_neg = 0.0
-            for i, d in enumerate(nz):
+            for i, d in enumerate(mags):
                 if not ((bits >> i) & 1):
                     s_neg += d
-            if s_neg <= 1e-12:
+            if s_neg <= thresh:
                 ge += 1
         return (ge + 1) / (_SIGN_FLIP_MC_SAMPLES + 1)
-    # When mc_signs is provided (CI bisection), rows correspond to all len(diffs) items
+    # When mc_signs is provided, rows correspond to all len(diffs) items
     obs_all = sum(diffs)
     ge = 0
     for signs in mc_signs:
@@ -274,46 +283,68 @@ def _sign_flip_one_sided_p(
 
 
 def sign_flip_p(diffs: Sequence[float]) -> float:
-    """Exact two-sided sign-flip permutation p-value on per-task mean diffs.
-    The task is the paired unit, so k trials per task never inflate n."""
+    """Two-sided sign-flip permutation p-value on per-task diffs (exact under
+    the null that both arms are exchangeable per task). Exact via meet-in-the-
+    middle for <= 20 non-zero diffs; order-invariant two-sided Phipson-Smyth
+    (b + 1) / (B + 1) Monte Carlo on canonicalized magnitudes above 20."""
     nz = [float(d) for d in diffs if abs(d) > 1e-12]
     if not nz:
         return 1.0
     obs = sum(nz)
     if abs(obs) <= 1e-12:
         return 1.0
-    tail = _sign_flip_one_sided_p(nz if obs > 0 else [-d for d in nz])
-    return min(1.0, 2.0 * tail)
+    m = len(nz)
+    if m <= _SIGN_FLIP_EXACT_MAX:
+        tail = _sign_flip_one_sided_p(nz if obs > 0 else [-d for d in nz])
+        return min(1.0, 2.0 * tail)
+    mags = sorted(abs(d) for d in nz)
+    total_mag = sum(mags)
+    obs_abs = abs(obs)
+    rng = random.Random(_sign_flip_seed(mags))
+    ge = 0
+    for _ in range(_SIGN_FLIP_MC_SAMPLES):
+        bits = rng.getrandbits(m)
+        s_neg = 0.0
+        for i, d in enumerate(mags):
+            if not ((bits >> i) & 1):
+                s_neg += d
+        if abs(total_mag - 2.0 * s_neg) >= obs_abs - 1e-12:
+            ge += 1
+    return (ge + 1) / (_SIGN_FLIP_MC_SAMPLES + 1)
 
 
 def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, float]:
     """Two-sided confidence interval inverting `sign_flip_p` at `level`:
     `lo > 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) > 0`,
-    `hi < 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) < 0`."""
+    `hi < 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) < 0`.
+
+    Uses exact tail inversion for `n <= 20` and order-invariant algebraic
+    subset-mean Monte Carlo inversion (`B = _SIGN_FLIP_MC_SAMPLES`) above 20."""
     n = len(diffs)
     if n == 0:
         return (-1.0, 1.0)
-    mean_d = sum(diffs) / n
+    sorted_diffs = sorted(float(d) for d in diffs)
+    mean_d = sum(sorted_diffs) / n
     alpha_half = (1.0 - level) / 2.0
-    if n <= 14:
+    if n <= _SIGN_FLIP_EXACT_MAX:
         def _p_lower(theta: float) -> float:
             if abs(theta) <= 1e-15:
-                nz = [float(d) for d in diffs if abs(d) > 1e-12]
+                nz = [d for d in sorted_diffs if abs(d) > 1e-12]
                 return _sign_flip_one_sided_p(nz) if nz else 1.0
-            return _sign_flip_one_sided_p([d - theta for d in diffs])
+            return _sign_flip_one_sided_p([d - theta for d in sorted_diffs])
 
         def _p_upper(theta: float) -> float:
             if abs(theta) <= 1e-15:
-                nz = [-float(d) for d in diffs if abs(d) > 1e-12]
+                nz = [-d for d in sorted_diffs if abs(d) > 1e-12]
                 return _sign_flip_one_sided_p(nz) if nz else 1.0
-            return _sign_flip_one_sided_p([theta - d for d in diffs])
+            return _sign_flip_one_sided_p([theta - d for d in sorted_diffs])
 
         # Lower bound: largest theta in [-1, mean_d] with _p_lower(theta) < alpha_half
         if _p_lower(-1.0) >= alpha_half:
             lo = -1.0
         else:
             a, b = -1.0, mean_d
-            for _ in range(28):
+            for _ in range(22):
                 mid = 0.5 * (a + b)
                 if _p_lower(mid) < alpha_half:
                     a = mid
@@ -326,7 +357,7 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
             hi = 1.0
         else:
             a, b = mean_d, 1.0
-            for _ in range(28):
+            for _ in range(22):
                 mid = 0.5 * (a + b)
                 if _p_upper(mid) < alpha_half:
                     b = mid
@@ -334,19 +365,19 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
                     a = mid
             hi = b
     else:
-        # Exact algebraic inversion of the Monte Carlo sign-flip test:
+        # Order-invariant algebraic inversion of the Monte Carlo sign-flip test:
         # sum(s_i * (d_i - theta)) >= sum(d_i - theta)  <=>  k * theta >= sum_{s_i = -1} d_i
-        # where k = #{i : s_i = -1}. So the Phipson-Smyth (ge + 1)/(B + 1) < alpha_half
-        # thresholds are order statistics of the flipped-subset means.
-        rng = random.Random(_sign_flip_seed(n))
-        n_mc = 2000
+        # where k = #{i : s_i = -1}. Matches _SIGN_FLIP_MC_SAMPLES = 10_000.
+        mags = sorted(abs(d) for d in sorted_diffs if abs(d) > 1e-12)
+        rng = random.Random(_sign_flip_seed(mags))
+        n_mc = _SIGN_FLIP_MC_SAMPLES
         sub_means: list[float] = []
         n_zero = 0
         for _ in range(n_mc):
             bits = rng.getrandbits(n)
             s_neg = 0.0
             k_neg = 0
-            for i, d in enumerate(diffs):
+            for i, d in enumerate(sorted_diffs):
                 if not ((bits >> i) & 1):
                     s_neg += d
                     k_neg += 1
@@ -1237,18 +1268,18 @@ def tasks_needed(
         return math.ceil(raw_emp) if math.isfinite(raw_emp) else 0
     p_b = min(max(base, 0.0), 1.0)
     p_m = min(max(p_b + effect, 0.0), 1.0)
+    delta = abs(p_m - p_b)
     cov = rho * math.sqrt(p_b * (1 - p_b) * p_m * (1 - p_m))
+    fh_hi = min(1.0, p_b + p_m, 2.0 - p_b - p_m)
+    p_disc = min(fh_hi, max(delta, p_b * (1 - p_m) + p_m * (1 - p_b) - 2.0 * cov))
     if stat == "sign":
-        delta = abs(p_m - p_b)
-        fh_hi = min(1.0, p_b + p_m, 2.0 - p_b - p_m)
-        p_disc = min(fh_hi, max(delta, p_b * (1 - p_m) + p_m * (1 - p_b) - 2.0 * cov))
         num = (za + zb) ** 2 * p_disc
         den = delta * delta
         if den <= 0.0 or not math.isfinite(den):
             return 0
         raw_sign = num / den
         return math.ceil(raw_sign) if math.isfinite(raw_sign) else 0
-    var = max(0.0, p_b * (1 - p_b) + p_m * (1 - p_m) - 2.0 * cov)
+    var = max(0.0, p_disc - delta * delta)
     if var <= 0.0:
         return 0
     raw = ((za + zb) ** 2 * var) / denom
