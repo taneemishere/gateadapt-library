@@ -54,6 +54,20 @@ def _summary_line(d: Decision) -> str:
     probe_breaches = (det.get("probe") or {}).get("breaches")
     if probe_breaches:
         return "probe guardrail breach: " + "; ".join(b["message"] for b in probe_breaches)
+    if det.get("mode") == "multi_metric" and "metrics" in det:
+        pol = det.get("metric_policy", "iut")
+        n_m = len(det["metrics"])
+        wins = det.get("winning_metrics") or []
+        blocks = det.get("blocking_metrics") or []
+        rejs = det.get("rejected_metrics") or []
+        parts = [f"multi-metric ({pol}, {n_m} metrics)", f"composite p={det['p']:.4f}"]
+        if rejs:
+            parts.append("harm: " + ", ".join(rejs))
+        elif blocks:
+            parts.append("blocked by: " + ", ".join(blocks))
+        elif wins:
+            parts.append("passed: " + ", ".join(wins))
+        return ", ".join(parts)
     if "region_n" in det:
         parts = [f"diff {det['diff']:+.3f}", f"p={det['p']:.4f}"]
         if "ci" in det:
@@ -124,7 +138,22 @@ def format_markdown(
         if det.get("provisional"):
             label = f"{label} (PROVISIONAL)"
         verdict = f"**{label}**"
-        if "region_n" in det:
+        if det.get("mode") == "multi_metric" and "metrics" in det:
+            dev_n = det.get("dev_n", det.get("region_n", 0))
+            region = f"{det['region_n']}/{dev_n}"
+            pol = det.get("metric_policy", "iut")
+            n_pass = sum(1 for m in det["metrics"] if m.get("passed"))
+            diff_s = f"`{pol}` ({n_pass}/{len(det['metrics'])} pass)"
+            ci_s = "-"
+            p_s = f"`{det['p']:.4f}`"
+            wl_s = "-"
+            if "caught_by" in det:
+                probe_s = f"failed (`{det['caught_by']}`)"
+            elif "transfer_probe" in det:
+                probe_s = str(det["transfer_probe"])
+            else:
+                probe_s = "-"
+        elif "region_n" in det:
             region = (
                 f"fresh pool ({det['region_n']})"
                 if det.get("decided_by") == "synthesis_pool"
@@ -177,6 +206,52 @@ def format_markdown(
             "> **Provisional PR verdict** — evaluated read-only against `ledger.jsonl`. "
             "Final alpha budget check runs on merge to `main`."
         )
+
+    for d in items:
+        det = d.detail
+        if det.get("mode") == "multi_metric" and det.get("metrics"):
+            pol = det.get("metric_policy", "iut")
+            lines.append("")
+            lines.append(f"#### Metrics for `{d.artifact_id}` (`{pol}`, α={det.get('alpha', 0.05):g})")
+            lines.append("")
+            lines.append("| Metric | Mode | Paired Diff | CI | p-value | Threshold | Status |")
+            lines.append("|---|---|---|---|---|---|---|")
+            for m in det["metrics"]:
+                mode_s = (
+                    f"NI `-{m['margin']:g}`"
+                    if m["mode"] == "non_inferior"
+                    else "superiority"
+                )
+                lo, hi = m["ci"]
+                lvl = m.get("ci_level", 0.95) * 100
+                ci_cell = f"{lvl:g}% `[{lo:+.3f}, {hi:+.3f}]`"
+                p_cell = (
+                    f"`{m['p']:.4f}` (Holm `{m['p_adjusted']:.4f}`)"
+                    if "p_adjusted" in m
+                    else f"`{m['p']:.4f}`"
+                )
+                th_cell = f"`{m['alpha_threshold']:.4f}`"
+                st_cell = (
+                    "**REJECT**"
+                    if m.get("rejected")
+                    else ("**PASS**" if m.get("passed") else "BLOCK")
+                )
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        _escape_md_cell(c)
+                        for c in (
+                            f"`{m['name']}`",
+                            mode_s,
+                            f"`{m['diff']:+.3f}`",
+                            ci_cell,
+                            p_cell,
+                            th_cell,
+                            st_cell,
+                        )
+                    )
+                    + " |"
+                )
 
     # Per-artifact actionable details (narrowing, hints, flipped tasks, lifecycle)
     details: list[str] = []

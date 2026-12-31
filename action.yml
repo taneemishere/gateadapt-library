@@ -30,6 +30,14 @@ inputs:
     description: "Scorer / metric name when a log carries more than one"
     required: false
     default: ""
+  metrics:
+    description: "Multi-metric specs (comma or newline separated, e.g. 'accuracy:superiority, faithfulness:non-inferior:0.03')"
+    required: false
+    default: ""
+  metric-policy:
+    description: "Multi-metric policy: 'iut' (conjunctive, full alpha per metric) or 'holm' (Holm-Bonferroni across superiority metrics)"
+    required: false
+    default: ""
   scope:
     description: "Scope DSL expression (compare mode, default: all)"
     required: false
@@ -253,6 +261,8 @@ runs:
         GA_CANDIDATE: ${{ inputs.candidate }}
         GA_FORMAT: ${{ inputs.format }}
         GA_SCORER: ${{ inputs.scorer }}
+        GA_METRICS: ${{ inputs.metrics }}
+        GA_METRIC_POLICY: ${{ inputs.metric-policy }}
         GA_SCOPE: ${{ inputs.scope }}
         GA_PROBE_BASE: ${{ inputs.probe-base }}
         GA_PROBE_CAND: ${{ inputs.probe-cand }}
@@ -332,6 +342,14 @@ runs:
                     argv += [flag, val]
             if env("GA_INTERSECT").lower() == "true":
                 argv.append("--intersect")
+            raw_metrics = os.environ.get("GA_METRICS", "")
+            for line in raw_metrics.replace(",", "\n").splitlines():
+                spec = line.strip()
+                if spec:
+                    argv += ["--metric", spec]
+            mpol = env("GA_METRIC_POLICY")
+            if mpol:
+                argv += ["--metric-policy", mpol]
         elif mode == "admit":
             argv.append(env("GA_MUTATION"))
             for flag, key in (

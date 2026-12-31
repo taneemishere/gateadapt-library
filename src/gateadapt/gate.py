@@ -2020,6 +2020,15 @@ class Gate:
             fallback = stored is None
             if stored is not None:
                 pol_mode = str(stored.get("mode", "superiority"))
+                if pol_mode == "multi_metric":
+                    metric_names = [
+                        str(sp.get("name", "?")) for sp in (stored.get("metrics") or ())
+                    ]
+                    raise InputError(
+                        f"artifact {m.id!r} was committed under a multi-metric policy "
+                        f"({stored.get('metric_policy', 'iut')}: {metric_names}); "
+                        "audit it with audit_multi_metric() supplying all recorded metrics"
+                    )
                 pol_margin = float(stored.get("margin", 0.02))
                 pol_gr = Guardrails.from_dict(stored.get("guardrails"))
             else:
