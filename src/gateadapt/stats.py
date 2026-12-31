@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import itertools
 import math
 import random
 from collections.abc import Callable, Sequence
@@ -282,15 +283,59 @@ def _sign_flip_one_sided_p(
     return (ge + 1) / (len(mc_signs) + 1)
 
 
+_BYTE_POS: tuple[tuple[int, ...], ...] = tuple(
+    tuple((b >> i) & 1 for i in range(8)) for b in range(256)
+)
+_BYTE_NEG: tuple[tuple[int, ...], ...] = tuple(
+    tuple(1 - ((b >> i) & 1) for i in range(8)) for b in range(256)
+)
+_BYTE_POP: tuple[int, ...] = tuple(b.bit_count() for b in range(256))
+_SIGN_FLIP_BC_H = 200
+_SIGN_FLIP_CI_MIN_MC = 2_000
+
+
+def _build_signed_chunks(mags: Sequence[float]) -> list[tuple[float, ...]]:
+    """Precompute exact 8-element signed-sum lookup tables (bit=1 -> +v, bit=0 -> -v)."""
+    chunks: list[tuple[float, ...]] = []
+    n = len(mags)
+    for i in range(0, n, 8):
+        c = mags[i : i + 8]
+        tbl = [0.0] * (1 << len(c))
+        tbl[0] = -math.fsum(c)
+        for k, v in enumerate(c):
+            bit = 1 << k
+            dv = 2.0 * v
+            for m in range(bit):
+                tbl[m | bit] = tbl[m] + dv
+        chunks.append(tuple(tbl))
+    return chunks
+
+
+def _build_subset_chunks(arr: Sequence[float]) -> list[tuple[float, ...]]:
+    """Precompute 8-element subset-sum lookup tables (bit=0 -> +v, matching neg_sel)."""
+    chunks: list[tuple[float, ...]] = []
+    n = len(arr)
+    for i in range(0, n, 8):
+        c = arr[i : i + 8]
+        tbl = [0.0] * (1 << len(c))
+        for k, v in enumerate(c):
+            bit = 1 << k
+            for m in range(bit):
+                tbl[m | bit] = tbl[m] + v
+        chunks.append(tuple(tbl))
+    return chunks
+
+
 def sign_flip_p(diffs: Sequence[float]) -> float:
     """Two-sided sign-flip permutation p-value on per-task diffs (exact under
     the null that both arms are exchangeable per task). Exact via meet-in-the-
-    middle for <= 20 non-zero diffs; order-invariant two-sided Phipson-Smyth
-    (b + 1) / (B + 1) Monte Carlo on canonicalized magnitudes above 20."""
+    middle for <= 20 non-zero diffs; order-invariant Besag-Clifford (1991)
+    sequential Monte Carlo (h=200, max B=10,000) on canonicalized magnitudes
+    above 20, with exact Shewchuk math.fsum tie-breaking."""
     nz = [float(d) for d in diffs if abs(d) > 1e-12]
     if not nz:
         return 1.0
-    obs = sum(nz)
+    obs = math.fsum(nz)
     if abs(obs) <= 1e-12:
         return 1.0
     m = len(nz)
@@ -298,15 +343,50 @@ def sign_flip_p(diffs: Sequence[float]) -> float:
         tail = _sign_flip_one_sided_p(nz if obs > 0 else [-d for d in nz])
         return min(1.0, 2.0 * tail)
     mags = sorted(abs(d) for d in nz)
-    obs_abs = abs(math.fsum(nz))
-    tol = math.ulp(obs_abs)
+    neg_mags = [-d for d in mags]
+    obs_abs = abs(obs)
+    total_mag = math.fsum(mags)
+    tie_tol = math.ulp(obs_abs)
+    n_bytes = (m + 7) // 8
+    n_full = m // 8
+    rem = m % 8
+    chunks = _build_signed_chunks(mags)
+    full_chunks = chunks[:n_full]
+    rem_chunk = chunks[n_full] if rem else None
+    rem_mask = (1 << rem) - 1
+    fast_tol = max(1e-11 * total_mag, 16.0 * n_bytes * math.ulp(total_mag))
+
     rng = random.Random(_sign_flip_seed(mags))
+    randbytes = rng.randbytes
+    fsum = math.fsum
+    compress = itertools.compress
+    chain = itertools.chain
+    from_iterable = chain.from_iterable
+    pos_get = _BYTE_POS.__getitem__
+    neg_get = _BYTE_NEG.__getitem__
+
     ge = 0
-    for _ in range(_SIGN_FLIP_MC_SAMPLES):
-        bits = rng.getrandbits(m)
-        s = math.fsum(d if ((bits >> i) & 1) else -d for i, d in enumerate(mags))
-        if abs(s) >= obs_abs - tol:
+    for step in range(1, _SIGN_FLIP_MC_SAMPLES + 1):
+        rb = randbytes(n_bytes)
+        s = sum(tbl[b] for tbl, b in zip(full_chunks, rb, strict=False))
+        if rem_chunk is not None:
+            s += rem_chunk[rb[n_full] & rem_mask]
+        sa = abs(s)
+        if sa > obs_abs + fast_tol:
             ge += 1
+        elif sa >= obs_abs - fast_tol:
+            exact_s = abs(
+                fsum(
+                    chain(
+                        compress(mags, from_iterable(map(pos_get, rb))),
+                        compress(neg_mags, from_iterable(map(neg_get, rb))),
+                    )
+                )
+            )
+            if exact_s >= obs_abs - tie_tol:
+                ge += 1
+        if ge >= _SIGN_FLIP_BC_H:
+            return _SIGN_FLIP_BC_H / step
     return (ge + 1) / (_SIGN_FLIP_MC_SAMPLES + 1)
 
 
@@ -315,14 +395,17 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
     `lo > 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) > 0`,
     `hi < 0` iff `sign_flip_p(diffs) < 1 - level` and `mean(diffs) < 0`.
 
-    Uses exact tail inversion for `n <= 20` and order-invariant algebraic
-    subset-mean Monte Carlo inversion (`B = _SIGN_FLIP_MC_SAMPLES`) above 20."""
+    Uses exact tail inversion for `n <= 20` and order-invariant, arm-mirroring
+    8-bit-chunked algebraic subset-mean Monte Carlo inversion above 20
+    (scaling draws from 2,000 at standard levels up to 10,000 for strict
+    SAFFRON look alphas)."""
     n = len(diffs)
     if n == 0:
         return (-1.0, 1.0)
     sorted_diffs = sorted(float(d) for d in diffs)
-    mean_d = sum(sorted_diffs) / n
-    alpha_half = (1.0 - level) / 2.0
+    mean_d = math.fsum(sorted_diffs) / n
+    alpha = 1.0 - level
+    alpha_half = alpha / 2.0
     if n <= _SIGN_FLIP_EXACT_MAX:
         def _p_lower(theta: float) -> float:
             if abs(theta) <= 1e-15:
@@ -367,27 +450,41 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
         # and reversed(sorted_diffs), then take their union envelope so mirroring
         # never narrows coverage below nominal.
         mags = sorted(abs(d) for d in sorted_diffs if abs(d) > 1e-12)
-        rng = random.Random(_sign_flip_seed(mags))
-        n_mc = _SIGN_FLIP_MC_SAMPLES
-        sub_fwd: list[float] = []
-        sub_rev: list[float] = []
-        nz_fwd = nz_rev = 0
+        seed = _sign_flip_seed(mags)
+        n_mc = min(
+            _SIGN_FLIP_MC_SAMPLES,
+            max(_SIGN_FLIP_CI_MIN_MC, math.ceil(100.0 / max(alpha, 1e-12))),
+        )
+        n_bytes = (n + 7) // 8
+        n_full = n // 8
+        rem = n % 8
+        rem_mask = (1 << rem) - 1
+        pop_get = _BYTE_POP.__getitem__
         rev_diffs = list(reversed(sorted_diffs))
-        for _ in range(n_mc):
-            bits = rng.getrandbits(n)
-            neg_fwd = [d for i, d in enumerate(sorted_diffs) if not ((bits >> i) & 1)]
-            if not neg_fwd:
-                nz_fwd += 1
-            else:
-                sub_fwd.append(math.fsum(neg_fwd) / len(neg_fwd))
-            neg_rev = [d for i, d in enumerate(rev_diffs) if not ((bits >> i) & 1)]
-            if not neg_rev:
-                nz_rev += 1
-            else:
-                sub_rev.append(math.fsum(neg_rev) / len(neg_rev))
         max_ge = math.ceil(alpha_half * (n_mc + 1) - 1e-12) - 2
 
-        def _bounds(subs: list[float], n_zero_cnt: int) -> tuple[float, float]:
+        def _dir_bounds(arr: Sequence[float]) -> tuple[float, float]:
+            chunks = _build_subset_chunks(arr)
+            full_chunks = chunks[:n_full]
+            rem_chunk = chunks[n_full] if rem else None
+            rng = random.Random(seed)
+            randbytes = rng.randbytes
+            subs: list[float] = []
+            append = subs.append
+            n_zero_cnt = 0
+            for _ in range(n_mc):
+                rb = randbytes(n_bytes)
+                if rem:
+                    k = sum(map(pop_get, rb[:-1])) + _BYTE_POP[rb[-1] & rem_mask]
+                else:
+                    k = sum(map(pop_get, rb))
+                if k == 0:
+                    n_zero_cnt += 1
+                else:
+                    s = sum(tbl[b] for tbl, b in zip(full_chunks, rb, strict=False))
+                    if rem_chunk is not None:
+                        s += rem_chunk[rb[n_full] & rem_mask]
+                    append(s / k)
             subs.sort()
             allow = max_ge - n_zero_cnt
             if allow < 0:
@@ -396,8 +493,8 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
                 return mean_d, mean_d
             return subs[allow], subs[len(subs) - 1 - allow]
 
-        lo_f, hi_f = _bounds(sub_fwd, nz_fwd)
-        lo_r, hi_r = _bounds(sub_rev, nz_rev)
+        lo_f, hi_f = _dir_bounds(sorted_diffs)
+        lo_r, hi_r = _dir_bounds(rev_diffs)
         lo, hi = min(lo_f, lo_r), max(hi_f, hi_r)
 
     # Pin sign agreement at 0 so Monte Carlo variance never disagrees with sign_flip_p

@@ -42,6 +42,12 @@ from .models import (
     Task,
     Verdict,
 )
+from .multimetric import (
+    MetricSpec,
+    audit_multi_metric,
+    evaluate_multi_metric,
+    parse_metric_spec,
+)
 from .multiplicity import ADDIS, SAFFRON, AlphaPool, OnlineFDRPool
 from .report import format_json, format_junit, format_markdown
 from .scope import evaluate, infer_spec, parse, validate
@@ -86,6 +92,10 @@ __all__ = [
     "OnlineFDRPool",
     "SAFFRON",
     "ADDIS",
+    "MetricSpec",
+    "parse_metric_spec",
+    "evaluate_multi_metric",
+    "audit_multi_metric",
     "load_tasks",
     "dump_tasks",
     "g0_check",

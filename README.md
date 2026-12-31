@@ -66,6 +66,14 @@ gateadapt compare base.jsonl cand.jsonl \
     --zero-tolerance pii_leak
 ```
 
+**Multi-metric gating** (conjunctive IUT runs every metric at full `α` with no Bonferroni; pass `--metric-policy holm` for simultaneous-win / hybrid superiority + NI, where Holm divides only by the superiority count `S`)
+
+```bash
+gateadapt compare base.eval cand.eval \
+    --metric accuracy:superiority \
+    --metric faithfulness:non-inferior:0.03
+```
+
 ### Run in GitHub Actions
 
 The bundled composite Action compares existing artifacts produced by your eval step (or a pinned baseline downloaded from CI artifacts), posts and updates one sticky PR comment, writes `$GITHUB_STEP_SUMMARY`, and can emit JUnit XML (`junit-path` is an output path; add `actions/upload-artifact` if you want to keep it).
@@ -98,7 +106,7 @@ jobs:
           # test-failure exit 1 while preserving crashes.
           (cd base-ref && { pytest tests --ctrf ../base.json || [ $? -eq 1 ]; })
           pytest tests --ctrf cand.json || [ $? -eq 1 ]
-      - uses: taneemishere/gateadapt-library@v0.10.0
+      - uses: taneemishere/gateadapt-library@v0.11.0
         with:
           mode: compare
           format: ctrf

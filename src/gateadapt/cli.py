@@ -161,7 +161,7 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         name=name,
         workers=getattr(args, "workers", 1),
         mode=getattr(args, "mode", "superiority"),
-        margin=getattr(args, "margin", 0.02),
+        margin=0.02 if getattr(args, "margin", None) is None else args.margin,
         guardrails=_build_guardrails(args),
         trials=getattr(args, "trials", 1),
         pass_k=getattr(args, "pass_k", None),
@@ -207,7 +207,37 @@ def _print_verdict(d) -> None:
     det = d.detail
     prov = " (PROVISIONAL — read-only ledger; replayed on merge)" if det.get("provisional") else ""
     print(f"verdict: {d.verdict.value}{prov}")
-    if "region_n" in det:
+    if det.get("mode") == "multi_metric" and "metrics" in det:
+        dev_n = det.get("dev_n", det.get("region_n", 0))
+        print(
+            f"  multi-metric ({det.get('metric_policy', 'iut')}) · "
+            f"region: {det['region_n']}/{dev_n} items · "
+            f"composite p {det['p']:.4f} @ α {det['alpha']:.4f}"
+        )
+        for m in det["metrics"]:
+            status = "REJECT" if m.get("rejected") else ("PASS" if m.get("passed") else "BLOCK")
+            mode_s = (
+                f"NI -{m['margin']:g}" if m["mode"] == "non_inferior" else "superiority"
+            )
+            p_part = (
+                f"p {m['p']:.4f} (Holm {m['p_adjusted']:.4f} < {m['alpha_threshold']:.4f})"
+                if "p_adjusted" in m
+                else f"p {m['p']:.4f} (α {m['alpha_threshold']:.4f})"
+            )
+            lo, hi = m["ci"]
+            print(
+                f"    [{status}] {m['name']} ({mode_s}): "
+                f"diff {m['diff']:+.3f}, {p_part}, CI [{lo:+.3f}, {hi:+.3f}], "
+                f"wins {m['wins']} losses {m['losses']}"
+            )
+            ni_f = m.get("ni_feasibility")
+            if isinstance(ni_f, dict) and not ni_f.get("zero_diff_feasible", True):
+                min_m = ni_f.get("min_margin_at_n")
+                min_n = ni_f.get("min_n_for_margin")
+                n_msg = f" or n >= {min_n}" if min_n is not None else ""
+                m_msg = f"margin > {min_m:.4f}" if isinstance(min_m, int | float) and min_m < 1.0 else "no margin < 1"
+                print(f"      infeasible NI margin -{ni_f['margin']:g} at n={ni_f['n']}: need {m_msg}{n_msg}")
+    elif "region_n" in det:
         # a synthesis verdict rests on the fresh test pool, not the dev deck,
         # so "n/dev_n" would read as a share of dev items it isn't
         where = (
@@ -440,6 +470,8 @@ def cmd_compare(args) -> int:
             pass_k=getattr(args, "pass_k", None),
             intersect=args.intersect,
             multiplicity=getattr(args, "multiplicity", "alpha_pool"),
+            metrics=getattr(args, "metric", None),
+            metric_policy=getattr(args, "metric_policy", None),
         )
         _maybe_write_fragment(args, frag_box or None)
         _emit_single(
@@ -781,7 +813,7 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--margin",
         type=float,
-        default=0.02,
+        default=None,
         help=f"non-inferiority margin in [{MIN_NI_MARGIN:g}, 1) (default 0.02)",
     )
     p.add_argument("--max-cost", type=float, metavar="USD", help="ceiling on candidate mean cost per task")
@@ -945,6 +977,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--format", choices=SUPPORTED_FORMATS, default="auto",
                    help="eval log format (default: auto-detect)")
     p.add_argument("--scorer", help="scorer/metric name when a log has more than one")
+    p.add_argument(
+        "--metric",
+        action="append",
+        metavar="NAME[:MODE[:MARGIN]]",
+        help="multi-metric spec (repeatable), e.g. accuracy:superiority or faithfulness:non-inferior:0.03",
+    )
+    p.add_argument(
+        "--metric-policy",
+        choices=("iut", "holm"),
+        default=None,
+        help="multi-metric decision rule: iut (conjunctive, full alpha per metric) or holm (Holm-Bonferroni across superiority metrics)",
+    )
     p.add_argument("--tasks", help="optional tasks (.jsonl) to supply/override tags for scoping")
     p.add_argument("--scope", default="all", help="scope DSL expression (default: all)")
     p.add_argument("--probe-base", help="fresh probe baseline run (pre-commit transfer check)")

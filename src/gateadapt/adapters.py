@@ -39,11 +39,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .decks import load_tasks
+from .decks import check_disjoint, load_tasks
 from .errors import AgentError, InputError
-from .gate import Gate
+from .gate import Gate, g0_check
 from .guardrails import Guardrails, normalize_telemetry, validate_telemetry_completeness
-from .models import Decision, Mutation, Task
+from .ledger import _append, build_fragment, ledger_lock
+from .models import Decision, Mutation, Task, Verdict
+from .multimetric import (
+    MetricSpec,
+    evaluate_multi_metric,
+    parse_metric_spec,
+    resolve_metric_policy,
+)
+from .scope import infer_spec
+from .stats import PairedResult, eval_pair, eval_pair_trials
 
 SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf")
 
@@ -1200,7 +1209,7 @@ def _load_harbor(path: Path, scorer: str | None) -> dict[str, EvalScore]:
 
 def _load_ctrf(path: Path, scorer: str | None = None) -> dict[str, EvalScore]:
     if scorer is not None:
-        raise InputError(f"{path}: CTRF format does not support --scorer ({scorer!r})")
+        raise InputError(f"{path}: CTRF format does not support --scorer or --metric ({scorer!r})")
     raw = _read_json(path)
     tests = (raw.get("results") or {}).get("tests") if isinstance(raw, Mapping) else None
     if not isinstance(tests, list):
@@ -1404,7 +1413,7 @@ def compare_runs(
     kind: str = "prompt_patch",
     family: str = "",
     mode: str = "superiority",
-    margin: float = 0.02,
+    margin: float | None = None,
     guardrails: Guardrails | None = None,
     alpha: float = 0.05,
     wealth: float | None = None,
@@ -1418,19 +1427,65 @@ def compare_runs(
     pass_k: int | None = None,
     intersect: bool = False,
     multiplicity: str = "alpha_pool",
+    metrics: Sequence[MetricSpec | str] | None = None,
+    metric_policy: str | None = None,
 ) -> Decision:
     """Gate two pre-recorded eval runs through GateAdapt's statistical core.
 
     Accepts file/directory paths (in any supported adapter format) or in-memory
-    ``{task_id: score}`` dicts. Uses ``Gate`` directly, so exact McNemar /
-    sign-flip permutation, level-matched CIs, scope filtering, heterogeneity narrowing,
-    transfer probes, G2 reserve synthesis, and family alpha pools behave
-    identically to live ``Gate.admit``.
+    ``{task_id: score}`` dicts (or ``{metric_name: {task_id: score}}`` dicts
+    when ``metrics`` is provided). Uses ``Gate`` (or ``evaluate_multi_metric``
+    when ``metrics`` is given) directly, so exact McNemar / sign-flip
+    permutation, level-matched CIs, scope filtering, transfer probes, and
+    family alpha pools / SAFFRON online FDR behave consistently.
     """
     if (probe_base is None) != (probe_cand is None):
         raise InputError("--probe-base and --probe-cand must be given together")
     if (reserve_base is None) != (reserve_cand is None):
         raise InputError("--reserve-base and --reserve-cand must be given together")
+
+    if metrics:
+        if scorer is not None:
+            raise InputError("cannot combine --scorer with --metric; specify metric names via --metric")
+        if mode != "superiority":
+            raise InputError(
+                f"cannot combine --mode {mode!r} with --metric; "
+                "specify per-metric mode via --metric NAME[:superiority|:non-inferior:MARGIN]"
+            )
+        if margin is not None:
+            raise InputError(
+                "cannot combine --margin with --metric; "
+                "specify per-metric margins via --metric NAME:non-inferior:MARGIN"
+            )
+        if reserve_base is not None:
+            raise InputError("multi-metric gating does not support G2 reserve synthesis (--reserve-base/--reserve-cand)")
+        return _compare_runs_multi_metric(
+            base,
+            cand,
+            metrics=metrics,
+            metric_policy=metric_policy,
+            fmt=fmt,
+            tasks=tasks,
+            scope=scope,
+            probe_base=probe_base,
+            probe_cand=probe_cand,
+            artifact_id=artifact_id,
+            kind=kind,
+            family=family,
+            guardrails=guardrails,
+            alpha=alpha,
+            wealth=wealth,
+            looks=looks,
+            min_n=min_n,
+            ledger_path=ledger_path,
+            ledger_read_only=ledger_read_only,
+            fragment_out=fragment_out,
+            pass_k=pass_k,
+            intersect=intersect,
+            multiplicity=multiplicity,
+        )
+    if metric_policy is not None:
+        raise InputError("--metric-policy requires at least one --metric")
 
     tag_map: dict[str, dict[str, Any]] = {}
     if tasks is not None:
@@ -1544,7 +1599,7 @@ def compare_runs(
         ledger_path=str(ledger_path) if ledger_path else None,
         ledger_read_only=ledger_read_only,
         mode=mode,
-        margin=margin,
+        margin=0.02 if margin is None else margin,
         guardrails=guardrails,
         task_trials=task_trials_map or None,
         pass_k=pass_k,
@@ -1570,6 +1625,341 @@ def compare_runs(
                 pairing["probe"] = probe_meta
             if res_dropped:
                 pairing["reserve"] = reserve_meta
+            decision.detail["pairing"] = pairing
+    return decision
+
+
+def _ev_meta(ev: EvalScore) -> dict[str, Any]:
+    m: dict[str, Any] = {}
+    if ev.cost_usd is not None:
+        m["cost_usd"] = ev.cost_usd
+    if ev.latency_ms is not None:
+        m["latency_ms"] = ev.latency_ms
+    if ev.violations:
+        m["violations"] = list(ev.violations)
+    return m
+
+
+def _merge_ev_meta(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    out = dict(existing)
+    if "cost_usd" not in out and "cost_usd" in incoming:
+        out["cost_usd"] = incoming["cost_usd"]
+    if "latency_ms" not in out and "latency_ms" in incoming:
+        out["latency_ms"] = incoming["latency_ms"]
+    if "violations" in incoming:
+        merged_v = list(out.get("violations") or ())
+        for v in incoming["violations"]:
+            if v not in merged_v:
+                merged_v.append(v)
+        if merged_v:
+            out["violations"] = merged_v
+    return out
+
+
+def _normalize_multi_metric_input(
+    src: str | Path | Mapping[str, Any],
+    fmt: str,
+    metric_name: str,
+    label: str,
+) -> dict[str, EvalScore]:
+    if isinstance(src, str | Path):
+        return load_eval_run(src, fmt=fmt, scorer=metric_name)
+    if isinstance(src, Mapping):
+        if metric_name not in src:
+            avail = ", ".join(sorted(str(k) for k in src))
+            hint = f" (available: {avail})" if avail else ""
+            raise InputError(f"{label}: missing metric {metric_name!r}{hint}")
+        sub = src[metric_name]
+        if not isinstance(sub, Mapping):
+            raise InputError(
+                f"{label}[{metric_name!r}]: expected a {{task_id: score}} mapping"
+            )
+        return _normalize_run_input(sub, fmt, None, f"{label}[{metric_name!r}]")
+    raise InputError(f"{label}: expected a file path or mapping, got {type(src).__name__}")
+
+
+def _load_multi_metric_stage(
+    base_src: str | Path | Mapping[str, Any],
+    cand_src: str | Path | Mapping[str, Any],
+    specs: Sequence[MetricSpec],
+    fmt: str,
+    tag_map: dict[str, dict[str, Any]],
+    *,
+    label: str,
+    intersect: bool,
+) -> tuple[
+    list[Task],
+    dict[str, dict[str, tuple[EvalScore, EvalScore]]],
+    dict[str, int],
+]:
+    per_metric_tasks: dict[str, list[Task]] = {}
+    per_metric_scores: dict[str, dict[str, tuple[EvalScore, EvalScore]]] = {}
+    per_metric_meta: dict[str, dict[str, int]] = {}
+
+    for sp in specs:
+        b_map = _normalize_multi_metric_input(base_src, fmt, sp.name, f"{label} baseline")
+        c_map = _normalize_multi_metric_input(cand_src, fmt, sp.name, f"{label} candidate")
+        tlist, stable, pmeta = _pair_deck(
+            b_map, c_map, tag_map, label=f"{label}:{sp.name}", intersect=intersect
+        )
+        per_metric_tasks[sp.name] = tlist
+        per_metric_scores[sp.name] = stable
+        per_metric_meta[sp.name] = pmeta
+
+    ref_name = specs[0].name
+    ref_ids = {t.id for t in per_metric_tasks[ref_name]}
+    if intersect:
+        shared_ids = set(ref_ids)
+        for sp in specs[1:]:
+            shared_ids &= {t.id for t in per_metric_tasks[sp.name]}
+        if not shared_ids:
+            raise InputError(f"{label}: no shared task IDs across all metrics")
+        ordered_tasks = [t for t in per_metric_tasks[ref_name] if t.id in shared_ids]
+        dropped_across = len(ref_ids - shared_ids)
+    else:
+        for sp in specs[1:]:
+            cur_ids = {t.id for t in per_metric_tasks[sp.name]}
+            if cur_ids != ref_ids:
+                missing = sorted(ref_ids - cur_ids)
+                extra = sorted(cur_ids - ref_ids)
+                parts = []
+                if missing:
+                    shown = ", ".join(repr(x) for x in missing[:5])
+                    more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+                    parts.append(f"missing {len(missing)}: {shown}{more}")
+                if extra:
+                    shown = ", ".join(repr(x) for x in extra[:5])
+                    more = f" (+{len(extra) - 5} more)" if len(extra) > 5 else ""
+                    parts.append(f"extra {len(extra)}: {shown}{more}")
+                raise InputError(
+                    f"{label}: metric {sp.name!r} task IDs do not match {ref_name!r}: "
+                    + "; ".join(parts)
+                )
+        ordered_tasks = per_metric_tasks[ref_name]
+        dropped_across = 0
+
+    stage_pmeta = dict(per_metric_meta[ref_name])
+    stage_pmeta["paired"] = len(ordered_tasks)
+    if dropped_across:
+        stage_pmeta["dropped_cross_metric"] = dropped_across
+    return ordered_tasks, per_metric_scores, stage_pmeta
+
+
+def _measure_multi_metric_stage(
+    ordered_tasks: list[Task],
+    per_metric_scores: dict[str, dict[str, tuple[EvalScore, EvalScore]]],
+    specs: Sequence[MetricSpec],
+    mut: Mutation,
+    *,
+    label: str,
+    pass_k: int | None,
+) -> tuple[
+    dict[str, PairedResult],
+    list[tuple[str, dict[str, Any], dict[str, Any]]],
+]:
+    in_scope = [t for t in ordered_tasks if mut.fires(t)]
+
+    metric_results: dict[str, PairedResult] = {}
+    base_meta_by_id: dict[str, dict[str, Any]] = {t.id: {} for t in in_scope}
+    cand_meta_by_id: dict[str, dict[str, Any]] = {t.id: {} for t in in_scope}
+
+    for sp in specs:
+        stable = per_metric_scores[sp.name]
+        has_multi_trial = False
+        for t in in_scope:
+            b_ev, c_ev = stable[t.id]
+            b_len = len(b_ev.trials) if b_ev.trials else 1
+            c_len = len(c_ev.trials) if c_ev.trials else 1
+            if b_len != c_len:
+                raise InputError(
+                    f"{label} metric {sp.name!r}, task {t.id!r} has unequal trial counts "
+                    f"({b_len} baseline vs {c_len} candidate); paired multi-trial comparison "
+                    "requires equal trial counts per task"
+                )
+            if b_len > 1:
+                has_multi_trial = True
+            base_meta_by_id[t.id] = _merge_ev_meta(base_meta_by_id[t.id], _ev_meta(b_ev))
+            cand_meta_by_id[t.id] = _merge_ev_meta(cand_meta_by_id[t.id], _ev_meta(c_ev))
+
+        if has_multi_trial:
+            res = eval_pair_trials(
+                in_scope,
+                lambda t, st=stable: (
+                    st[t.id][0].trials if st[t.id][0].trials else (st[t.id][0].score,),
+                    st[t.id][1].trials if st[t.id][1].trials else (st[t.id][1].score,),
+                ),
+                k=pass_k,
+            )
+        else:
+            res = eval_pair(
+                in_scope,
+                lambda t, st=stable: (st[t.id][0].score, st[t.id][1].score),
+            )
+        metric_results[sp.name] = res
+
+    meta_pairs = [(t.id, base_meta_by_id[t.id], cand_meta_by_id[t.id]) for t in in_scope]
+    return metric_results, meta_pairs
+
+
+def _compare_runs_multi_metric(
+    base: str | Path | Mapping[str, Any],
+    cand: str | Path | Mapping[str, Any],
+    *,
+    metrics: Sequence[MetricSpec | str],
+    metric_policy: str | None,
+    fmt: str,
+    tasks: str | Path | Sequence[Task] | None,
+    scope: str,
+    probe_base: str | Path | Mapping[str, Any] | None,
+    probe_cand: str | Path | Mapping[str, Any] | None,
+    artifact_id: str | None,
+    kind: str,
+    family: str,
+    guardrails: Guardrails | None,
+    alpha: float,
+    wealth: float | None,
+    looks: int,
+    min_n: int,
+    ledger_path: str | Path | None,
+    ledger_read_only: bool,
+    fragment_out: dict[str, Any] | None,
+    pass_k: int | None,
+    intersect: bool,
+    multiplicity: str,
+) -> Decision:
+    specs = tuple(parse_metric_spec(s) for s in metrics)
+    policy = resolve_metric_policy(specs, metric_policy)
+
+    tag_map: dict[str, dict[str, Any]] = {}
+    if tasks is not None:
+        tlist = load_tasks(tasks) if isinstance(tasks, str | Path) else list(tasks)
+        for t in tlist:
+            tag_map[t.id] = dict(t.tags)
+
+    cid = artifact_id
+    if not cid:
+        cid = Path(cand).stem if isinstance(cand, str | Path) else "candidate"
+    mut = Mutation(
+        id=cid,
+        kind=kind,
+        patch={"__gateadapt_compare__": True},
+        scope=scope,
+        family=family,
+    )
+
+    dev_tasks, dev_scores, dev_pmeta = _load_multi_metric_stage(
+        base, cand, specs, fmt, tag_map, label="dev", intersect=intersect
+    )
+    probe_tasks: list[Task] | None = None
+    probe_scores: dict[str, dict[str, tuple[EvalScore, EvalScore]]] | None = None
+    probe_pmeta: dict[str, int] | None = None
+    if probe_base is not None and probe_cand is not None:
+        probe_tasks, probe_scores, probe_pmeta = _load_multi_metric_stage(
+            probe_base, probe_cand, specs, fmt, tag_map, label="probe", intersect=intersect
+        )
+        check_disjoint({"dev": dev_tasks, "probe": probe_tasks})
+
+    # G0 structural validation (scope features, stateful-kind global constraint, dev-ID leakage)
+    # runs before scope filtering or spending any family alpha, matching Gate.admit().
+    all_stage_tasks = [*dev_tasks, *(probe_tasks or [])]
+    feature_spec = infer_spec(all_stage_tasks)
+    g0_violations = g0_check(mut, feature_spec, {t.id for t in dev_tasks})
+    if g0_violations:
+        g0_detail: dict[str, Any] = {
+            "mode": "multi_metric",
+            "metric_policy": policy,
+            "g0_violations": g0_violations,
+        }
+        fam_name = mut.family_name
+        eff_wealth = alpha * 2.0 if wealth is None else float(wealth)
+        g0_ev: dict[str, Any] = {
+            "event": "verdict",
+            "artifact": mut.to_dict(),
+            "verdict": Verdict.REJECT.value,
+            "detail": g0_detail,
+            "policy": {
+                "mode": "multi_metric",
+                "metric_policy": policy,
+                "metrics": [sp.to_dict() for sp in specs],
+                "guardrails": (
+                    guardrails.to_dict()
+                    if guardrails is not None and guardrails.active
+                    else None
+                ),
+            },
+        }
+        if ledger_read_only:
+            g0_detail["provisional"] = True
+            if fragment_out is not None:
+                frag = build_fragment(
+                    mutation_id=cid,
+                    family=fam_name,
+                    wealth=eff_wealth,
+                    events=[g0_ev],
+                )
+                fragment_out.clear()
+                fragment_out.update(frag)
+        elif ledger_path:
+            with ledger_lock(ledger_path):
+                _append(ledger_path, g0_ev)
+        return Decision(artifact_id=cid, verdict=Verdict.REJECT, detail=g0_detail)
+
+    dev_n = len(dev_tasks)
+    dev_results, dev_meta_pairs = _measure_multi_metric_stage(
+        dev_tasks, dev_scores, specs, mut, label="dev", pass_k=pass_k
+    )
+
+    probe_results: dict[str, PairedResult] | None = None
+    probe_meta_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    if probe_tasks is not None and probe_scores is not None:
+        probe_results, probe_meta_pairs = _measure_multi_metric_stage(
+            probe_tasks, probe_scores, specs, mut, label="probe", pass_k=pass_k
+        )
+
+    # Without G2 synthesis only the dev look runs, so AlphaPool prices at wealth/2
+    # (nominal alpha), matching Gate._new_pool() when no reserve/generator is set.
+    _ = looks
+    extra: dict[str, Any] = {"dev_n": dev_n}
+    decision = evaluate_multi_metric(
+        dev_results,
+        specs,
+        metric_policy=policy,
+        artifact_id=cid,
+        kind=kind,
+        scope=scope,
+        family=family,
+        alpha=alpha,
+        wealth=wealth,
+        looks=2,
+        min_n=min_n,
+        guardrails=guardrails,
+        meta_pairs=dev_meta_pairs,
+        probe_results=probe_results,
+        probe_meta_pairs=probe_meta_pairs,
+        multiplicity=multiplicity,
+        ledger_path=ledger_path,
+        ledger_read_only=ledger_read_only,
+        fragment_out=fragment_out,
+        extra_detail=extra,
+    )
+    if intersect:
+        probe_dropped = bool(
+            probe_pmeta
+            and (
+                probe_pmeta.get("only_base")
+                or probe_pmeta.get("only_cand")
+                or probe_pmeta.get("dropped_cross_metric")
+            )
+        )
+        if (
+            dev_pmeta.get("only_base")
+            or dev_pmeta.get("only_cand")
+            or dev_pmeta.get("dropped_cross_metric")
+            or probe_dropped
+        ):
+            pairing: dict[str, Any] = dict(dev_pmeta)
+            if probe_dropped:
+                pairing["probe"] = probe_pmeta
             decision.detail["pairing"] = pairing
     return decision
 
