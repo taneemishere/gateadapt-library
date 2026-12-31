@@ -66,28 +66,27 @@ class PairedResult:
         interval excludes 0 exactly when the deciding test rejects at
         alpha, because it is built from the statistic that decides:
 
-        - sign-test decisions (binary panels always, anything below
-          _MIN_DISCORDANT discordant pairs): the endpoint facing 0 comes
+        - sign-test decisions (binary panels, or hand-built continuous
+          results without per-item rows): the endpoint facing 0 comes
           from the exact Clopper-Pearson interval on the discordant split,
           the interval the sign test inverts. That inversion is conditional
           on the discordant count, which pins its far endpoint to the
           observed diff, so the far side takes the wider of it and the
           normal interval on robust_se. With no discordant pairs the rule
           of three bounds the discordance rate.
-        - z-test decisions: the plain normal interval on diff_se, the same
-          standard error the test consumes, so it is the test's inversion
-          by construction.
+        - sign-flip permutation decisions (continuous and multi-trial
+          panels carrying per-item diffs): the level-matched inversion of
+          `sign_flip_p` (exact under per-task arm exchangeability for
+          <= 20 non-zero diffs, deterministic Phipson-Smyth Monte Carlo
+          above that), pinned at 0 to agree with `p < 1 - level`.
         """
         if self.n == 0:
             return (-1.0, 1.0)
-        if self.clustered:
+        if self.decides_by_sign_flip:
             diffs = [r["diff"] for r in self.per_item]
             lo, hi = sign_flip_ci(diffs, level=level)
             return min(lo, self.diff), max(hi, self.diff)
         z = NormalDist().inv_cdf(0.5 + level / 2)
-        if not self.decides_by_sign_test:
-            half = z * self.diff_se
-            return (max(-1.0, self.diff - half), min(1.0, self.diff + half))
         half = z * self.robust_se
         n_lo, n_hi = self.diff - half, self.diff + half
         d = self.wins + self.losses
@@ -155,34 +154,35 @@ class PairedResult:
         return min(lo, self.diff), max(hi, self.diff)
 
     @property
-    def decides_by_sign_test(self) -> bool:
-        """Whether `p` is the exact sign test: always for binary scores
-        (the z-test drifts above nominal on discrete diffs, ~6% at a 5%
-        alpha on 100 items), otherwise below _MIN_DISCORDANT discordant
-        pairs or on a degenerate diff distribution. Multi-trial clustered
-        panels decide by the exact sign-flip permutation test instead."""
-        if self.clustered:
+    def decides_by_sign_flip(self) -> bool:
+        """Whether `p` and `ci` use the finite-sample sign-flip permutation
+        test (exact under the null that both arms are exchangeable per task):
+        true for multi-trial clustered panels and non-binary continuous panels
+        that carry per-item diffs."""
+        if self.n == 0 or self.binary:
             return False
-        discordant = self.wins + self.losses
-        return (
-            self.binary
-            or self.diff_se <= 0
-            or math.isinf(self.diff_se)
-            or discordant < _MIN_DISCORDANT
-        )
+        if self.clustered:
+            return True
+        return len(self.per_item) == self.n
+
+    @property
+    def decides_by_sign_test(self) -> bool:
+        """Whether `p` is the exact McNemar sign test: always for binary
+        panels, and as the finite-sample fallback for hand-built non-binary
+        results without per-item rows."""
+        return not self.decides_by_sign_flip
 
     @property
     def p(self) -> float:
-        """Two-sided p on the paired diff. Multi-trial clustered panels use
-        the exact sign-flip permutation test on per-task mean diffs; single-trial
-        binary or low-discordant panels use the exact McNemar sign test;
-        remaining continuous panels use the paired z-test."""
-        if self.clustered:
+        """Two-sided p on the paired diff. Non-binary continuous and multi-trial
+        clustered panels use the sign-flip permutation test on per-task diffs
+        (exact under per-task arm exchangeability for <= 20 non-zero diffs,
+        deterministic Phipson-Smyth Monte Carlo above that); binary panels (and
+        hand-built results without per-item rows) use the exact McNemar sign
+        test."""
+        if self.decides_by_sign_flip:
             return sign_flip_p([r["diff"] for r in self.per_item])
-        if self.decides_by_sign_test:
-            return sign_test_p(self.wins, self.losses)
-        z = abs(self.diff) / self.diff_se
-        return math.erfc(z / math.sqrt(2))
+        return sign_test_p(self.wins, self.losses)
 
 
 def eval_pair(
@@ -253,9 +253,14 @@ def _sign_flip_one_sided_p(
     if mc_signs is None:
         rng = random.Random(_sign_flip_seed(m))
         ge = 0
+        # sum(s_i * d_i) >= sum(d_i) <=> sum_{s_i = -1} d_i <= 0
         for _ in range(_SIGN_FLIP_MC_SAMPLES):
-            s = sum(d if rng.getrandbits(1) else -d for d in nz)
-            if s >= obs - 1e-12:
+            bits = rng.getrandbits(m)
+            s_neg = 0.0
+            for i, d in enumerate(nz):
+                if not ((bits >> i) & 1):
+                    s_neg += d
+            if s_neg <= 1e-12:
                 ge += 1
         return (ge + 1) / (_SIGN_FLIP_MC_SAMPLES + 1)
     # When mc_signs is provided (CI bisection), rows correspond to all len(diffs) items
@@ -290,57 +295,75 @@ def sign_flip_ci(diffs: Sequence[float], level: float = 0.95) -> tuple[float, fl
         return (-1.0, 1.0)
     mean_d = sum(diffs) / n
     alpha_half = (1.0 - level) / 2.0
-    if n <= _SIGN_FLIP_EXACT_MAX:
-        mc_signs = None
+    if n <= 14:
+        def _p_lower(theta: float) -> float:
+            if abs(theta) <= 1e-15:
+                nz = [float(d) for d in diffs if abs(d) > 1e-12]
+                return _sign_flip_one_sided_p(nz) if nz else 1.0
+            return _sign_flip_one_sided_p([d - theta for d in diffs])
+
+        def _p_upper(theta: float) -> float:
+            if abs(theta) <= 1e-15:
+                nz = [-float(d) for d in diffs if abs(d) > 1e-12]
+                return _sign_flip_one_sided_p(nz) if nz else 1.0
+            return _sign_flip_one_sided_p([theta - d for d in diffs])
+
+        # Lower bound: largest theta in [-1, mean_d] with _p_lower(theta) < alpha_half
+        if _p_lower(-1.0) >= alpha_half:
+            lo = -1.0
+        else:
+            a, b = -1.0, mean_d
+            for _ in range(28):
+                mid = 0.5 * (a + b)
+                if _p_lower(mid) < alpha_half:
+                    a = mid
+                else:
+                    b = mid
+            lo = a
+
+        # Upper bound: smallest theta in [mean_d, 1] with _p_upper(theta) < alpha_half
+        if _p_upper(1.0) >= alpha_half:
+            hi = 1.0
+        else:
+            a, b = mean_d, 1.0
+            for _ in range(28):
+                mid = 0.5 * (a + b)
+                if _p_upper(mid) < alpha_half:
+                    b = mid
+                else:
+                    a = mid
+            hi = b
     else:
+        # Exact algebraic inversion of the Monte Carlo sign-flip test:
+        # sum(s_i * (d_i - theta)) >= sum(d_i - theta)  <=>  k * theta >= sum_{s_i = -1} d_i
+        # where k = #{i : s_i = -1}. So the Phipson-Smyth (ge + 1)/(B + 1) < alpha_half
+        # thresholds are order statistics of the flipped-subset means.
         rng = random.Random(_sign_flip_seed(n))
-        # Use 2000 shared sign vectors for fast, monotone CI inversion,
-        # pinned at theta=0 to match sign_flip_p's decision boundary exactly.
-        mc_signs = [[1 if rng.getrandbits(1) else -1 for _ in range(n)] for _ in range(2000)]
-
-    def _p_lower(theta: float) -> float:
-        if abs(theta) <= 1e-15:
-            nz = [float(d) for d in diffs if abs(d) > 1e-12]
-            return _sign_flip_one_sided_p(nz) if nz else 1.0
-        shifted = [d - theta for d in diffs]
-        if len(shifted) <= _SIGN_FLIP_EXACT_MAX:
-            return _sign_flip_one_sided_p(shifted)
-        return _sign_flip_one_sided_p(shifted, mc_signs=mc_signs)
-
-    def _p_upper(theta: float) -> float:
-        if abs(theta) <= 1e-15:
-            nz = [-float(d) for d in diffs if abs(d) > 1e-12]
-            return _sign_flip_one_sided_p(nz) if nz else 1.0
-        shifted = [theta - d for d in diffs]
-        if len(shifted) <= _SIGN_FLIP_EXACT_MAX:
-            return _sign_flip_one_sided_p(shifted)
-        return _sign_flip_one_sided_p(shifted, mc_signs=mc_signs)
-
-    # Lower bound: largest theta in [-1, mean_d] with _p_lower(theta) < alpha_half
-    if _p_lower(-1.0) >= alpha_half:
-        lo = -1.0
-    else:
-        a, b = -1.0, mean_d
-        for _ in range(28):
-            mid = 0.5 * (a + b)
-            if _p_lower(mid) < alpha_half:
-                a = mid
+        n_mc = 2000
+        sub_means: list[float] = []
+        n_zero = 0
+        for _ in range(n_mc):
+            bits = rng.getrandbits(n)
+            s_neg = 0.0
+            k_neg = 0
+            for i, d in enumerate(diffs):
+                if not ((bits >> i) & 1):
+                    s_neg += d
+                    k_neg += 1
+            if k_neg == 0:
+                n_zero += 1
             else:
-                b = mid
-        lo = a
-
-    # Upper bound: smallest theta in [mean_d, 1] with _p_upper(theta) < alpha_half
-    if _p_upper(1.0) >= alpha_half:
-        hi = 1.0
-    else:
-        a, b = mean_d, 1.0
-        for _ in range(28):
-            mid = 0.5 * (a + b)
-            if _p_upper(mid) < alpha_half:
-                b = mid
-            else:
-                a = mid
-        hi = b
+                sub_means.append(s_neg / k_neg)
+        sub_means.sort()
+        max_ge = math.ceil(alpha_half * (n_mc + 1) - 1e-12) - 2
+        allow = max_ge - n_zero
+        if allow < 0:
+            lo, hi = -1.0, 1.0
+        elif allow >= len(sub_means):
+            lo, hi = mean_d, mean_d
+        else:
+            lo = sub_means[allow]
+            hi = sub_means[len(sub_means) - 1 - allow]
 
     # Pin sign agreement at 0 so Monte Carlo variance never disagrees with sign_flip_p
     p0 = sign_flip_p(diffs)
@@ -1183,36 +1206,50 @@ def tasks_needed(
     alpha: float = 0.05,
     power: float = 0.8,
     stat: str = "z",
+    rho: float = 0.0,
+    diff_sd: float | None = None,
 ) -> int:
-    """Paired-item count needed to resolve an effect of size `effect` on a
-    Bernoulli outcome around base rate `base`, at two-sided alpha, with the
-    given power. `stat='z'` mirrors the gate's paired z-test; 'sign' uses the
-    McNemar discordant-pair approximation."""
+    """Paired-item count planning approximation to resolve an effect of size
+    `effect` at two-sided `alpha` with the given `power`.
+
+    When `diff_sd` (empirical SD of paired per-task diffs from a pilot run) is
+    provided, uses `((z_a + z_b) * diff_sd / effect)^2` directly. Otherwise
+    models Bernoulli outcomes around `base` with paired arm correlation `rho`
+    in [-1, 1] (`rho = 0.0` recovers the independent-arm approximation; positive
+    `rho` shrinks paired variance)."""
     effect = abs(effect)
     if (
         not (math.isfinite(effect) and effect > 0.0)
         or not (math.isfinite(alpha) and 0.0 < alpha < 1.0)
         or not (math.isfinite(power) and 0.0 < power < 1.0)
+        or not (math.isfinite(rho) and -1.0 <= rho <= 1.0)
     ):
         return 0
-    p_b = min(max(base, 0.0), 1.0)
-    p_m = min(max(p_b + effect, 0.0), 1.0)
     za = NormalDist().inv_cdf(1 - alpha / 2)
     zb = NormalDist().inv_cdf(power)
+    denom = effect * effect
+    if denom <= 0.0 or not math.isfinite(denom):
+        return 0
+    if diff_sd is not None:
+        if not (math.isfinite(diff_sd) and diff_sd > 0.0):
+            return 0
+        raw_emp = ((za + zb) ** 2 * (diff_sd * diff_sd)) / denom
+        return math.ceil(raw_emp) if math.isfinite(raw_emp) else 0
+    p_b = min(max(base, 0.0), 1.0)
+    p_m = min(max(p_b + effect, 0.0), 1.0)
+    cov = rho * math.sqrt(p_b * (1 - p_b) * p_m * (1 - p_m))
     if stat == "sign":
-        p10 = (1 - p_b) * p_m
-        p01 = p_b * (1 - p_m)
-        num = (za + zb) ** 2 * (p10 + p01)
-        den = (p10 - p01) ** 2
+        delta = abs(p_m - p_b)
+        fh_hi = min(1.0, p_b + p_m, 2.0 - p_b - p_m)
+        p_disc = min(fh_hi, max(delta, p_b * (1 - p_m) + p_m * (1 - p_b) - 2.0 * cov))
+        num = (za + zb) ** 2 * p_disc
+        den = delta * delta
         if den <= 0.0 or not math.isfinite(den):
             return 0
         raw_sign = num / den
         return math.ceil(raw_sign) if math.isfinite(raw_sign) else 0
-    var = p_b * (1 - p_b) + p_m * (1 - p_m)
-    if var <= 0:
-        return 0
-    denom = effect * effect
-    if denom <= 0.0 or not math.isfinite(denom):
+    var = max(0.0, p_b * (1 - p_b) + p_m * (1 - p_m) - 2.0 * cov)
+    if var <= 0.0:
         return 0
     raw = ((za + zb) ** 2 * var) / denom
     return math.ceil(raw) if math.isfinite(raw) else 0

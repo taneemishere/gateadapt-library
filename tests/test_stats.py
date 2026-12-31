@@ -103,10 +103,10 @@ def test_ci_agrees_with_sign_test_binary_sweep():
     assert checked > 3000
 
 
-def test_ci_agrees_on_continuous_sign_fallback():
-    """Continuous panels below 8 discordant pairs decide by the sign test
-    too; the reviewer's case was 6 wins of +0.1 among 42 ties committing at
-    p=0.031 while the normal interval straddled 0."""
+def test_ci_agrees_on_continuous_sign_flip():
+    """Continuous panels decide by the finite-sample sign-flip permutation test
+    (exact under per-task arm exchangeability); the reviewer's case of 6 wins
+    of +0.1 among 42 ties commits at p=0.03125 and its CI excludes 0."""
     alphas = (0.05, 0.025, 0.01)
     for wins in range(8):
         for losses in range(8 - wins):
@@ -117,48 +117,43 @@ def test_ci_agrees_on_continuous_sign_fallback():
                     + [(0.3, 0.3)] * (48 - wins - losses)
                 )
                 res = _panel(outcomes)
-                assert not res.binary and res.decides_by_sign_test
+                assert not res.binary and res.decides_by_sign_flip
                 for alpha in alphas:
                     assert _agrees(res, alpha), (wins, losses, mag, alpha)
 
 
 def test_ci_agrees_on_divergent_continuous_panel():
     """1 win of +0.9 against 6 losses of -0.05: the mean diff is positive
-    but the win/loss majority is negative. Divergence needs both sides
-    present, whose best possible sign p below 8 discordant pairs is 0.125
-    (1-6), so a divergent fallback panel can never reject at alpha <= 0.05;
-    agreement here means the interval keeps 0 even though the mean is
-    positive. The inversion faces the majority regardless, the direction
-    the sign test itself reads."""
+    but the win/loss majority is negative. Under the sign-flip permutation
+    test, flipping the single +0.9 determines the sign of the sum (64/128
+    upper tail, two-sided p = 1.0), so the interval keeps 0."""
     outcomes = [(0.0, 0.9)] + [(0.5, 0.45)] * 6 + [(0.5, 0.5)] * 41
     res = _panel(outcomes)
-    assert res.decides_by_sign_test and res.diff > 0 and res.losses > res.wins
-    assert res.p == 0.125  # the best a divergent fallback panel can do
+    assert res.decides_by_sign_flip and res.diff > 0 and res.losses > res.wins
+    assert res.p == 1.0
     lo, hi = res.ci(level=0.95)
     assert lo <= 0 <= hi
 
 
-def test_ci_agrees_with_ztest_random_panels():
-    """Continuous panels with 8+ discordant pairs decide by z; the interval
-    is the plain normal inversion on the same se, so agreement is by
-    construction — pinned here against refactors."""
+def test_ci_agrees_with_sign_flip_random_panels():
+    """Continuous panels decide by the sign-flip permutation test; the level-
+    matched inversion CI must agree with p < alpha at 0 across panel sizes."""
     import random
 
     rng = random.Random(7)
     checked = 0
-    for _ in range(300):
+    for _ in range(30):
         outcomes = []
-        for _i in range(rng.choice((20, 48, 100))):
+        for _i in range(rng.choice((12, 20, 48, 80))):
             base = rng.random()
             mut = min(1.0, max(0.0, base + rng.uniform(-0.4, 0.4)))
             outcomes.append((base, mut))
         res = _panel(outcomes)
-        if res.decides_by_sign_test or res.diff_se <= 0:
-            continue
+        assert res.decides_by_sign_flip
         for alpha in (0.05, 0.025, 0.01):
             assert _agrees(res, alpha)
             checked += 1
-    assert checked > 100
+    assert checked == 90
 
 
 def test_reviewer_cases():

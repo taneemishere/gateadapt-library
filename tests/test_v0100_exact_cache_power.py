@@ -1,0 +1,151 @@
+"""Tests for v0.10.0:
+1. Exact sign-flip permutation test replacing single-trial continuous paired z-test.
+2. Multi-process lock-and-merge EpisodeCache.
+3. Paired-design gateadapt power (--rho and pilot --baseline/--candidate).
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+from gateadapt import PairedResult, Task, eval_pair, tasks_needed
+from gateadapt.cache import EpisodeCache
+from gateadapt.cli import main
+
+
+def test_single_trial_continuous_uses_sign_flip_exact_and_mc():
+    """Single-trial continuous superiority uses exact sign-flip for m <= 20
+    and Phipson-Smyth (b+1)/(B+1) MC above 20, never the asymptotic z-test."""
+    # Exact small-m case: 10 continuous diffs all +0.2 -> p = 2 * 2^-10 = 1/512
+    tasks_small = [Task(id=f"t{i}", tags={}, data={}) for i in range(10)]
+    res_small = eval_pair(tasks_small, lambda _: (0.4, 0.6))
+    assert not res_small.binary
+    assert res_small.decides_by_sign_flip
+    assert res_small.p == pytest.approx(2.0 / (1 << 10))
+    lo, hi = res_small.ci(level=0.95)
+    assert lo > 0 and lo <= res_small.diff <= hi
+
+    # Larger m > 20 case: deterministic Phipson-Smyth MC (b + 1) / (B + 1)
+    tasks_big = [Task(id=f"t{i}", tags={}, data={}) for i in range(30)]
+    res_big = eval_pair(tasks_big, lambda _: (0.3, 0.7))
+    assert res_big.decides_by_sign_flip
+    assert res_big.p == pytest.approx(2.0 / 10001.0)
+    lo_b, hi_b = res_big.ci(level=0.95)
+    assert lo_b > 0 and lo_b <= res_big.diff <= hi_b
+
+
+def test_continuous_sign_flip_calibration_under_exchangeability():
+    """Under per-task arm exchangeability on heavy-tailed/skewed continuous scores
+    (where paired z-test drifts), empirical Type-I error holds <= alpha."""
+    rng = random.Random(12345)
+    n_trials = 250
+    alpha = 0.05
+    rejects = 0
+    tasks = [Task(id=f"t{i}", tags={}, data={}) for i in range(12)]
+    for _ in range(n_trials):
+        # Heavy-tailed bimodal continuous scores with exchangeable arms per task
+        pairs = []
+        for _i in range(12):
+            a = 0.95 if rng.random() < 0.15 else rng.uniform(0.0, 0.25)
+            b = 0.95 if rng.random() < 0.15 else rng.uniform(0.0, 0.25)
+            pairs.append((a, b))
+        it_p = iter(pairs)
+        res = eval_pair(tasks, lambda _t, _it=it_p: next(_it))
+        if res.p < alpha:
+            rejects += 1
+    rate = rejects / n_trials
+    assert rate <= 0.08, f"Type-I error {rate:.3f} exceeded finite-sample tolerance"
+
+
+def test_hand_built_continuous_without_per_item_falls_back_to_sign_test():
+    """Hand-built non-binary PairedResult without per_item rows falls back to
+    exact McNemar sign test, never an asymptotic z-test."""
+    res = PairedResult(n=20, wins=15, losses=5, diff=0.25, diff_se=0.05, per_item=[], binary=False)
+    assert not res.decides_by_sign_flip
+    assert res.decides_by_sign_test
+    assert res.p == pytest.approx(0.04138946533203125)
+
+
+def test_episode_cache_concurrent_lock_and_merge(tmp_path: Path):
+    """Two EpisodeCache instances saving to the same file merge episodes,
+    metadata, and generated batches instead of clobbering each other."""
+    cache_path = tmp_path / "episodes.json"
+    c1 = EpisodeCache(cache_path)
+    c2 = EpisodeCache(cache_path)
+
+    k_shared = c1.key("agent", "t0", {"v": 1})
+    k_only_1 = c1.key("agent", "t1", {"v": 1})
+    k_only_2 = c2.key("agent", "t2", {"v": 2})
+
+    c1.append(k_shared, 0.8, meta={"cost_usd": 0.01})
+    c1.append(k_only_1, 1.0, meta={"cost_usd": 0.02})
+    c1.generated["batch_1"] = [{"id": "g1"}]
+    c1.save()
+
+    # c2 loaded before c1 saved; c2 adds disjoint keys + extends k_shared to 2 slots
+    c2.append(k_shared, 0.8, meta={"cost_usd": 0.01})
+    c2.append(k_shared, 0.9, meta={"cost_usd": 0.015})
+    c2.append(k_only_2, 0.5, meta={"cost_usd": 0.03})
+    c2.generated["batch_2"] = [{"id": "g2"}]
+    c2.save()
+
+    reloaded = EpisodeCache(cache_path)
+    assert reloaded._data[k_only_1] == [1.0]
+    assert reloaded._data[k_only_2] == [0.5]
+    assert reloaded._data[k_shared] == [0.8, 0.9]
+    assert reloaded.get_meta(k_only_1, 0) == {"cost_usd": 0.02}
+    assert reloaded.get_meta(k_only_2, 0) == {"cost_usd": 0.03}
+    assert reloaded.get_meta(k_shared, 1) == {"cost_usd": 0.015}
+    assert "batch_1" in reloaded.generated and "batch_2" in reloaded.generated
+
+
+def test_paired_power_rho_and_pilot_files(tmp_path: Path, capsys):
+    """tasks_needed and `gateadapt power` support paired --rho and empirical pilot files."""
+    n_ind = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="z", rho=0.0)
+    n_pos = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="z", rho=0.6)
+    n_neg = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="z", rho=-0.4)
+    assert n_pos < n_ind < n_neg
+
+    s_ind = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="sign", rho=0.0)
+    s_pos = tasks_needed(effect=0.10, base=0.5, alpha=0.05, power=0.8, stat="sign", rho=0.6)
+    assert s_pos < s_ind
+
+    # CLI --rho works and rejects out-of-range rho
+    assert main(["power", "--effect", "0.10", "--base", "0.5", "--rho", "0.6"]) == 0
+    out = capsys.readouterr().out
+    assert "ρ 0.6" in out
+    assert f"paired tasks needed: {n_pos}" in out
+
+    assert main(["power", "--effect", "0.10", "--rho", "1.5"]) == 2
+    capsys.readouterr()
+
+    # CLI --baseline + --candidate pilot empirical diff_sd
+    base_f = tmp_path / "base.jsonl"
+    cand_f = tmp_path / "cand.jsonl"
+    base_f.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "score": 0.5}) for i in range(10)) + "\n",
+        encoding="utf-8",
+    )
+    cand_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "score": 0.7 if i % 2 == 0 else 0.4})
+            for i in range(10)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert main(["power", "--effect", "0.10", "--baseline", str(base_f), "--candidate", str(cand_f)]) == 0
+    out_pilot = capsys.readouterr().out
+    assert "pilot diff_sd" in out_pilot and "10 paired tasks" in out_pilot
+
+    # Missing partner file exits 2
+    assert main(["power", "--effect", "0.10", "--baseline", str(base_f)]) == 2
+    capsys.readouterr()
+
+    # Zero-variance pilot exits 2
+    assert main(["power", "--effect", "0.10", "--baseline", str(base_f), "--candidate", str(base_f)]) == 2
+    capsys.readouterr()
