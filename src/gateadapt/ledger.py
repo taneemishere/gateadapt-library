@@ -448,9 +448,11 @@ def apply_merged_fdr_step_to_detail(
     """
     det = dict(detail)
     merged_alpha = float(last_fdr_step["alpha"])
-    frag_alpha = float(last_fdr_step.get("alpha_fragment", det.get("alpha", merged_alpha)))
     algo = str(last_fdr_step.get("algorithm", "saffron"))
-    alpha_changed = abs(merged_alpha - frag_alpha) > 1e-12
+    alpha_changed = "alpha_fragment" in last_fdr_step and (
+        abs(merged_alpha - float(last_fdr_step["alpha_fragment"])) > 1e-12
+    )
+    frag_alpha = float(last_fdr_step["alpha_fragment"]) if alpha_changed else merged_alpha
 
     det["alpha"] = round(merged_alpha, 6)
     e_thresh_now = (1.0 / merged_alpha) if merged_alpha > 0.0 else math.inf
@@ -483,7 +485,7 @@ def apply_merged_fdr_step_to_detail(
     })
     if algo == "e_lond":
         fstep_det["e_threshold"] = e_thresh_val
-    if "alpha_fragment" in last_fdr_step:
+    if alpha_changed:
         fstep_det["alpha_fragment"] = round(frag_alpha, 6)
     det["fdr_step"] = fstep_det
     det["fdr_hat"] = last_fdr_step.get("fdr_hat")
@@ -504,9 +506,6 @@ def apply_merged_fdr_step_to_detail(
         sup_names = [k for k in dict_names if by_name[k].get("mode") != "non_inferior"]
         ni_names = [k for k in dict_names if by_name[k].get("mode") == "non_inferior"]
 
-        if dict_names:
-            det["harm_alpha"] = round(merged_alpha / len(dict_names), 6)
-
         for nm in dict_names:
             ent = by_name[nm]
             if "ci" in ent:
@@ -515,13 +514,17 @@ def apply_merged_fdr_step_to_detail(
                 ent["ci_level_fragment"] = ent.pop("ci_level")
 
         if algo == "e_lond":
-            def _e_num(ent: dict[str, Any]) -> float:
-                raw_e = ent.get("e", 0.0)
+            raw_metric_e = last_fdr_step.get("metric_e")
+            if not isinstance(raw_metric_e, dict):
+                raw_metric_e = {}
+
+            def _e_num(nm: str) -> float:
+                raw_e = raw_metric_e.get(nm, by_name[nm].get("e", 0.0))
                 return math.inf if raw_e == "inf" else float(raw_e)
 
             for nm in ni_names:
                 ent = by_name[nm]
-                ev_num = _e_num(ent)
+                ev_num = _e_num(nm)
                 ent["e_threshold"] = e_thresh_val
                 ent["alpha_threshold"] = round(merged_alpha, 6)
                 ent["passed"] = (math.isinf(ev_num) and merged_alpha > 0.0) or (
@@ -530,7 +533,7 @@ def apply_merged_fdr_step_to_detail(
             if policy == "iut":
                 for nm in sup_names:
                     ent = by_name[nm]
-                    ev_num = _e_num(ent)
+                    ev_num = _e_num(nm)
                     ent["e_threshold"] = e_thresh_val
                     ent["alpha_threshold"] = round(merged_alpha, 6)
                     ent["passed"] = (math.isinf(ev_num) and merged_alpha > 0.0) or (
@@ -540,11 +543,11 @@ def apply_merged_fdr_step_to_detail(
                 det["blocking_metrics"] = [nm for nm in dict_names if not by_name[nm].get("passed")]
             else:
                 n_sup = len(sup_names)
-                ordered_sup = sorted(sup_names, key=lambda nm: (-_e_num(by_name[nm]), nm))
+                ordered_sup = sorted(sup_names, key=lambda nm: (-_e_num(nm), nm))
                 step_open = True
                 for rank, nm in enumerate(ordered_sup):
                     mult_factor = n_sup - rank
-                    ev_num = _e_num(by_name[nm])
+                    ev_num = _e_num(nm)
                     e_req = mult_factor * e_thresh_now
                     passed = step_open and (
                         (math.isinf(ev_num) and merged_alpha > 0.0)
@@ -559,7 +562,7 @@ def apply_merged_fdr_step_to_detail(
                     ent["passed"] = passed
                 winning = [nm for nm in sup_names if by_name[nm].get("passed")]
                 ni_blocking = [nm for nm in ni_names if not by_name[nm].get("passed")]
-                sup_es = [_e_num(by_name[nm]) for nm in sup_names]
+                sup_es = [_e_num(nm) for nm in sup_names]
                 e_sup_mean = (
                     math.inf
                     if any(math.isinf(v) for v in sup_es)
@@ -582,34 +585,43 @@ def apply_merged_fdr_step_to_detail(
                     det.pop("composite_mean_only", None)
                     det.pop("winning_metrics_note", None)
         else:
+            raw_metric_p = last_fdr_step.get("metric_p_effective")
+            if not isinstance(raw_metric_p, dict):
+                raw_metric_p = {}
+
+            def _p_num(nm: str) -> float:
+                return float(raw_metric_p.get(nm, by_name[nm].get("p_effective", 1.0)))
+
             for nm in ni_names:
                 ent = by_name[nm]
-                p_eff = float(ent.get("p_effective", 1.0))
+                p_eff = _p_num(nm)
                 ent["alpha_threshold"] = round(merged_alpha / 2.0, 6)
                 ent["alpha_two_sided"] = round(merged_alpha, 6)
                 ent["passed"] = p_eff < merged_alpha
             if policy == "iut":
                 for nm in sup_names:
                     ent = by_name[nm]
-                    p_pos = float(ent.get("p_effective", 1.0))
+                    p_pos = _p_num(nm)
                     ent["alpha_threshold"] = round(merged_alpha, 6)
                     ent["passed"] = p_pos < merged_alpha
                 det["winning_metrics"] = [nm for nm in dict_names if by_name[nm].get("passed")]
                 det["blocking_metrics"] = [nm for nm in dict_names if not by_name[nm].get("passed")]
             else:
                 n_sup = len(sup_names)
-                ordered_sup = sorted(
-                    sup_names, key=lambda nm: (float(by_name[nm].get("p_effective", 1.0)), nm)
-                )
+                ordered_sup = sorted(sup_names, key=lambda nm: (_p_num(nm), nm))
+                running_adj = 0.0
                 step_open = True
                 for rank, nm in enumerate(ordered_sup):
                     mult_factor = n_sup - rank
-                    p_pos = float(by_name[nm].get("p_effective", 1.0))
+                    p_pos = _p_num(nm)
+                    adj_p = min(1.0, max(running_adj, mult_factor * p_pos))
+                    running_adj = adj_p
                     thresh = merged_alpha / mult_factor
                     passed = step_open and (p_pos < thresh)
                     if not passed:
                         step_open = False
                     ent = by_name[nm]
+                    ent["p_adjusted"] = round(adj_p, 6)
                     ent["holm_rank"] = rank + 1
                     ent["alpha_threshold"] = round(thresh, 6)
                     ent["passed"] = passed

@@ -294,10 +294,17 @@ def _print_verdict(d) -> None:
                 p_part = f"1-sided p_NI {m['p']:.4f} (vs α/2 {m['alpha_threshold']:.4f})"
             else:
                 p_part = f"p {m['p']:.4f} (α {m['alpha_threshold']:.4f})"
-            lo, hi = m["ci"]
+            if "ci" in m:
+                lo, hi = m["ci"]
+                ci_part = f"CI [{lo:+.3f}, {hi:+.3f}]"
+            elif "ci_fragment" in m:
+                lo, hi = m["ci_fragment"]
+                ci_part = f"fragment CI [{lo:+.3f}, {hi:+.3f}] (stale)"
+            else:
+                ci_part = "CI n/a"
             print(
                 f"    [{status}] {m['name']} ({mode_s}): "
-                f"diff {m['diff']:+.3f}, {p_part}, CI [{lo:+.3f}, {hi:+.3f}], "
+                f"diff {m['diff']:+.3f}, {p_part}, {ci_part}, "
                 f"wins {m['wins']} losses {m['losses']}"
             )
             ni_f = m.get("ni_feasibility")

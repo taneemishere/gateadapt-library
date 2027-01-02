@@ -1476,6 +1476,219 @@ def test_expert_small_fixes_ci95_exact_and_junit_skipped_duplicate(tmp_path: Pat
     assert rows["t::c0"].score == 1.0
 
 
+def test_expert_round2_writable_multimetric_cli_and_ci_fragment_rendering(tmp_path: Path, capsys):
+    """Writable-ledger multi-metric commits under e-LOND and SAFFRON must render cleanly in text & Markdown."""
+    from gateadapt.cli import _print_verdict
+    from gateadapt.ledger import apply_merged_fdr_step_to_detail
+    from gateadapt.models import Decision
+
+    b_f = tmp_path / "b.jsonl"
+    c_f = tmp_path / "c.jsonl"
+    b_f.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "scores": {"acc": 0.0, "faith": 1.0}}) for i in range(40)) + "\n",
+        encoding="utf-8",
+    )
+    c_f.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "scores": {"acc": 1.0, "faith": 1.0}}) for i in range(40)) + "\n",
+        encoding="utf-8",
+    )
+
+    for mult in ("e-lond", "saffron"):
+        for flag in ([], ["--markdown"]):
+            ledger = tmp_path / f"led_{mult}_{'md' if flag else 'txt'}.jsonl"
+            rc = main(
+                [
+                    "compare",
+                    str(b_f),
+                    str(c_f),
+                    "--metric",
+                    "acc:superiority",
+                    "--metric",
+                    "faith:non-inferior:0.25",
+                    "--multiplicity",
+                    mult,
+                    "--family",
+                    "cli-fam",
+                    "--ledger",
+                    str(ledger),
+                    *flag,
+                ]
+            )
+            out = capsys.readouterr().out
+            assert rc == 0, f"{mult} {flag} failed: {out}"
+            assert "commit" in out.lower()
+            # Valid CI must be preserved on unchanged fresh-ledger step (never moved to ci_fragment)
+            evs = [ev for ev in read_ledger(ledger) if ev.get("event") == "verdict"]
+            assert len(evs) == 1
+            for m in evs[0]["detail"]["metrics"]:
+                assert "ci" in m
+                assert "ci_fragment" not in m
+
+    # When alpha genuinely changes on merge, both text and Markdown renderers must handle ci_fragment safely.
+    stale_det = {
+        "mode": "multi_metric",
+        "metric_policy": "iut",
+        "multiplicity": "e_lond",
+        "region_n": 40,
+        "dev_n": 40,
+        "alpha": 0.021875,
+        "harm_alpha": 0.010937,
+        "p": 0.001,
+        "e": 500.0,
+        "e_threshold": 45.715308,
+        "metrics": [
+            {
+                "name": "acc",
+                "mode": "superiority",
+                "diff": 0.5,
+                "p": 0.001,
+                "e": 500.0,
+                "e_threshold": 45.715308,
+                "alpha_threshold": 0.021875,
+                "ci": [0.3, 0.7],
+                "ci_level": 0.978125,
+                "wins": 20,
+                "losses": 0,
+                "passed": True,
+                "rejected": False,
+            }
+        ],
+        "winning_metrics": ["acc"],
+        "blocking_metrics": [],
+        "rejected_metrics": [],
+    }
+    rewritten = apply_merged_fdr_step_to_detail(
+        stale_det,
+        {
+            "algorithm": "e_lond",
+            "target_alpha": 0.05,
+            "alpha": 0.0072159,
+            "alpha_fragment": 0.0218745,
+            "step": 2,
+            "fdr_hat": 0.05,
+            "discoveries": 1,
+            "discovered": True,
+            "metric_e": {"acc": 500.0},
+        },
+    )
+    assert "ci_fragment" in rewritten["metrics"][0]
+    assert "ci" not in rewritten["metrics"][0]
+    # harm_alpha must stay preserved from the original evaluation (not overwritten on merge)
+    assert rewritten["harm_alpha"] == 0.010937
+    d_stale = Decision(artifact_id="merged-stale", verdict=Verdict.COMMIT, detail=rewritten)
+    _print_verdict(d_stale)
+    txt_out = capsys.readouterr().out
+    assert "fragment CI" in txt_out
+    md_out = format_markdown([d_stale])
+    assert "(fragment)" in md_out
+
+
+def test_expert_round2_full_precision_replay_and_negated_object_scope(tmp_path: Path):
+    """Full-precision e/p replay avoids 6-decimal boundary flips, and not(tags.context >= 4) ignores dict tags."""
+    from gateadapt.ledger import apply_merged_fdr_step_to_detail
+    from gateadapt.scope import evaluate as eval_scope
+    from gateadapt.scope import parse as parse_scope
+
+    # 1) e-LOND boundary: exact E = 121.79554691 vs cutoff 121.79554696 (rounded display 121.795547 would wrongly pass)
+    elond_cutoff = 121.79554696
+    elond_alpha = 1.0 / elond_cutoff
+    elond_det = {
+        "mode": "multi_metric",
+        "metric_policy": "holm",
+        "multiplicity": "e_lond",
+        "alpha": 0.021875,
+        "harm_alpha": 0.010937,
+        "metrics": [
+            {"name": "strong", "mode": "superiority", "e": 900.0, "passed": True, "rejected": False},
+            {"name": "edge", "mode": "superiority", "e": 121.795547, "passed": True, "rejected": False},
+        ],
+        "winning_metrics": ["strong", "edge"],
+        "blocking_metrics": [],
+        "rejected_metrics": [],
+    }
+    elond_after = apply_merged_fdr_step_to_detail(
+        elond_det,
+        {
+            "algorithm": "e_lond",
+            "target_alpha": 0.05,
+            "alpha": elond_alpha,
+            "alpha_fragment": 0.0218745,
+            "step": 2,
+            "fdr_hat": 0.05,
+            "discoveries": 1,
+            "discovered": True,
+            "metric_e": {"strong": 900.0, "edge": 121.79554691},
+        },
+    )
+    by_nm_e = {m["name"]: m for m in elond_after["metrics"]}
+    assert by_nm_e["strong"]["passed"] is True
+    assert by_nm_e["edge"]["passed"] is False
+    assert elond_after["winning_metrics"] == ["strong"]
+
+    # 2) SAFFRON boundary: exact p = 0.00010259635179423315 < alpha = 0.00010260967537513706
+    # (rounded display 0.000103 would wrongly fail and mark the metric blocking on a commit)
+    saffron_alpha = 0.00010260967537513706
+    saffron_p = 0.00010259635179423315
+    saffron_det = {
+        "mode": "multi_metric",
+        "metric_policy": "iut",
+        "multiplicity": "saffron",
+        "alpha": 0.005469,
+        "harm_alpha": 0.005469,
+        "metrics": [
+            {"name": "acc", "mode": "superiority", "p": round(saffron_p, 6), "p_effective": round(saffron_p, 6), "passed": True, "rejected": False},
+        ],
+        "winning_metrics": ["acc"],
+        "blocking_metrics": [],
+        "rejected_metrics": [],
+    }
+    saffron_after = apply_merged_fdr_step_to_detail(
+        saffron_det,
+        {
+            "algorithm": "saffron",
+            "target_alpha": 0.05,
+            "alpha": saffron_alpha,
+            "alpha_fragment": 0.005469,
+            "step": 12,
+            "fdr_hat": 0.05,
+            "discoveries": 1,
+            "discovered": True,
+            "metric_p_effective": {"acc": saffron_p},
+        },
+    )
+    assert saffron_after["metrics"][0]["passed"] is True
+    assert saffron_after["blocking_metrics"] == []
+    assert saffron_after["winning_metrics"] == ["acc"]
+
+    # 3) Negated ordered scope not(tags.context >= 4) must NOT match object-valued context tags
+    ast_not = parse_scope("not(tags.context >= 4)")
+    assert eval_scope(ast_not, {"tags": {"context": {"source": "chat"}}}) is False
+    assert eval_scope(ast_not, {"tags": {"context": 6}}) is False
+    assert eval_scope(ast_not, {"tags": {"context": 2}}) is True
+
+    b_f = tmp_path / "b_neg.jsonl"
+    c_f = tmp_path / "c_neg.jsonl"
+    rows_b = [{"id": "n0", "scores": {"acc": 0.0}, "tags": {"context": 6}}] + [
+        {"id": f"obj{i}", "scores": {"acc": 0.0}, "tags": {"context": {"source": "chat"}}}
+        for i in range(20)
+    ]
+    rows_c = [{"id": "n0", "scores": {"acc": 1.0}, "tags": {"context": 6}}] + [
+        {"id": f"obj{i}", "scores": {"acc": 1.0}, "tags": {"context": {"source": "chat"}}}
+        for i in range(20)
+    ]
+    b_f.write_text("\n".join(json.dumps(r) for r in rows_b) + "\n", encoding="utf-8")
+    c_f.write_text("\n".join(json.dumps(r) for r in rows_c) + "\n", encoding="utf-8")
+    d_neg = compare_runs(
+        b_f,
+        c_f,
+        scope="not(tags.context >= 4)",
+        metrics=["acc:superiority"],
+    )
+    assert d_neg.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d_neg.detail["region_n"] == 0
+
+
+
 
 
 

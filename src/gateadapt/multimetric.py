@@ -943,6 +943,10 @@ def evaluate_multi_metric(
             "alpha": look_alpha,
             "e": e_fdr if math.isfinite(e_fdr) else 1e300,
             "e_threshold": round(e_thresh_base, 6) if math.isfinite(e_thresh_base) else "inf",
+            "metric_e": {
+                sp.name: (raw_e_val[sp.name] if math.isfinite(raw_e_val[sp.name]) else "inf")
+                for sp in norm_specs
+            },
             "discovered": discovered,
             "scope_corrected": False,
             "step": pool.steps,
@@ -973,6 +977,7 @@ def evaluate_multi_metric(
             "target_alpha": alpha,
             "alpha": look_alpha,
             "p": p_fdr,
+            "metric_p_effective": {sp.name: float(raw_p_eff[sp.name]) for sp in norm_specs},
             "discovered": discovered,
             "scope_corrected": False,
             "step": pool.steps,

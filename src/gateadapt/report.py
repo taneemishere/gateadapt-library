@@ -340,9 +340,16 @@ def format_markdown(
                     if m["mode"] == "non_inferior"
                     else "superiority"
                 )
-                lo, hi = m["ci"]
-                lvl = m.get("ci_level", 0.95) * 100
-                ci_cell = f"{lvl:g}% `[{lo:+.3f}, {hi:+.3f}]`"
+                if "ci" in m:
+                    lo, hi = m["ci"]
+                    lvl = m.get("ci_level", 0.95) * 100
+                    ci_cell = f"{lvl:g}% `[{lo:+.3f}, {hi:+.3f}]`"
+                elif "ci_fragment" in m:
+                    lo, hi = m["ci_fragment"]
+                    lvl = m.get("ci_level_fragment", 0.95) * 100
+                    ci_cell = f"{lvl:g}% `[{lo:+.3f}, {hi:+.3f}]` (fragment)"
+                else:
+                    ci_cell = "-"
                 if is_elond:
                     ev = m.get("e", 0.0)
                     ev_s = "∞" if ev == "inf" else f"{float(ev):.3f}"
