@@ -55,7 +55,7 @@ from .ledger import (
 )
 from .models import Decision, LifecycleState, Mutation, Task, Verdict
 from .multiplicity import ELOND, SAFFRON, AlphaPool, OnlineFDRPool
-from .scope import infer_spec
+from .scope import infer_spec, missing_fields_for_eval
 from .scope import validate as validate_scope
 from .stats import (
     MIN_NI_MARGIN,
@@ -1267,6 +1267,21 @@ def audit_multi_metric_runs(
             raise InputError(
                 f"cannot evaluate stored scope {mut.scope_text or mut.scope_ast!r} for artifact {artifact_id!r} "
                 f"on audit logs ({'; '.join(scope_errs)}); pass tasks=... (--tasks) supplying task tags"
+            )
+        missing_by_task: list[tuple[str, list[str]]] = []
+        for t in ordered_tasks:
+            miss = missing_fields_for_eval(mut.scope_ast, t.features)
+            if miss:
+                missing_by_task.append((t.id, miss))
+        if missing_by_task:
+            all_missing_fields = sorted({f for _, fs in missing_by_task for f in fs})
+            shown_ids = ", ".join(repr(tid) for tid, _ in missing_by_task[:5])
+            more = f" (+{len(missing_by_task) - 5} more)" if len(missing_by_task) > 5 else ""
+            raise InputError(
+                f"cannot evaluate stored scope {mut.scope_text or mut.scope_ast!r} for artifact {artifact_id!r}: "
+                f"{len(missing_by_task)} audit task(s) are missing required scope field(s) "
+                f"{', '.join(repr(f) for f in all_missing_fields)}: {shown_ids}{more}; "
+                "pass tasks=... (--tasks) with matching task metadata"
             )
 
     metric_results, meta_pairs = _measure_multi_metric_stage(

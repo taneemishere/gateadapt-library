@@ -1142,5 +1142,102 @@ def test_pr9_round4_filtered_audit_orphan_only_and_empty_ledger_artifact_error(t
     assert rc == 2
 
 
+def test_pr9_partially_tagged_audit_panel_rejects_missing_scope_fields(tmp_path: Path):
+    """Partially tagged audit logs must fail closed when scope depends on a missing tag."""
+    from gateadapt.ledger import committed_from_ledger
+    from gateadapt.scope import missing_fields_for_eval
+    from gateadapt.scope import parse as parse_scope
+
+    ledger = tmp_path / "neg_scoped.jsonl"
+    tasks_file = tmp_path / "tasks.jsonl"
+    b_dev = tmp_path / "b_dev.jsonl"
+    c_dev = tmp_path / "c_dev.jsonl"
+    b_aud = tmp_path / "b_aud.jsonl"
+    c_aud = tmp_path / "c_aud.jsonl"
+
+    tasks = [
+        {"id": f"r{i}", "tags": {"type": "refusal"}} for i in range(20)
+    ] + [
+        {"id": f"o{i}", "tags": {"type": "other"}} for i in range(25)
+    ]
+    tasks_file.write_text("\n".join(json.dumps(t) for t in tasks) + "\n", encoding="utf-8")
+
+    b_dev.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 0.0 if t["id"].startswith("r") else 0.5, "faith": 1.0}})
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_dev.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 1.0 if t["id"].startswith("r") else 0.5, "faith": 1.0}})
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    d_commit = compare_runs(
+        b_dev,
+        c_dev,
+        tasks=tasks_file,
+        scope='tags.type != "other"',
+        metrics=["acc:superiority", "faith:non-inferior:0.20"],
+        artifact_id="neg-scoped-mm",
+        ledger_path=ledger,
+    )
+    assert d_commit.verdict == Verdict.COMMIT
+
+    # Audit panel: in-scope refusal tasks stay healthy (1 -> 1), while 25 out-of-scope
+    # tasks regress (1 -> 0) and omit `type` tags from the audit export.
+    b_aud.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "id": t["id"],
+                    "scores": {"acc": 1.0, "faith": 1.0},
+                    **({"tags": {"type": "refusal"}} if t["id"].startswith("r") else {}),
+                }
+            )
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_aud.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "id": t["id"],
+                    "scores": {"acc": 1.0 if t["id"].startswith("r") else 0.0, "faith": 1.0},
+                    **({"tags": {"type": "refusal"}} if t["id"].startswith("r") else {}),
+                }
+            )
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Without complete task metadata, audit must fail closed naming affected IDs and MUST NOT revoke.
+    with pytest.raises(InputError, match=r"missing required scope field.*'tags\.type'.*'o0'"):
+        audit_multi_metric_runs(ledger, "neg-scoped-mm", b_aud, c_aud)
+    assert [m.id for m in committed_from_ledger(ledger)] == ["neg-scoped-mm"]
+
+    # With complete task metadata supplied via tasks=, out-of-scope rows are excluded and artifact stays committed.
+    d_aud = audit_multi_metric_runs(ledger, "neg-scoped-mm", b_aud, c_aud, tasks=tasks_file)
+    assert d_aud.verdict == Verdict.COMMIT
+    assert d_aud.detail["n"] == 20
+    assert [m.id for m in committed_from_ledger(ledger)] == ["neg-scoped-mm"]
+
+    # Compound predicates: short-circuited missing fields do not block evaluation, dependent ones do.
+    and_ast = parse_scope('and(tags.domain == "acme", tags.type != "other")')
+    assert missing_fields_for_eval(and_ast, {"tags": {"domain": "other"}}) == []
+    assert missing_fields_for_eval(and_ast, {"tags": {"domain": "acme"}}) == ["tags.type"]
+    not_ast = parse_scope('not(tags.type == "other")')
+    assert missing_fields_for_eval(not_ast, {"tags": {}}) == ["tags.type"]
+
+
 
 

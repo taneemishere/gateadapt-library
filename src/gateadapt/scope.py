@@ -82,6 +82,65 @@ def evaluate(node: Any, features: dict[str, Any]) -> bool:
     raise InputError(f"unknown scope op {head!r}")
 
 
+def _eval_three_valued(node: Any, features: dict[str, Any]) -> tuple[bool | None, list[str]]:
+    """Kleene three-valued scope evaluation.
+
+    Returns ``(result, missing_fields)`` where ``result`` is ``True`` or
+    ``False`` when the outcome is determined by present fields, or ``None``
+    when the outcome depends on one or more missing (``None``) fields.
+    """
+    head = node[0]
+    if head == "all":
+        return True, []
+    if head == "and":
+        missing: list[str] = []
+        unknown = False
+        for child in node[1:]:
+            val, child_missing = _eval_three_valued(child, features)
+            if val is False:
+                return False, []
+            if val is None:
+                unknown = True
+                for field_name in child_missing:
+                    if field_name not in missing:
+                        missing.append(field_name)
+        if unknown:
+            return None, missing
+        return True, []
+    if head == "or":
+        missing = []
+        unknown = False
+        for child in node[1:]:
+            val, child_missing = _eval_three_valued(child, features)
+            if val is True:
+                return True, []
+            if val is None:
+                unknown = True
+                for field_name in child_missing:
+                    if field_name not in missing:
+                        missing.append(field_name)
+        if unknown:
+            return None, missing
+        return False, []
+    if head == "not":
+        val, child_missing = _eval_three_valued(node[1], features)
+        if val is None:
+            return None, child_missing
+        return (not val), []
+    if head not in _OPS:
+        raise InputError(f"unknown scope op {head!r}")
+    field_name = node[1]
+    if _get(features, field_name) is None:
+        return None, [field_name]
+    return evaluate(node, features), []
+
+
+def missing_fields_for_eval(node: Any, features: dict[str, Any]) -> list[str]:
+    """Return missing field names that affect evaluating ``node`` on ``features``."""
+    val, missing = _eval_three_valued(node, features)
+    return missing if val is None else []
+
+
 def _type_ok(value: Any, ftype: type) -> bool:
     """Feature values: numeric fields accept int/float (never bool);
     everything else must match exactly."""
