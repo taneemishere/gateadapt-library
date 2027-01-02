@@ -1221,7 +1221,7 @@ def test_pr9_partially_tagged_audit_panel_rejects_missing_scope_fields(tmp_path:
     )
 
     # Without complete task metadata, audit must fail closed naming affected IDs and MUST NOT revoke.
-    with pytest.raises(InputError, match=r"missing required scope field.*'tags\.type'.*'o0'"):
+    with pytest.raises(InputError, match=r"missing or incompatible required scope field.*'tags\.type'.*'o0'"):
         audit_multi_metric_runs(ledger, "neg-scoped-mm", b_aud, c_aud)
     assert [m.id for m in committed_from_ledger(ledger)] == ["neg-scoped-mm"]
 
@@ -1237,6 +1237,244 @@ def test_pr9_partially_tagged_audit_panel_rejects_missing_scope_fields(tmp_path:
     assert missing_fields_for_eval(and_ast, {"tags": {"domain": "acme"}}) == ["tags.type"]
     not_ast = parse_scope('not(tags.type == "other")')
     assert missing_fields_for_eval(not_ast, {"tags": {}}) == ["tags.type"]
+
+
+def test_expert_blocker1_elond_merge_recomputes_e_threshold_and_winning_metrics(tmp_path: Path):
+    """e-LOND ledger merge must recompute e_threshold, per-metric passed, and winning_metrics."""
+    ledger = tmp_path / "elond_merge.jsonl"
+    frag_dir = tmp_path / "frags"
+    frag_dir.mkdir()
+
+    # On n=50 binary tasks: 9 wins gives E = 121.80 (clears step-1 cutoff 45.72,
+    # FAILS step-2 cutoff 138.58); 12 wins gives E = 822.28 (clears 2 * 138.58 = 277.16);
+    # 10 wins gives E = 228.93 (mean (228.93 + 121.80)/2 = 175.37 clears 138.58,
+    # but 228.93 fails 2 * 138.58 -> composite_mean_only = True, winning_metrics = []).
+    r_null = _make_pair([0.0] * 50, [0.0] * 50, prefix="n")
+    r_strong = _make_pair([0.0] * 50, [1.0 if i < 12 else 0.0 for i in range(50)], prefix="m")
+    r_weak = _make_pair([0.0] * 50, [1.0 if i < 9 else 0.0 for i in range(50)], prefix="m")
+
+    policy_arg = "holm"
+    # Fragment 1: abstains at step 1 -> advances step to 2 (|R| = 0, cutoff jumps 45.72 -> 138.58)
+    frag1: dict = {}
+    d1 = evaluate_multi_metric(
+        {"strong": r_null, "weak": r_null},
+        ["strong:superiority", "weak:superiority"],
+        metric_policy=policy_arg,
+        multiplicity="e_lond",
+        alpha=0.05,
+        artifact_id="pr-abstain",
+        family="elond-holm-fam",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag1,
+    )
+    assert d1.verdict == Verdict.ABSTAIN_WITH_RECORD
+    frag1["pr_number"] = 1
+    f1 = frag_dir / "f1.json"
+    write_fragment(f1, frag1)
+
+    # Fragment 2: evaluated concurrently at step 1 -> BOTH strong and weak pass step-1 e-Holm (cutoff ~45.72)
+    frag2: dict = {}
+    d2 = evaluate_multi_metric(
+        {"strong": r_strong, "weak": r_weak},
+        ["strong:superiority", "weak:superiority"],
+        metric_policy=policy_arg,
+        multiplicity="e_lond",
+        alpha=0.05,
+        artifact_id="pr-mixed-wins",
+        family="elond-holm-fam",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag2,
+    )
+    assert d2.verdict == Verdict.COMMIT
+    assert d2.detail["winning_metrics"] == ["strong", "weak"]
+    assert d2.detail["e_threshold"] < 50.0
+    m2_before = {m["name"]: m for m in d2.detail["metrics"]}
+    assert m2_before["weak"]["passed"] is True
+    frag2["pr_number"] = 2
+    f2 = frag_dir / "f2.json"
+    write_fragment(f2, frag2)
+
+    res = merge_fragments(ledger, [f1, f2])
+    assert len(res["merged"]) == 2
+    assert len(res["refused"]) == 0
+
+    events = read_ledger(ledger)
+    v2 = [ev for ev in events if ev.get("event") == "verdict" and ev["artifact"]["id"] == "pr-mixed-wins"][-1]
+    det = v2["detail"]
+    m2_after = {m["name"]: m for m in det["metrics"]}
+    # Step-2 cutoff is ~138.58; composite mean still clears, strong clears 2*138.58, weak FAILS 138.58
+    assert det["e_threshold"] > 130.0
+    assert det["fdr_step"]["e_threshold"] == det["e_threshold"]
+    assert m2_after["strong"]["passed"] is True
+    assert m2_after["strong"]["e_threshold"] > 260.0
+    assert m2_after["weak"]["passed"] is False
+    assert m2_after["weak"]["e_threshold"] > 130.0
+    assert det["winning_metrics"] == ["strong"]
+    assert "ci_fragment" in m2_after["strong"]
+
+    # Also verify mean-only transition on merge: when neither metric clears 2*cutoff_merged
+    # individually, winning_metrics becomes [] and composite_mean_only becomes True.
+    ledger2 = tmp_path / "elond_mean_only.jsonl"
+    frag_dir2 = tmp_path / "frags2"
+    frag_dir2.mkdir()
+    r_mid = _make_pair([0.0] * 50, [1.0 if i < 10 else 0.0 for i in range(50)], prefix="m")
+    f_a: dict = {}
+    evaluate_multi_metric(
+        {"m1": r_null, "m2": r_null},
+        ["m1:superiority", "m2:superiority"],
+        metric_policy=policy_arg,
+        multiplicity="e_lond",
+        alpha=0.05,
+        artifact_id="pr-a",
+        family="elond-mean-fam",
+        ledger_path=ledger2,
+        ledger_read_only=True,
+        fragment_out=f_a,
+    )
+    f_a["pr_number"] = 1
+    fa_p = frag_dir2 / "fa.json"
+    write_fragment(fa_p, f_a)
+    f_b: dict = {}
+    d_b = evaluate_multi_metric(
+        {"m1": r_mid, "m2": r_weak},
+        ["m1:superiority", "m2:superiority"],
+        metric_policy=policy_arg,
+        multiplicity="e_lond",
+        alpha=0.05,
+        artifact_id="pr-b",
+        family="elond-mean-fam",
+        ledger_path=ledger2,
+        ledger_read_only=True,
+        fragment_out=f_b,
+    )
+    assert d_b.verdict == Verdict.COMMIT
+    assert d_b.detail["winning_metrics"] == ["m1", "m2"]
+    f_b["pr_number"] = 2
+    fb_p = frag_dir2 / "fb.json"
+    write_fragment(fb_p, f_b)
+    res2 = merge_fragments(ledger2, [fa_p, fb_p])
+    assert len(res2["merged"]) == 2
+    ev_b = [ev for ev in read_ledger(ledger2) if ev.get("event") == "verdict" and ev["artifact"]["id"] == "pr-b"][-1]
+    mb_after = {m["name"]: m for m in ev_b["detail"]["metrics"]}
+    assert ev_b["detail"]["winning_metrics"] == []
+    assert ev_b["detail"]["composite_mean_only"] is True
+    assert mb_after["m1"]["passed"] is False
+    assert mb_after["m2"]["passed"] is False
+
+
+def test_expert_blocker2_scoped_audit_excluded_row_with_dict_tag_does_not_crash(tmp_path: Path):
+    """Excluded rows with missing tag + dict tag compared to int must not raise TypeError."""
+    from gateadapt.scope import evaluate as eval_scope
+    from gateadapt.scope import parse as parse_scope
+
+    # Direct scope.evaluate safety on dict tag vs ordered int comparison
+    ast = parse_scope('and(tags.kind == "retrieval", tags.context >= 4, tags.domain == "acme")')
+    assert eval_scope(ast, {"tags": {"context": {"source": "chat"}, "domain": "other"}}) is False
+
+    ledger = tmp_path / "dict_scope.jsonl"
+    tasks_file = tmp_path / "tasks.jsonl"
+    b_dev = tmp_path / "b_dev.jsonl"
+    c_dev = tmp_path / "c_dev.jsonl"
+    b_aud = tmp_path / "b_aud.jsonl"
+    c_aud = tmp_path / "c_aud.jsonl"
+
+    dev_tasks = [
+        {"id": f"r{i}", "tags": {"kind": "retrieval", "context": 6, "domain": "acme"}} for i in range(20)
+    ] + [
+        {"id": f"o{i}", "tags": {"kind": "other", "context": 1, "domain": "other"}} for i in range(10)
+    ]
+    tasks_file.write_text("\n".join(json.dumps(t) for t in dev_tasks) + "\n", encoding="utf-8")
+    b_dev.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 0.0 if t["id"].startswith("r") else 0.5, "faith": 1.0}})
+            for t in dev_tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_dev.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 1.0 if t["id"].startswith("r") else 0.5, "faith": 1.0}})
+            for t in dev_tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    d_commit = compare_runs(
+        b_dev,
+        c_dev,
+        tasks=tasks_file,
+        scope='and(tags.kind == "retrieval", tags.context >= 4, tags.domain == "acme")',
+        metrics=["acc:superiority", "faith:non-inferior:0.20"],
+        artifact_id="retrieval-mm",
+        ledger_path=ledger,
+    )
+    assert d_commit.verdict == Verdict.COMMIT
+
+    # Audit panel: 20 healthy in-scope tasks + 10 excluded tasks missing `kind`,
+    # with dict `context: {"source": "chat"}` and `domain: "other"` (regressing scores).
+    aud_rows_b = [
+        {"id": f"r{i}", "scores": {"acc": 1.0, "faith": 1.0}, "tags": {"kind": "retrieval", "context": 6, "domain": "acme"}}
+        for i in range(20)
+    ] + [
+        {"id": f"x{i}", "scores": {"acc": 1.0, "faith": 1.0}, "tags": {"context": {"source": "chat"}, "domain": "other"}}
+        for i in range(10)
+    ]
+    aud_rows_c = [
+        {"id": f"r{i}", "scores": {"acc": 1.0, "faith": 1.0}, "tags": {"kind": "retrieval", "context": 6, "domain": "acme"}}
+        for i in range(20)
+    ] + [
+        {"id": f"x{i}", "scores": {"acc": 0.0, "faith": 0.0}, "tags": {"context": {"source": "chat"}, "domain": "other"}}
+        for i in range(10)
+    ]
+    b_aud.write_text("\n".join(json.dumps(r) for r in aud_rows_b) + "\n", encoding="utf-8")
+    c_aud.write_text("\n".join(json.dumps(r) for r in aud_rows_c) + "\n", encoding="utf-8")
+
+    # Must NOT raise TypeError; excluded rows are ignored and healthy artifact stays committed.
+    d_aud = audit_multi_metric_runs(ledger, "retrieval-mm", b_aud, c_aud)
+    assert d_aud.verdict == Verdict.COMMIT
+    assert d_aud.detail["n"] == 20
+
+    # When incompatible dict metadata prevents deciding (other siblings are True), fail closed with InputError.
+    aud_rows_b[-1]["tags"] = {"kind": "retrieval", "context": {"source": "chat"}, "domain": "acme"}
+    aud_rows_c[-1]["tags"] = {"kind": "retrieval", "context": {"source": "chat"}, "domain": "acme"}
+    b_aud.write_text("\n".join(json.dumps(r) for r in aud_rows_b) + "\n", encoding="utf-8")
+    c_aud.write_text("\n".join(json.dumps(r) for r in aud_rows_c) + "\n", encoding="utf-8")
+    with pytest.raises(InputError, match=r"missing or incompatible required scope field.*'tags\.context'.*'x9'"):
+        audit_multi_metric_runs(ledger, "retrieval-mm", b_aud, c_aud)
+
+
+def test_expert_small_fixes_ci95_exact_and_junit_skipped_duplicate(tmp_path: Path):
+    """ci95 is omitted at alpha=0.0500008, and JUnit pass+skipped duplicate fails without --trials."""
+    b_f = tmp_path / "b.jsonl"
+    c_f = tmp_path / "c.jsonl"
+    b_f.write_text("\n".join(json.dumps({"id": f"t{i}", "score": 0.0}) for i in range(20)) + "\n", encoding="utf-8")
+    c_f.write_text("\n".join(json.dumps({"id": f"t{i}", "score": 1.0}) for i in range(20)) + "\n", encoding="utf-8")
+
+    d_exact = compare_runs(b_f, c_f, alpha=0.05)
+    assert "ci95" in d_exact.detail
+
+    d_near = compare_runs(b_f, c_f, alpha=0.0500008)
+    assert "ci95" not in d_near.detail
+
+    # JUnit pass + skipped duplicate with same classname::name must raise InputError unless --trials
+    xml_dup = tmp_path / "dup_skip.xml"
+    xml_dup.write_text(
+        '<?xml version="1.0"?>\n<testsuite name="pytest">\n'
+        '  <testcase classname="t" name="c0" />\n'
+        '  <testcase classname="t" name="c0"><skipped message="rerun" /></testcase>\n'
+        "</testsuite>\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="duplicate JUnit testcase"):
+        load_eval_run(xml_dup, fmt="junit", junit_trials=False)
+    # With junit_trials=True, duplicate is allowed and skipped entry is dropped
+    rows = load_eval_run(xml_dup, fmt="junit", junit_trials=True)
+    assert list(rows.keys()) == ["t::c0"]
+    assert rows["t::c0"].score == 1.0
+
 
 
 

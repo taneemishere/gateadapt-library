@@ -69,7 +69,7 @@ def evaluate(node: Any, features: dict[str, Any]) -> bool:
         return value != node[2]
     if head == "in":
         return value in node[2]
-    if value is None or isinstance(value, bool | str):
+    if not isinstance(value, _NUMERIC) or isinstance(value, bool):
         return False
     if head == "lt":
         return value < node[2]
@@ -130,7 +130,12 @@ def _eval_three_valued(node: Any, features: dict[str, Any]) -> tuple[bool | None
     if head not in _OPS:
         raise InputError(f"unknown scope op {head!r}")
     field_name = node[1]
-    if _get(features, field_name) is None:
+    value = _get(features, field_name)
+    if value is None:
+        return None, [field_name]
+    if head in ("lt", "le", "gt", "ge") and (
+        not isinstance(value, _NUMERIC) or isinstance(value, bool)
+    ):
         return None, [field_name]
     return evaluate(node, features), []
 

@@ -194,7 +194,7 @@ inputs:
     required: false
     default: "false"
   fail-on:
-    description: "Exit policy: 'abstain' (default), 'reject', or 'never' (shadow mode)"
+    description: "Exit policy: 'reject' (default when unset and fail-on-abstain is false; warns on abstain), 'abstain' (fail with exit 3 on abstain), or 'never' (shadow mode)"
     required: false
     default: ""
   max-cost:

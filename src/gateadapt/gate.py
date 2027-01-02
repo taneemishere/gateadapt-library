@@ -38,6 +38,7 @@ from .ledger import (
     NON_DEFERABLE_REASONS,
     _append,
     append_event,
+    apply_merged_fdr_step_to_detail,
     build_fragment,
     check_panel_overlap,
     committed_from_ledger,
@@ -1709,7 +1710,7 @@ class Gate:
             base_detail["flipped"] = flipped
         # Deprecated alias kept ONLY when ci_level == 0.95 (scheduled for removal in v1.0.0);
         # omitted whenever ci_level != 0.95 so scripts never silently misread a non-95% interval.
-        if abs(ci_level1 - 0.95) < 1e-6:
+        if ci_level1 == 0.95:
             base_detail["ci95"] = base_detail["ci"]
 
         gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
@@ -1896,7 +1897,7 @@ class Gate:
                     base_detail["flipped"] = flipped2
                 else:
                     base_detail.pop("flipped", None)
-                if abs(ci_level2 - 0.95) < 1e-6:
+                if ci_level2 == 0.95:
                     base_detail["ci95"] = base_detail["ci"]
                 else:
                     base_detail.pop("ci95", None)
@@ -2175,21 +2176,7 @@ class Gate:
                             ]
                             if upd_steps:
                                 last_step = upd_steps[-1]
-                                merged_a = float(last_step["alpha"])
-                                frag_a = float(
-                                    last_step.get("alpha_fragment", detail.get("alpha", merged_a))
-                                )
-                                detail["alpha"] = round(merged_a, 6)
-                                detail["fdr_hat"] = last_step.get("fdr_hat")
-                                detail["fdr_step_index"] = last_step.get("step")
-                                if abs(merged_a - frag_a) > 1e-12:
-                                    detail["alpha_fragment"] = round(frag_a, 6)
-                                    detail["alpha_recomputed_on_merge"] = True
-                                    if "ci" in detail:
-                                        detail["ci_fragment"] = detail.pop("ci")
-                                    if "ci_level" in detail:
-                                        detail["ci_level_fragment"] = detail.pop("ci_level")
-                                    detail.pop("ci95", None)
+                                detail = apply_merged_fdr_step_to_detail(detail, last_step)
                     else:
                         st = pools_from_ledger(self.ledger_path).get(fam)
                         live_spent = st["spent"] if st is not None else 0.0

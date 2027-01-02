@@ -42,6 +42,7 @@ from .errors import InputError
 from .guardrails import Guardrails, evaluate_guardrails, validate_telemetry_completeness
 from .ledger import (
     _append,
+    apply_merged_fdr_step_to_detail,
     build_fragment,
     check_panel_overlap,
     committed_from_ledger,
@@ -1053,9 +1054,9 @@ def evaluate_multi_metric(
                 ]
                 if upd_steps:
                     last_step = upd_steps[-1]
-                    detail["alpha"] = round(float(last_step["alpha"]), 6)
-                    detail["fdr_hat"] = last_step.get("fdr_hat")
-                    detail["fdr_step_index"] = last_step.get("step")
+                    updated_det = apply_merged_fdr_step_to_detail(detail, last_step)
+                    detail.clear()
+                    detail.update(updated_det)
             else:
                 st = pools_from_ledger(ledger_path).get(fam_name)
                 spent_now = st["spent"] if st is not None else 0.0
@@ -1279,7 +1280,7 @@ def audit_multi_metric_runs(
             more = f" (+{len(missing_by_task) - 5} more)" if len(missing_by_task) > 5 else ""
             raise InputError(
                 f"cannot evaluate stored scope {mut.scope_text or mut.scope_ast!r} for artifact {artifact_id!r}: "
-                f"{len(missing_by_task)} audit task(s) are missing required scope field(s) "
+                f"{len(missing_by_task)} audit task(s) have missing or incompatible required scope field(s) "
                 f"{', '.join(repr(f) for f in all_missing_fields)}: {shown_ids}{more}; "
                 "pass tasks=... (--tasks) with matching task metadata"
             )

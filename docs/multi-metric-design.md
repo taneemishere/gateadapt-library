@@ -49,7 +49,7 @@ Testing all $K = S + G$ metrics for regression at unadjusted $\alpha_t$ would in
 
 ### D. Assumptions & Limitations
 
-- **Component validity inheritance:** Within-PR IUT and Holm-Bonferroni preserve exact finite-sample validity whenever their component tests are finite-sample valid (superiority under per-task arm exchangeability, continuous and multi-trial betting NI). Where a component uses mixed binary non-inferiority, it inherits the Tango score approximation.
+- **Component validity inheritance:** Within-PR IUT and Holm-Bonferroni preserve exact finite-sample validity whenever their component tests are finite-sample valid (superiority under per-task arm exchangeability, exact Clopper-Pearson zero-win/zero-loss binary NI, and Waudby-Smith & Ramdas diversified betting NI on mixed binary, continuous, and multi-trial per-item panels). Only aggregate-count inputs without per-item rows fall back to the Tango score approximation (binary) or Maurer-Pontil empirical Bernstein (continuous).
 - **Cross-PR dependence under `SAFFRON`:** IUT and Holm handle arbitrary **within-PR** correlation across metrics on the same tasks. Cross-PR independence across sequential PRs remains the same documented `SAFFRON` assumption (Ramdas et al., 2018; Zrnic et al., 2021) benchmarked in [`benchmarks/online-fdr/`](../benchmarks/online-fdr/README.md).
 - **Upfront input validation:** Every configured metric must cover identical task IDs with finite scores in `[0, 1]` (failing closed with exit code `2` naming missing IDs before any family alpha is spent). Unbiased `pass@k` and `pass^k` are reported only for binary multi-trial metrics.
 

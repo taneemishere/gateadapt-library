@@ -1324,6 +1324,7 @@ def _load_junit(
     grouped_scores: dict[str, list[float]] = {}
     grouped_lat: dict[str, list[float]] = {}
     grouped_tags: dict[str, dict[str, Any]] = {}
+    seen_ids: set[str] = set()
 
     for suite in suites:
         suite_name = (suite.attrib.get("name") or "").strip()
@@ -1335,17 +1336,18 @@ def _load_junit(
             if not name:
                 raise InputError(f"{path}: <testcase> is missing required 'name' attribute")
             tid = f"{classname}::{name}" if classname else name
+            if tid in seen_ids and not trials:
+                raise InputError(
+                    f"{path}: duplicate JUnit testcase {tid!r} (likely pytest reruns); "
+                    "pass --trials to treat repeated testcases as multi-trial observations"
+                )
+            seen_ids.add(tid)
 
             child_tags = {c.tag.split("}", 1)[-1].lower() for c in tc}
             if "skipped" in child_tags:
                 continue
 
             score = 0.0 if ("failure" in child_tags or "error" in child_tags) else 1.0
-            if tid in grouped_scores and not trials:
-                raise InputError(
-                    f"{path}: duplicate JUnit testcase {tid!r} (likely pytest reruns); "
-                    "pass --trials to treat repeated testcases as multi-trial observations"
-                )
             grouped_scores.setdefault(tid, []).append(score)
 
             if tid not in grouped_tags:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from collections.abc import Iterator, Sequence
@@ -420,10 +421,207 @@ def validate_and_apply_fdr_steps(
         upd["step"] = pool.steps
         upd["fdr_hat"] = round(pool.fdp_hat, 6)
         upd["discoveries"] = pool.discoveries
+        if algo == "e_lond":
+            e_thresh_now = (1.0 / alpha_now) if alpha_now > 0.0 else math.inf
+            upd["e_threshold"] = (
+                round(e_thresh_now, 6) if math.isfinite(e_thresh_now) else "inf"
+            )
+            if abs(alpha_now - alpha_ev) > 1e-12 and "e_threshold" in ev:
+                upd["e_threshold_fragment"] = ev["e_threshold"]
         if abs(alpha_now - alpha_ev) > 1e-12:
             upd["alpha_fragment"] = alpha_ev
         updated_steps.append(upd)
     return True, {"updated_steps": updated_steps}
+
+
+def apply_merged_fdr_step_to_detail(
+    detail: dict[str, Any],
+    last_fdr_step: dict[str, Any],
+) -> dict[str, Any]:
+    """Rewrite a verdict ``detail`` dict to reflect an authoritative merged ``fdr_step``.
+
+    Updates ``alpha``, ``fdr_step``, ``fdr_hat``, ``fdr_step_index``, and (for
+    ``e_lond``) ``e_threshold``. When ``alpha`` changed on merge or lock
+    revalidation, flags stale fragment CIs and recomputes multi-metric per-metric
+    thresholds, ``passed`` flags, ``winning_metrics``, ``blocking_metrics``, and
+    ``composite_mean_only`` against the merged level.
+    """
+    det = dict(detail)
+    merged_alpha = float(last_fdr_step["alpha"])
+    frag_alpha = float(last_fdr_step.get("alpha_fragment", det.get("alpha", merged_alpha)))
+    algo = str(last_fdr_step.get("algorithm", "saffron"))
+    alpha_changed = abs(merged_alpha - frag_alpha) > 1e-12
+
+    det["alpha"] = round(merged_alpha, 6)
+    e_thresh_now = (1.0 / merged_alpha) if merged_alpha > 0.0 else math.inf
+    e_thresh_val: float | str = (
+        round(e_thresh_now, 6) if math.isfinite(e_thresh_now) else "inf"
+    )
+    if algo == "e_lond":
+        if alpha_changed and "e_threshold" in det:
+            det["e_threshold_fragment"] = det["e_threshold"]
+        det["e_threshold"] = e_thresh_val
+
+    if alpha_changed:
+        det["alpha_fragment"] = round(frag_alpha, 6)
+        det["alpha_recomputed_on_merge"] = True
+        if "ci" in det:
+            det["ci_fragment"] = det.pop("ci")
+        if "ci_level" in det:
+            det["ci_level_fragment"] = det.pop("ci_level")
+        det.pop("ci95", None)
+
+    fstep_det = dict(det.get("fdr_step") or {})
+    fstep_det.update({
+        "algorithm": algo,
+        "target_alpha": last_fdr_step.get("target_alpha"),
+        "alpha": round(merged_alpha, 6),
+        "step": last_fdr_step.get("step"),
+        "fdr_hat": last_fdr_step.get("fdr_hat"),
+        "discoveries": last_fdr_step.get("discoveries"),
+        "discovered": last_fdr_step.get("discovered"),
+    })
+    if algo == "e_lond":
+        fstep_det["e_threshold"] = e_thresh_val
+    if "alpha_fragment" in last_fdr_step:
+        fstep_det["alpha_fragment"] = round(frag_alpha, 6)
+    det["fdr_step"] = fstep_det
+    det["fdr_hat"] = last_fdr_step.get("fdr_hat")
+    det["fdr_step_index"] = last_fdr_step.get("step")
+
+    if alpha_changed and det.get("mode") == "multi_metric" and isinstance(det.get("metrics"), list):
+        policy = str(det.get("metric_policy", "iut"))
+        raw_metrics = det["metrics"]
+        metrics_list: list[Any] = [
+            dict(ent) if isinstance(ent, dict) else ent for ent in raw_metrics
+        ]
+        by_name: dict[str, dict[str, Any]] = {
+            str(ent["name"]): ent
+            for ent in metrics_list
+            if isinstance(ent, dict) and "name" in ent
+        }
+        dict_names = list(by_name.keys())
+        sup_names = [k for k in dict_names if by_name[k].get("mode") != "non_inferior"]
+        ni_names = [k for k in dict_names if by_name[k].get("mode") == "non_inferior"]
+
+        if dict_names:
+            det["harm_alpha"] = round(merged_alpha / len(dict_names), 6)
+
+        for nm in dict_names:
+            ent = by_name[nm]
+            if "ci" in ent:
+                ent["ci_fragment"] = ent.pop("ci")
+            if "ci_level" in ent:
+                ent["ci_level_fragment"] = ent.pop("ci_level")
+
+        if algo == "e_lond":
+            def _e_num(ent: dict[str, Any]) -> float:
+                raw_e = ent.get("e", 0.0)
+                return math.inf if raw_e == "inf" else float(raw_e)
+
+            for nm in ni_names:
+                ent = by_name[nm]
+                ev_num = _e_num(ent)
+                ent["e_threshold"] = e_thresh_val
+                ent["alpha_threshold"] = round(merged_alpha, 6)
+                ent["passed"] = (math.isinf(ev_num) and merged_alpha > 0.0) or (
+                    ev_num * merged_alpha >= 1.0 - 1e-12
+                )
+            if policy == "iut":
+                for nm in sup_names:
+                    ent = by_name[nm]
+                    ev_num = _e_num(ent)
+                    ent["e_threshold"] = e_thresh_val
+                    ent["alpha_threshold"] = round(merged_alpha, 6)
+                    ent["passed"] = (math.isinf(ev_num) and merged_alpha > 0.0) or (
+                        ev_num * merged_alpha >= 1.0 - 1e-12
+                    )
+                det["winning_metrics"] = [nm for nm in dict_names if by_name[nm].get("passed")]
+                det["blocking_metrics"] = [nm for nm in dict_names if not by_name[nm].get("passed")]
+            else:
+                n_sup = len(sup_names)
+                ordered_sup = sorted(sup_names, key=lambda nm: (-_e_num(by_name[nm]), nm))
+                step_open = True
+                for rank, nm in enumerate(ordered_sup):
+                    mult_factor = n_sup - rank
+                    ev_num = _e_num(by_name[nm])
+                    e_req = mult_factor * e_thresh_now
+                    passed = step_open and (
+                        (math.isinf(ev_num) and merged_alpha > 0.0)
+                        or (ev_num * merged_alpha >= mult_factor - 1e-12)
+                    )
+                    if not passed:
+                        step_open = False
+                    ent = by_name[nm]
+                    ent["holm_rank"] = rank + 1
+                    ent["e_threshold"] = round(e_req, 6) if math.isfinite(e_req) else "inf"
+                    ent["alpha_threshold"] = round(merged_alpha / mult_factor, 6)
+                    ent["passed"] = passed
+                winning = [nm for nm in sup_names if by_name[nm].get("passed")]
+                ni_blocking = [nm for nm in ni_names if not by_name[nm].get("passed")]
+                sup_es = [_e_num(by_name[nm]) for nm in sup_names]
+                e_sup_mean = (
+                    math.inf
+                    if any(math.isinf(v) for v in sup_es)
+                    else (sum(sup_es) / n_sup if n_sup else 0.0)
+                )
+                sup_mean_passes = (math.isinf(e_sup_mean) and merged_alpha > 0.0) or (
+                    e_sup_mean * merged_alpha >= 1.0 - 1e-12
+                )
+                sup_blocking = [] if sup_mean_passes else list(sup_names)
+                det["winning_metrics"] = winning
+                det["blocking_metrics"] = ni_blocking + sup_blocking
+                gate_passed = (len(ni_blocking) == 0) and sup_mean_passes
+                if gate_passed and not winning:
+                    det["composite_mean_only"] = True
+                    det["winning_metrics_note"] = (
+                        "at least one superiority metric won (mean e-value cleared 1/alpha_t), "
+                        "but no individual metric cleared e-Holm step-down"
+                    )
+                else:
+                    det.pop("composite_mean_only", None)
+                    det.pop("winning_metrics_note", None)
+        else:
+            for nm in ni_names:
+                ent = by_name[nm]
+                p_eff = float(ent.get("p_effective", 1.0))
+                ent["alpha_threshold"] = round(merged_alpha / 2.0, 6)
+                ent["alpha_two_sided"] = round(merged_alpha, 6)
+                ent["passed"] = p_eff < merged_alpha
+            if policy == "iut":
+                for nm in sup_names:
+                    ent = by_name[nm]
+                    p_pos = float(ent.get("p_effective", 1.0))
+                    ent["alpha_threshold"] = round(merged_alpha, 6)
+                    ent["passed"] = p_pos < merged_alpha
+                det["winning_metrics"] = [nm for nm in dict_names if by_name[nm].get("passed")]
+                det["blocking_metrics"] = [nm for nm in dict_names if not by_name[nm].get("passed")]
+            else:
+                n_sup = len(sup_names)
+                ordered_sup = sorted(
+                    sup_names, key=lambda nm: (float(by_name[nm].get("p_effective", 1.0)), nm)
+                )
+                step_open = True
+                for rank, nm in enumerate(ordered_sup):
+                    mult_factor = n_sup - rank
+                    p_pos = float(by_name[nm].get("p_effective", 1.0))
+                    thresh = merged_alpha / mult_factor
+                    passed = step_open and (p_pos < thresh)
+                    if not passed:
+                        step_open = False
+                    ent = by_name[nm]
+                    ent["holm_rank"] = rank + 1
+                    ent["alpha_threshold"] = round(thresh, 6)
+                    ent["passed"] = passed
+                winning = [nm for nm in sup_names if by_name[nm].get("passed")]
+                ni_blocking = [nm for nm in ni_names if not by_name[nm].get("passed")]
+                sup_blocking = [] if winning else list(sup_names)
+                det["winning_metrics"] = winning
+                det["blocking_metrics"] = ni_blocking + sup_blocking
+
+        det["metrics"] = metrics_list
+
+    return det
 
 
 def policies_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
@@ -851,34 +1049,7 @@ def merge_fragments(
                         det = dict(ev_copy["detail"])
                         det.pop("provisional", None)
                         if last_fdr_step is not None:
-                            merged_alpha = float(last_fdr_step["alpha"])
-                            frag_alpha = float(
-                                last_fdr_step.get("alpha_fragment", det.get("alpha", merged_alpha))
-                            )
-                            det["alpha"] = round(merged_alpha, 6)
-                            if abs(merged_alpha - frag_alpha) > 1e-12:
-                                det["alpha_fragment"] = round(frag_alpha, 6)
-                                det["alpha_recomputed_on_merge"] = True
-                                if "ci" in det:
-                                    det["ci_fragment"] = det.pop("ci")
-                                if "ci_level" in det:
-                                    det["ci_level_fragment"] = det.pop("ci_level")
-                                det.pop("ci95", None)
-                            fstep_det = dict(det.get("fdr_step") or {})
-                            fstep_det.update({
-                                "algorithm": last_fdr_step.get("algorithm", "saffron"),
-                                "target_alpha": last_fdr_step.get("target_alpha"),
-                                "alpha": round(merged_alpha, 6),
-                                "step": last_fdr_step.get("step"),
-                                "fdr_hat": last_fdr_step.get("fdr_hat"),
-                                "discoveries": last_fdr_step.get("discoveries"),
-                                "discovered": last_fdr_step.get("discovered"),
-                            })
-                            if "alpha_fragment" in last_fdr_step:
-                                fstep_det["alpha_fragment"] = round(frag_alpha, 6)
-                            det["fdr_step"] = fstep_det
-                            det["fdr_hat"] = last_fdr_step.get("fdr_hat")
-                            det["fdr_step_index"] = last_fdr_step.get("step")
+                            det = apply_merged_fdr_step_to_detail(det, last_fdr_step)
                         if panel_overlap_info is not None:
                             det["panel_overlap"] = panel_overlap_info
                         ev_copy["detail"] = det
