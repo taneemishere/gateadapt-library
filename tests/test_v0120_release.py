@@ -1062,13 +1062,57 @@ def test_pr9_round4_filtered_audit_orphan_only_and_empty_ledger_artifact_error(t
 
     g2_aud = Gate(run=drifted_run2, dev=dev, probe=probe, draws=1, ledger_path=str(ledger2))
     decs2 = g2_aud.audit({}, artifact_ids=["A", "B", "C"])
-    rev2 = {d.artifact_id for d in decs2 if d.detail.get("status") == "revoked"}
+    rev_decs2 = [d for d in decs2 if d.detail.get("status") == "revoked"]
+    rev2 = {d.artifact_id for d in rev_decs2}
     # Selected A (drift harm) and selected conflicting pair (B, C) are revoked;
+    # every revocation decision carries state_after == "revoked";
     # unselected conflicting pair (D, E) remains untouched!
     assert {"A", "B", "C"}.issubset(rev2)
+    assert all(d.detail.get("state_after") == "revoked" for d in rev_decs2)
     assert "D" not in rev2
     assert "E" not in rev2
     assert {"D", "E"}.issubset({m.id for m in g2_aud.committed})
+
+    # Also verify immediate orphan cleanup after a pairwise conflict prevents an orphan from
+    # later conflicting with and revoking an innocent selected artifact F!
+    ledger3 = tmp_path / "orphan_immediate.jsonl"
+
+    def good_run3(task: Task, cfg: dict) -> float:
+        s = 0.05
+        for k in ("a", "b", "c", "dep_b", "f"):
+            if cfg.get(k):
+                s += 0.18
+        return min(1.0, s)
+
+    g3 = Gate(run=good_run3, dev=dev, probe=probe, draws=1, ledger_path=str(ledger3))
+    assert g3.admit({}, Mutation(id="A", patch={"a": True}, scope="all")).verdict == Verdict.COMMIT
+    assert g3.admit({}, Mutation(id="B", patch={"b": True}, scope="all")).verdict == Verdict.COMMIT
+    assert g3.admit({}, Mutation(id="C", patch={"c": True}, scope="all")).verdict == Verdict.COMMIT
+    assert g3.admit({}, Mutation(id="dep_b", patch={"dep_b": True}, scope="all", partner="B")).verdict == Verdict.COMMIT
+    assert g3.admit({}, Mutation(id="F", patch={"f": True}, scope="all")).verdict == Verdict.COMMIT
+
+    def drifted_run3(task: Task, cfg: dict) -> float:
+        s = 0.5
+        if cfg.get("a"):
+            s -= 0.4
+        for k in ("b", "c", "dep_b", "f"):
+            if cfg.get(k):
+                s += 0.12
+        if task.id.startswith("p"):
+            if cfg.get("b") and cfg.get("c"):
+                s -= 0.45
+            if cfg.get("dep_b") and cfg.get("f"):
+                s -= 0.45
+        return max(0.0, min(1.0, s))
+
+    g3_aud = Gate(run=drifted_run3, dev=dev, probe=probe, draws=1, ledger_path=str(ledger3))
+    decs3 = g3_aud.audit({}, artifact_ids=["A", "B", "C", "dep_b", "F"])
+    rev3 = {d.artifact_id for d in decs3 if d.detail.get("status") == "revoked"}
+    # A revoked for drift, B+C revoked for conflict, dep_b immediately revoked as orphan of B ->
+    # so dep_b never gets paired with F, leaving innocent F committed!
+    assert {"A", "B", "C", "dep_b"}.issubset(rev3)
+    assert "F" not in rev3
+    assert [m.id for m in g3_aud.committed] == ["F"]
 
     # CLI `audit --artifact missing-id` on an empty ledger MUST exit 2 (input error), not 0!
     empty_ledger = tmp_path / "empty.jsonl"

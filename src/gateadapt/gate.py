@@ -1436,8 +1436,8 @@ class Gate:
                                         },
                                     )
                                 )
+                        events.extend(self._revoke_orphans())
                         break
-        events.extend(self._revoke_orphans())
         return events
 
     def _retry_deferred(
@@ -2494,15 +2494,19 @@ class Gate:
             )
             for ev in post_evs:
                 if ev["event"] == "revoke":
+                    rev_detail: dict[str, Any] = {
+                        "status": "revoked",
+                        "state_after": LifecycleState.REVOKED.value,
+                        "reason": ev["reason"],
+                        **(ev.get("detail") or {}),
+                    }
+                    if self.ledger_read_only:
+                        rev_detail["provisional"] = True
                     decisions.append(
                         Decision(
                             artifact_id=ev["artifact_id"],
                             verdict=Verdict.REJECT,
-                            detail={
-                                "status": "revoked",
-                                "reason": ev["reason"],
-                                **(ev.get("detail") or {}),
-                            },
+                            detail=rev_detail,
                         )
                     )
         self.surface.flush()
