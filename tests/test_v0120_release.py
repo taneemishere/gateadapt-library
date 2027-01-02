@@ -1024,13 +1024,51 @@ def test_pr9_round4_filtered_audit_orphan_only_and_empty_ledger_artifact_error(t
     decs = g_aud.audit({}, artifact_ids=["A"])
     revoked_ids = {d.artifact_id for d in decs if d.detail.get("status") == "revoked"}
     # A is revoked for drift harm, and dep_a is revoked as an orphan because partner A left;
-    # B and C must NOT be revoked during a filtered audit of A!
+    # unselected B and C must NOT be revoked during a filtered audit of [A]!
     assert "A" in revoked_ids
     assert "dep_a" in revoked_ids
     assert "B" not in revoked_ids
     assert "C" not in revoked_ids
     remaining = {m.id for m in g_aud.committed}
     assert {"B", "C"}.issubset(remaining)
+
+    # Now also test selecting a conflicting pair [A, B, C] alongside an UNSELECTED conflicting pair (D, E):
+    ledger2 = tmp_path / "filt_pair.jsonl"
+
+    def good_run2(task: Task, cfg: dict) -> float:
+        s = 0.05
+        for k in ("a", "b", "c", "d", "e"):
+            if cfg.get(k):
+                s += 0.18
+        return min(1.0, s)
+
+    g2 = Gate(run=good_run2, dev=dev, probe=probe, draws=1, ledger_path=str(ledger2))
+    for mid, key in (("A", "a"), ("B", "b"), ("C", "c"), ("D", "d"), ("E", "e")):
+        assert g2.admit({}, Mutation(id=mid, patch={key: True}, scope="all")).verdict == Verdict.COMMIT
+
+    def drifted_run2(task: Task, cfg: dict) -> float:
+        s = 0.5
+        if cfg.get("a"):
+            s -= 0.4
+        for k in ("b", "c", "d", "e"):
+            if cfg.get(k):
+                s += 0.12
+        if task.id.startswith("p"):
+            if cfg.get("b") and cfg.get("c"):
+                s -= 0.45
+            if cfg.get("d") and cfg.get("e"):
+                s -= 0.45
+        return max(0.0, min(1.0, s))
+
+    g2_aud = Gate(run=drifted_run2, dev=dev, probe=probe, draws=1, ledger_path=str(ledger2))
+    decs2 = g2_aud.audit({}, artifact_ids=["A", "B", "C"])
+    rev2 = {d.artifact_id for d in decs2 if d.detail.get("status") == "revoked"}
+    # Selected A (drift harm) and selected conflicting pair (B, C) are revoked;
+    # unselected conflicting pair (D, E) remains untouched!
+    assert {"A", "B", "C"}.issubset(rev2)
+    assert "D" not in rev2
+    assert "E" not in rev2
+    assert {"D", "E"}.issubset({m.id for m in g2_aud.committed})
 
     # CLI `audit --artifact missing-id` on an empty ledger MUST exit 2 (input error), not 0!
     empty_ledger = tmp_path / "empty.jsonl"

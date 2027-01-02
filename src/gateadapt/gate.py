@@ -1371,14 +1371,24 @@ class Gate:
         return events
 
     def _lifecycle_probe(
-        self, base_config: dict, rng: random.Random
+        self,
+        base_config: dict,
+        rng: random.Random,
+        *,
+        selected_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """After every commit: orphan check (a conditional artifact whose
         partner left the set is revoked), then the pairwise interaction probe
        , joint gains become interaction detections, joint harms revoke the
-        artifact whose effect inverted. Runs on the fresh probe deck."""
+        artifact whose effect inverted. Runs on the fresh probe deck.
+
+        When `selected_ids` is provided (filtered audit), pairwise probing is
+        restricted to pairs whose members are both in `selected_ids`, while
+        orphan cleanup still covers the full committed set."""
         events: list[dict[str, Any]] = self._revoke_orphans()
-        live = list(self.committed)
+        live = [
+            m for m in self.committed if selected_ids is None or m.id in selected_ids
+        ]
         for i, x in enumerate(live):
             for y in live[i + 1 :]:
                 live_ids = {m.id for m in self.committed}
@@ -1427,6 +1437,7 @@ class Gate:
                                     )
                                 )
                         break
+        events.extend(self._revoke_orphans())
         return events
 
     def _retry_deferred(
@@ -2475,12 +2486,11 @@ class Gate:
             )
         if any(d.detail.get("status") == "revoked" for d in decisions):
             # a revoked partner can orphan a conditional artifact; for filtered
-            # audits run only orphan cleanup so unrelated unselected pairs are
-            # never probed or revoked outside the selection
-            post_evs = (
-                self._revoke_orphans()
-                if artifact_ids is not None
-                else self._lifecycle_probe(base_config, self._rng("post-audit"))
+            # audits restrict pairwise probing to pairs entirely within the
+            # selection while running orphan cleanup across the full committed set
+            sel = {m.id for m in targets} if artifact_ids is not None else None
+            post_evs = self._lifecycle_probe(
+                base_config, self._rng("post-audit"), selected_ids=sel
             )
             for ev in post_evs:
                 if ev["event"] == "revoke":
