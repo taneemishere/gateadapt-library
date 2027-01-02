@@ -188,7 +188,7 @@ class Gate:
         spec: FeatureSpec | None = None,
         workers: int = 1,
         mode: str = "superiority",
-        margin: float = 0.02,
+        margin: float | None = None,
         guardrails: Guardrails | None = None,
         trials: int = 1,
         budget_usd: float | None = None,
@@ -240,18 +240,21 @@ class Gate:
             (self.bounds[1] - self.bounds[0]) if self.bounds is not None else 1.0
         )
         self._scores_pre_normalized: bool = bool(_scores_pre_normalized)
-        if isinstance(margin, bool):
-            raise InputError(
-                f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
-            )
-        try:
-            margin_f = float(margin)
-        except (TypeError, ValueError) as e:
-            raise InputError(
-                f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
-            ) from e
-        if self.bounds is not None and not self._scores_pre_normalized:
-            margin_f = margin_f / self._bounds_span
+        if margin is None:
+            margin_f = 0.02
+        else:
+            if isinstance(margin, bool):
+                raise InputError(
+                    f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
+                )
+            try:
+                margin_f = float(margin)
+            except (TypeError, ValueError) as e:
+                raise InputError(
+                    f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
+                ) from e
+            if self.bounds is not None and not self._scores_pre_normalized:
+                margin_f = margin_f / self._bounds_span
         if norm_mode == "non_inferior" and (
             not math.isfinite(margin_f) or not (MIN_NI_MARGIN <= margin_f < 1.0)
         ):
@@ -2265,6 +2268,22 @@ class Gate:
           `ABSTAIN_WITH_RECORD` decision (`status='unaudited_multi_metric'`)
           instead of silently skipping it or crashing single-metric audits."""
         pool = tasks or self.dev.items
+        gate_bounds = self.bounds if self.bounds is not None else (0.0, 1.0)
+        for m in list(self.committed):
+            stored = self._artifact_policies.get(m.id)
+            if stored is None or str(stored.get("mode", "superiority")) == "multi_metric":
+                continue
+            expected_bounds = (
+                parse_bounds(stored["bounds"]) if stored.get("bounds") is not None else (0.0, 1.0)
+            )
+            if expected_bounds != gate_bounds:
+                raise InputError(
+                    f"artifact {m.id!r} was admitted with score bounds "
+                    f"[{expected_bounds[0]:g}, {expected_bounds[1]:g}], but audit Gate is "
+                    f"configured with [{gate_bounds[0]:g}, {gate_bounds[1]:g}]; "
+                    f"pass bounds={expected_bounds} (--bounds {expected_bounds[0]:g}:{expected_bounds[1]:g}) "
+                    "so audit scores and stored margins use the same scale"
+                )
         decisions: list[Decision] = []
         for m in list(self.committed):
             rng = self._rng(f"reaudit-{m.id}")
@@ -2329,7 +2348,7 @@ class Gate:
                 pol_bounds = (
                     parse_bounds(stored["bounds"])
                     if stored.get("bounds") is not None
-                    else self.bounds
+                    else None
                 )
                 pol_span = (pol_bounds[1] - pol_bounds[0]) if pol_bounds is not None else 1.0
                 pol_margin_raw = float(stored.get("margin", 0.02 * pol_span))

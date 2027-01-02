@@ -897,3 +897,51 @@ def test_pr9_fix6_and_fix7_readonly_audit_and_markdown_on_unaudited_multimetric(
     assert "unaudited" in md.lower()
     assert ledger.read_bytes() == before_bytes
 
+
+def test_pr9_round2_bounds_mismatch_audit_small_range_default_margin_and_no_junit_audit_multi(
+    tmp_path: Path,
+):
+    """Verify the 3 round-2 PR #9 findings:
+    1) Gate.audit fails fast before any revocation if stored bounds != Gate bounds.
+    2) Omitting margin with a small live range (e.g. bounds=(0, 0.01)) uses 2% of span (0.0002).
+    3) audit_multi_metric_runs rejects fmt='junit' cleanly.
+    """
+    ledger = tmp_path / "b_audit.jsonl"
+    tasks = [Task(id=f"t{i}", tags={}) for i in range(40)]
+
+    # 1) Admit on 1..5 rubric, then try auditing without matching --bounds -> must raise InputError before measuring
+    g1 = Gate(
+        run=lambda t, cfg: 4.0 if cfg.get("v2") else 2.0,
+        dev=tasks,
+        draws=1,
+        bounds=(1.0, 5.0),
+        ledger_path=str(ledger),
+    )
+    assert g1.admit({}, Mutation(id="rubric-m", patch={"v2": True}, scope="all")).verdict == Verdict.COMMIT
+
+    g_mismatch = Gate(
+        run=lambda t, cfg: 4.0 if cfg.get("v2") else 2.0,
+        dev=tasks,
+        draws=1,
+        ledger_path=str(ledger),
+    )
+    with pytest.raises(InputError, match=r"score bounds \[1, 5\]"):
+        g_mismatch.audit({})
+
+    # 2) Small live score range (0, 0.01) with omitted margin defaults to 0.02 normalized (= 0.0002 raw)
+    g_small = Gate(
+        run=lambda t, cfg: 0.005,
+        dev=[Task(id=f"s{i}", tags={}) for i in range(100)],
+        draws=1,
+        mode="non_inferior",
+        bounds=(0.0, 0.01),
+    )
+    assert g_small.margin == pytest.approx(0.02)
+    d_small = g_small.admit({}, Mutation(id="small-range", patch={"v2": True}, scope="all"))
+    assert d_small.detail["margin"] == pytest.approx(0.0002)
+
+    # 3) audit_multi_metric_runs rejects fmt='junit' clearly
+    with pytest.raises(InputError, match="format 'junit'"):
+        audit_multi_metric_runs(ledger, "rubric-m", tmp_path / "b.xml", tmp_path / "c.xml", fmt="junit")
+
+

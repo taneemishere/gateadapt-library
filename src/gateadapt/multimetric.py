@@ -1216,8 +1216,6 @@ def audit_multi_metric_runs(
     alpha: float = 0.05,
     min_n: int = 8,
     pass_k: int | None = None,
-    junit_trials: bool = False,
-    junit_time_as_latency: bool = False,
     ledger_read_only: bool = False,
 ) -> Decision:
     """File-based re-audit of a committed multi-metric artifact.
@@ -1229,6 +1227,11 @@ def audit_multi_metric_runs(
     """
     from .adapters import _load_multi_metric_stage, _measure_multi_metric_stage
 
+    if fmt == "junit":
+        raise InputError(
+            "format 'junit' carries one pass/fail outcome per testcase and cannot supply "
+            "named multi-metric scores; use jsonl, csv, inspect, promptfoo, or harbor"
+        )
     policies = policies_from_ledger(ledger_path)
     stored = policies.get(artifact_id)
     if stored is None or stored.get("mode") != "multi_metric":
@@ -1257,8 +1260,6 @@ def audit_multi_metric_runs(
         tag_map,
         label="audit",
         intersect=intersect,
-        junit_trials=junit_trials,
-        junit_time_as_latency=junit_time_as_latency,
     )
     if mut.scope_ast is not None and mut.scope_ast != ("all",):
         scope_errs = validate_scope(mut.scope_ast, infer_spec(ordered_tasks))
