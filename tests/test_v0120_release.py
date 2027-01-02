@@ -1688,6 +1688,168 @@ def test_expert_round2_full_precision_replay_and_negated_object_scope(tmp_path: 
     assert d_neg.detail["region_n"] == 0
 
 
+def test_expert_round3_saffron_tie_refused_and_legacy_holm_p_adjusted_preserved(tmp_path: Path):
+    """SAFFRON replay requires strict p < alpha_now at exact ties, and older fragments keep p_adjusted."""
+    from gateadapt.ledger import (
+        apply_merged_fdr_step_to_detail,
+        validate_and_apply_fdr_steps,
+    )
+    from gateadapt.multiplicity import SAFFRON, _gamma
+
+    # 1) Exact tie: p == alpha_now == 1/256 (0.00390625)
+    # Pick target_alpha so SAFFRON step 2 (after 1 non-candidate p=1.0) yields exact alpha_now = 1/256.
+    # Step 2 alpha = (0.25 * target_alpha) * (_GAMMA_C / 2**1.6)
+
+    tie_p = 1.0 / 256.0  # 0.00390625 (exact binary sign-flip p-value for 9 wins, 0 losses)
+    target_alpha = tie_p / (0.25 * _gamma(2))
+    assert 0.0 < target_alpha < 1.0
+
+    pool = SAFFRON(alpha=target_alpha)
+    pool.observe(1.0, discovered=False)
+    alpha_step2 = pool.peek_alpha()
+    assert alpha_step2 == pytest.approx(tie_p, rel=0.0, abs=1e-15)
+    # Force exact IEEE equality at the tie
+    exact_tie_p = alpha_step2
+
+    ok, info = validate_and_apply_fdr_steps(
+        pool,
+        target_alpha,
+        [
+            {
+                "event": "fdr_step",
+                "family": "tie-fam",
+                "algorithm": "saffron",
+                "target_alpha": target_alpha,
+                "alpha": target_alpha * 0.25 * _gamma(1),
+                "p": exact_tie_p,
+                "discovered": True,
+                "scope_corrected": False,
+            }
+        ],
+    )
+    assert ok is False
+    assert info["reason"] == "fdr_level_changed"
+    assert pool.discoveries == 0
+
+    # End-to-end reproduction with real evaluate_multi_metric:
+    # 9 wins, 0 losses, 11 ties -> exact sign-test p = 2 * 2^-9 = 1/256 = 0.00390625 == alpha_step2.
+    ledger = tmp_path / "tie_ledger.jsonl"
+    f1_p = tmp_path / "f1.json"
+    f2_p = tmp_path / "f2.json"
+    r_null = _make_pair([0.0] * 20, [0.0] * 20, prefix="t")
+    r_tie = _make_pair([0.0] * 20, [1.0 if i < 9 else 0.0 for i in range(20)], prefix="t")
+
+    frag1: dict = {}
+    d_null = evaluate_multi_metric(
+        {"acc": r_null},
+        ["acc:superiority"],
+        metric_policy="iut",
+        multiplicity="saffron",
+        alpha=target_alpha,
+        artifact_id="pr-null",
+        family="tie-fam",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag1,
+    )
+    assert d_null.verdict == Verdict.ABSTAIN_WITH_RECORD
+    frag1["pr_number"] = 1
+    write_fragment(f1_p, frag1)
+
+    frag2: dict = {}
+    d_tie_step1 = evaluate_multi_metric(
+        {"acc": r_tie},
+        ["acc:superiority"],
+        metric_policy="iut",
+        multiplicity="saffron",
+        alpha=target_alpha,
+        artifact_id="pr-tie",
+        family="tie-fam",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag2,
+    )
+    assert d_tie_step1.verdict == Verdict.COMMIT
+    frag2["pr_number"] = 2
+    write_fragment(f2_p, frag2)
+
+    mres = merge_fragments(ledger, [f1_p, f2_p])
+    assert len(mres["merged"]) == 1
+    assert len(mres["refused"]) == 1
+    assert mres["refused"][0]["reason"] == "fdr_level_changed"
+
+    # Fresh run at step 2 (after pr-null is merged) must likewise abstain with acc blocking
+    d_tie_fresh_step2 = evaluate_multi_metric(
+        {"acc": r_tie},
+        ["acc:superiority"],
+        metric_policy="iut",
+        multiplicity="saffron",
+        alpha=target_alpha,
+        artifact_id="pr-tie-fresh",
+        family="tie-fam",
+        ledger_path=ledger,
+        ledger_read_only=True,
+    )
+    assert d_tie_fresh_step2.verdict == Verdict.ABSTAIN_WITH_RECORD
+    assert d_tie_fresh_step2.detail["blocking_metrics"] == ["acc"]
+
+    # 2) Older SAFFRON Holm fragment without metric_p_effective preserves stored p_adjusted (0.000805, not 0.000804)
+    legacy_det = {
+        "mode": "multi_metric",
+        "metric_policy": "holm",
+        "multiplicity": "saffron",
+        "alpha": 0.005469,
+        "harm_alpha": 0.005469,
+        "metrics": [
+            {
+                "name": "m1",
+                "mode": "superiority",
+                "p": 0.000402,
+                "p_effective": 0.000402,
+                "p_adjusted": 0.000805,
+                "holm_rank": 1,
+                "passed": True,
+                "rejected": False,
+            },
+            {
+                "name": "m2",
+                "mode": "superiority",
+                "p": 0.01,
+                "p_effective": 0.01,
+                "p_adjusted": 0.01,
+                "holm_rank": 2,
+                "passed": False,
+                "rejected": False,
+            },
+        ],
+        "winning_metrics": ["m1"],
+        "blocking_metrics": [],
+        "rejected_metrics": [],
+    }
+    legacy_after = apply_merged_fdr_step_to_detail(
+        legacy_det,
+        {
+            "algorithm": "saffron",
+            "target_alpha": 0.05,
+            "alpha": 0.0018,
+            "alpha_fragment": 0.005469,
+            "step": 2,
+            "fdr_hat": 0.05,
+            "discoveries": 1,
+            "discovered": True,
+            # Intentionally NO metric_p_effective (older fragment)
+        },
+    )
+    by_nm = {m["name"]: m for m in legacy_after["metrics"]}
+    assert by_nm["m1"]["p_adjusted"] == 0.000805
+    assert by_nm["m1"]["holm_rank"] == 1
+    assert by_nm["m1"]["passed"] is True
+    assert by_nm["m2"]["p_adjusted"] == 0.01
+    assert by_nm["m2"]["holm_rank"] == 2
+    assert by_nm["m2"]["passed"] is False
+
+
+
 
 
 

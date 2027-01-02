@@ -345,7 +345,7 @@ def validate_and_apply_fdr_steps(
     - a `scope_corrected` step's authoritative `alpha_now` dropped below the
       threshold `alpha` it was evaluated at (subgroup + gap tests need fresh
       re-evaluation); or
-    - a `discovered=True` step no longer clears `alpha_now` (`p > alpha_now`
+    - a `discovered=True` step no longer clears `alpha_now` (`p >= alpha_now`
       for SAFFRON/ADDIS, or `e < 1 / alpha_now` for e-LOND).
     """
     snap = pool.snapshot()
@@ -406,7 +406,7 @@ def validate_and_apply_fdr_steps(
                     "alpha_now": round(alpha_now, 6),
                     "scope_corrected": True,
                 }
-            if disc_ev and p_ev > alpha_now + 1e-12:
+            if disc_ev and not (p_ev < alpha_now):
                 pool.restore(snap)
                 return False, {
                     "reason": "fdr_level_changed",
@@ -608,7 +608,15 @@ def apply_merged_fdr_step_to_detail(
                 det["blocking_metrics"] = [nm for nm in dict_names if not by_name[nm].get("passed")]
             else:
                 n_sup = len(sup_names)
-                ordered_sup = sorted(sup_names, key=lambda nm: (_p_num(nm), nm))
+                has_full_p = all(nm in raw_metric_p for nm in sup_names)
+                if not has_full_p and all(
+                    isinstance(by_name[nm].get("holm_rank"), int) for nm in sup_names
+                ):
+                    ordered_sup = sorted(
+                        sup_names, key=lambda nm: (int(by_name[nm]["holm_rank"]), nm)
+                    )
+                else:
+                    ordered_sup = sorted(sup_names, key=lambda nm: (_p_num(nm), nm))
                 running_adj = 0.0
                 step_open = True
                 for rank, nm in enumerate(ordered_sup):
@@ -621,8 +629,10 @@ def apply_merged_fdr_step_to_detail(
                     if not passed:
                         step_open = False
                     ent = by_name[nm]
-                    ent["p_adjusted"] = round(adj_p, 6)
-                    ent["holm_rank"] = rank + 1
+                    if has_full_p or "p_adjusted" not in ent:
+                        ent["p_adjusted"] = round(adj_p, 6)
+                    if has_full_p or "holm_rank" not in ent:
+                        ent["holm_rank"] = rank + 1
                     ent["alpha_threshold"] = round(thresh, 6)
                     ent["passed"] = passed
                 winning = [nm for nm in sup_names if by_name[nm].get("passed")]
@@ -893,7 +903,7 @@ def merge_fragments(
     - AlphaPool fragments that no longer fit the remaining family budget are
       REFUSED without writing any events.
     - SAFFRON / e-LOND fragments are re-decided against the authoritative
-      merge-order `alpha_now` (`p <= alpha_now` or `e >= 1 / alpha_now`),
+      merge-order `alpha_now` (`p < alpha_now` or `e >= 1 / alpha_now`),
       refusing stale commits (`fdr_level_changed`) and writing true merge-order
       `alpha`, `step`, `fdr_hat`, and `discoveries` into `ledger.jsonl`.
     - Under SAFFRON, task-ID overlap is checked against **every** earlier entry
