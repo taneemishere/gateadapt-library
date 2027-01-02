@@ -19,6 +19,14 @@
         "pct_prs_blocked_by_budget": 96.4,
         "power": 0.0233
       },
+      "e_lond": {
+        "empirical_fdr": 0.0,
+        "empirical_fwer": 0.0,
+        "mean_false_commits": 0.0,
+        "mean_true_commits": 0.69,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.115
+      },
       "naive": {
         "empirical_fdr": 0.0509,
         "empirical_fwer": 0.14,
@@ -36,7 +44,54 @@
         "power": 0.2742
       }
     },
-    "regime": "correlated_shared_dev_prs"
+    "regime": "correlated_shared_dev_prs_n60"
+  },
+  "correlated_n24": {
+    "config": {
+      "alpha": 0.05,
+      "corr_weight": 0.8,
+      "n_prs": 60,
+      "n_streams": 200,
+      "n_tasks": 24,
+      "seed": 2029,
+      "true_delta": 0.3,
+      "true_frac": 0.1
+    },
+    "policies": {
+      "alpha_pool": {
+        "empirical_fdr": 0.01,
+        "empirical_fwer": 0.01,
+        "mean_false_commits": 0.02,
+        "mean_true_commits": 0.08,
+        "pct_prs_blocked_by_budget": 96.4,
+        "power": 0.0133
+      },
+      "e_lond": {
+        "empirical_fdr": 0.0033,
+        "empirical_fwer": 0.005,
+        "mean_false_commits": 0.01,
+        "mean_true_commits": 0.03,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.0042
+      },
+      "naive": {
+        "empirical_fdr": 0.043,
+        "empirical_fwer": 0.115,
+        "mean_false_commits": 0.585,
+        "mean_true_commits": 2.7,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.45
+      },
+      "saffron": {
+        "empirical_fdr": 0.0078,
+        "empirical_fwer": 0.02,
+        "mean_false_commits": 0.135,
+        "mean_true_commits": 0.14,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.0233
+      }
+    },
+    "regime": "correlated_shared_dev_prs_n24"
   },
   "independent": {
     "config": {
@@ -58,6 +113,14 @@
         "pct_prs_blocked_by_budget": 96.2,
         "power": 0.0342
       },
+      "e_lond": {
+        "empirical_fdr": 0.0,
+        "empirical_fwer": 0.0,
+        "mean_false_commits": 0.0,
+        "mean_true_commits": 0.74,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.1233
+      },
       "naive": {
         "empirical_fdr": 0.1113,
         "empirical_fwer": 0.535,
@@ -75,6 +138,53 @@
         "power": 0.2783
       }
     },
-    "regime": "independent_prs"
+    "regime": "independent_prs_n60"
+  },
+  "independent_n24": {
+    "config": {
+      "alpha": 0.05,
+      "corr_weight": 0.0,
+      "n_prs": 60,
+      "n_streams": 200,
+      "n_tasks": 24,
+      "seed": 2028,
+      "true_delta": 0.3,
+      "true_frac": 0.1
+    },
+    "policies": {
+      "alpha_pool": {
+        "empirical_fdr": 0.02,
+        "empirical_fwer": 0.02,
+        "mean_false_commits": 0.02,
+        "mean_true_commits": 0.12,
+        "pct_prs_blocked_by_budget": 96.4,
+        "power": 0.0192
+      },
+      "e_lond": {
+        "empirical_fdr": 0.0,
+        "empirical_fwer": 0.0,
+        "mean_false_commits": 0.0,
+        "mean_true_commits": 0.06,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.0092
+      },
+      "naive": {
+        "empirical_fdr": 0.181,
+        "empirical_fwer": 0.465,
+        "mean_false_commits": 0.655,
+        "mean_true_commits": 2.62,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.4367
+      },
+      "saffron": {
+        "empirical_fdr": 0.0,
+        "empirical_fwer": 0.0,
+        "mean_false_commits": 0.0,
+        "mean_true_commits": 0.07,
+        "pct_prs_blocked_by_budget": 0.0,
+        "power": 0.0125
+      }
+    },
+    "regime": "independent_prs_n24"
   }
 }

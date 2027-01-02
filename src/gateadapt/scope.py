@@ -51,17 +51,32 @@ def _get(features: dict[str, Any], field: str) -> Any:
     return cur
 
 
-def evaluate(node: Any, features: dict[str, Any]) -> bool:
-    """Deterministically evaluate a scope AST against item features."""
+def _eval_compat(node: Any, features: dict[str, Any]) -> bool | None:
+    """Evaluate a scope AST, propagating incompatible/missing ordered operands as unknown."""
     head = node[0]
     if head == "all":
         return True
     if head == "and":
-        return all(evaluate(t, features) for t in node[1:])
+        unknown = False
+        for t in node[1:]:
+            res = _eval_compat(t, features)
+            if res is False:
+                return False
+            if res is None:
+                unknown = True
+        return None if unknown else True
     if head == "or":
-        return any(evaluate(t, features) for t in node[1:])
+        unknown = False
+        for t in node[1:]:
+            res = _eval_compat(t, features)
+            if res is True:
+                return True
+            if res is None:
+                unknown = True
+        return None if unknown else False
     if head == "not":
-        return not evaluate(node[1], features)
+        res = _eval_compat(node[1], features)
+        return None if res is None else (not res)
     value = _get(features, node[1])
     if head == "eq":
         return value == node[2]
@@ -69,17 +84,86 @@ def evaluate(node: Any, features: dict[str, Any]) -> bool:
         return value != node[2]
     if head == "in":
         return value in node[2]
-    if value is None or isinstance(value, bool | str):
-        return False
-    if head == "lt":
-        return value < node[2]
-    if head == "le":
-        return value <= node[2]
-    if head == "gt":
-        return value > node[2]
-    if head == "ge":
+    if head in ("lt", "le", "gt", "ge"):
+        if not isinstance(value, _NUMERIC) or isinstance(value, bool):
+            return None
+        if head == "lt":
+            return value < node[2]
+        if head == "le":
+            return value <= node[2]
+        if head == "gt":
+            return value > node[2]
         return value >= node[2]
     raise InputError(f"unknown scope op {head!r}")
+
+
+def evaluate(node: Any, features: dict[str, Any]) -> bool:
+    """Deterministically evaluate a scope AST against item features."""
+    return _eval_compat(node, features) is True
+
+
+def _eval_three_valued(node: Any, features: dict[str, Any]) -> tuple[bool | None, list[str]]:
+    """Kleene three-valued scope evaluation.
+
+    Returns ``(result, missing_fields)`` where ``result`` is ``True`` or
+    ``False`` when the outcome is determined by present fields, or ``None``
+    when the outcome depends on one or more missing (``None``) fields.
+    """
+    head = node[0]
+    if head == "all":
+        return True, []
+    if head == "and":
+        missing: list[str] = []
+        unknown = False
+        for child in node[1:]:
+            val, child_missing = _eval_three_valued(child, features)
+            if val is False:
+                return False, []
+            if val is None:
+                unknown = True
+                for field_name in child_missing:
+                    if field_name not in missing:
+                        missing.append(field_name)
+        if unknown:
+            return None, missing
+        return True, []
+    if head == "or":
+        missing = []
+        unknown = False
+        for child in node[1:]:
+            val, child_missing = _eval_three_valued(child, features)
+            if val is True:
+                return True, []
+            if val is None:
+                unknown = True
+                for field_name in child_missing:
+                    if field_name not in missing:
+                        missing.append(field_name)
+        if unknown:
+            return None, missing
+        return False, []
+    if head == "not":
+        val, child_missing = _eval_three_valued(node[1], features)
+        if val is None:
+            return None, child_missing
+        return (not val), []
+    if head not in _OPS:
+        raise InputError(f"unknown scope op {head!r}")
+    field_name = node[1]
+    value = _get(features, field_name)
+    if value is None:
+        return None, [field_name]
+    if head in ("lt", "le", "gt", "ge") and (
+        not isinstance(value, _NUMERIC) or isinstance(value, bool)
+    ):
+        return None, [field_name]
+    return evaluate(node, features), []
+
+
+def missing_fields_for_eval(node: Any, features: dict[str, Any]) -> list[str]:
+    """Return missing field names that affect evaluating ``node`` on ``features``."""
+    val, missing = _eval_three_valued(node, features)
+    return missing if val is None else []
 
 
 def _type_ok(value: Any, ftype: type) -> bool:

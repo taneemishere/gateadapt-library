@@ -147,7 +147,9 @@ def test_format_markdown_and_flipped_tasks():
     assert "### PR #42" in md
     assert "| `pr-42` | **COMMIT**" in md
     assert "95%" in md
-    assert "flipped tasks: wins:" in md
+    assert "<details>" in md
+    assert "Flipped tasks for <code>pr-42</code>" in md
+    assert "wins: `t0`" in md
     assert "(+2 more)" in md
 
 

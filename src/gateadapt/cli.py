@@ -27,9 +27,10 @@ from .gate import Gate
 from .guardrails import Guardrails
 from .ledger import fragment_key, merge_fragments, write_fragment
 from .models import LifecycleState, Mutation, Verdict
+from .multimetric import audit_multi_metric_runs
 from .replay import format_replay, replay
 from .report import format_json, format_junit, format_markdown
-from .stats import MIN_NI_MARGIN, tasks_needed
+from .stats import MIN_NI_MARGIN, min_exact_n, parse_bounds, tasks_needed
 from .surface import code_fingerprint
 
 EXIT_PASS, EXIT_REJECT, EXIT_INPUT, EXIT_ABSTAIN, EXIT_AGENT = 0, 1, 2, 3, 4
@@ -161,11 +162,13 @@ def _build_gate(args, tasks_role="dev") -> Gate:
         name=name,
         workers=getattr(args, "workers", 1),
         mode=getattr(args, "mode", "superiority"),
-        margin=0.02 if getattr(args, "margin", None) is None else args.margin,
+        margin=getattr(args, "margin", None),
         guardrails=_build_guardrails(args),
         trials=getattr(args, "trials", 1),
         pass_k=getattr(args, "pass_k", None),
         multiplicity=getattr(args, "multiplicity", "alpha_pool"),
+        strict_panel_disjoint=bool(getattr(args, "strict_panel_disjoint", False)),
+        bounds=getattr(args, "bounds", None),
         budget_usd=getattr(args, "budget_usd", None),
         max_call_cost_usd=getattr(args, "max_call_cost_usd", None),
         max_generate_cost_usd=getattr(args, "max_generate_cost_usd", None),
@@ -207,27 +210,101 @@ def _print_verdict(d) -> None:
     det = d.detail
     prov = " (PROVISIONAL — read-only ledger; replayed on merge)" if det.get("provisional") else ""
     print(f"verdict: {d.verdict.value}{prov}")
-    if det.get("mode") == "multi_metric" and "metrics" in det:
-        dev_n = det.get("dev_n", det.get("region_n", 0))
+    mult = det.get("multiplicity")
+    if mult in ("saffron", "e_lond"):
+        fdr_info = det.get("fdr") or {}
+        alg = "e-LOND" if mult == "e_lond" else "SAFFRON"
+        alpha_t = det.get("alpha", fdr_info.get("alpha_t"))
+        target = det.get("fdr_target", fdr_info.get("target_alpha"))
+        fdr_hat = det.get("fdr_hat", fdr_info.get("fdr_hat"))
+        step = det.get("fdr_step_index", fdr_info.get("step"))
+        fparts = [alg]
+        if step is not None:
+            fparts.append(f"step #{step}")
+        if isinstance(alpha_t, int | float):
+            fparts.append(f"α_t {alpha_t:.4f}")
+        if mult == "e_lond" and "e" in det:
+            ev = det["e"]
+            eth = det.get("e_threshold")
+            ev_s = "inf" if ev == "inf" else f"{float(ev):.3f}"
+            eth_s = "inf" if eth == "inf" else (f"{float(eth):.2f}" if isinstance(eth, int | float) else "?")
+            fparts.append(f"E {ev_s} (threshold {eth_s})")
+        if isinstance(target, int | float):
+            fparts.append(f"target FDR {target:g}")
+        if isinstance(fdr_hat, int | float):
+            fparts.append(f"fdr_hat {fdr_hat:.4f}")
+        print("  multiplicity: " + " · ".join(fparts))
+    ov = det.get("panel_overlap")
+    if isinstance(ov, dict):
+        arts = ", ".join(ov.get("overlapping_artifacts", ())[:5])
         print(
-            f"  multi-metric ({det.get('metric_policy', 'iut')}) · "
-            f"region: {det['region_n']}/{dev_n} items · "
-            f"composite p {det['p']:.4f} @ α {det['alpha']:.4f}"
+            f"  WARNING (shared panel overlap under SAFFRON): "
+            f"{ov.get('max_overlap_tasks', 0)} shared tasks "
+            f"({ov.get('max_overlap_ratio', 0.0) * 100:.1f}%) across "
+            f"{ov.get('overlapping_entries', 0)} prior family entries ({arts}); "
+            "consider --multiplicity e-lond or disjoint panels"
         )
+    if det.get("mode") == "multi_metric" and "status" in det and "metrics" in det:
+        rev_m = det.get("revoked_metrics") or []
+        rev_s = f" · revoked: {', '.join(rev_m)}" if rev_m else ""
+        print(
+            f"  multi-metric audit ({det.get('metric_policy', 'iut')}) · "
+            f"status: {det['status']} · n={det.get('n', 0)} · harm α={det.get('harm_alpha', 0.0):.4f}{rev_s}"
+        )
+        for m in det["metrics"]:
+            if not isinstance(m, dict):
+                continue
+            st = "HARM" if m.get("harm") else "OK"
+            mode_s = f"NI -{m['margin']:g}" if m.get("mode") == "non_inferior" else "superiority"
+            p_val = m.get("p_inferiority", m.get("p", 1.0))
+            print(
+                f"    [{st}] {m['name']} ({mode_s}): diff {m.get('diff', 0.0):+.3f}, "
+                f"p {p_val:.4f}, wins {m.get('wins', 0)} losses {m.get('losses', 0)}"
+            )
+    elif det.get("mode") == "multi_metric" and "metrics" in det:
+        dev_n = det.get("dev_n", det.get("region_n", 0))
+        if mult == "e_lond" and "e" in det:
+            ev_s = "inf" if det["e"] == "inf" else f"{float(det['e']):.3f}"
+            eth = det.get("e_threshold")
+            eth_s = "inf" if eth == "inf" else (f"{float(eth):.2f}" if isinstance(eth, int | float) else "?")
+            print(
+                f"  multi-metric ({det.get('metric_policy', 'iut')}, e-LOND) · "
+                f"region: {det['region_n']}/{dev_n} items · "
+                f"composite E {ev_s} vs {eth_s} @ α_t {det['alpha']:.4f}"
+            )
+        else:
+            print(
+                f"  multi-metric ({det.get('metric_policy', 'iut')}) · "
+                f"region: {det['region_n']}/{dev_n} items · "
+                f"composite p {det['p']:.4f} @ α {det['alpha']:.4f}"
+            )
         for m in det["metrics"]:
             status = "REJECT" if m.get("rejected") else ("PASS" if m.get("passed") else "BLOCK")
             mode_s = (
                 f"NI -{m['margin']:g}" if m["mode"] == "non_inferior" else "superiority"
             )
-            p_part = (
-                f"p {m['p']:.4f} (Holm {m['p_adjusted']:.4f} < {m['alpha_threshold']:.4f})"
-                if "p_adjusted" in m
-                else f"p {m['p']:.4f} (α {m['alpha_threshold']:.4f})"
-            )
-            lo, hi = m["ci"]
+            if mult == "e_lond" and "e" in m:
+                ev_s = "inf" if m["e"] == "inf" else f"{float(m['e']):.3f}"
+                eth = m.get("e_threshold")
+                eth_s = "inf" if eth == "inf" else (f"{float(eth):.2f}" if isinstance(eth, int | float) else "?")
+                p_part = f"E {ev_s} (thresh {eth_s}, p {m['p']:.4f})"
+            elif "p_adjusted" in m:
+                p_part = f"p {m['p']:.4f} (Holm {m['p_adjusted']:.4f} < {m['alpha_threshold']:.4f})"
+            elif m["mode"] == "non_inferior":
+                p_part = f"1-sided p_NI {m['p']:.4f} (vs α/2 {m['alpha_threshold']:.4f})"
+            else:
+                p_part = f"p {m['p']:.4f} (α {m['alpha_threshold']:.4f})"
+            if "ci" in m:
+                lo, hi = m["ci"]
+                ci_part = f"CI [{lo:+.3f}, {hi:+.3f}]"
+            elif "ci_fragment" in m:
+                lo, hi = m["ci_fragment"]
+                ci_part = f"fragment CI [{lo:+.3f}, {hi:+.3f}] (stale)"
+            else:
+                ci_part = "CI n/a"
             print(
                 f"    [{status}] {m['name']} ({mode_s}): "
-                f"diff {m['diff']:+.3f}, {p_part}, CI [{lo:+.3f}, {hi:+.3f}], "
+                f"diff {m['diff']:+.3f}, {p_part}, {ci_part}, "
                 f"wins {m['wins']} losses {m['losses']}"
             )
             ni_f = m.get("ni_feasibility")
@@ -245,9 +322,14 @@ def _print_verdict(d) -> None:
             if det.get("decided_by") == "synthesis_pool"
             else f"region: {det['region_n']}/{det['dev_n']} items"
         )
+        p_note = (
+            f"1-sided p_NI {det['p']:.4f} vs α/2 {det['alpha'] / 2:.4f}"
+            if det.get("mode") == "non_inferior" and "alpha" in det and mult != "e_lond"
+            else f"p {det['p']:.4f}"
+        )
         print(
             f"  {where} · "
-            f"paired diff {det['diff']:+.3f} (se {det['diff_se']:.3f}, p {det['p']:.4f}) · "
+            f"paired diff {det['diff']:+.3f} (se {det['diff_se']:.3f}, {p_note}) · "
             f"wins {det['wins']} losses {det['losses']}"
         )
         if "ci" in det:
@@ -348,6 +430,8 @@ def _print_verdict(d) -> None:
         if "pass_power_k" in tr:
             pp = tr["pass_power_k"]
             tparts.append(f"pass^{pp['k']} {pp['cand']:.3f} vs {pp['base']:.3f}")
+        if tr.get("pass_k_skipped_reason"):
+            tparts.append(f"note: {tr['pass_k_skipped_reason']}")
         print("  trials: " + " · ".join(tparts))
     if "transfer_probe" in det:
         print(f"  transfer probe: {det['transfer_probe']}")
@@ -426,6 +510,7 @@ def _emit_single(args, d, *, suite_name: str, title: str, out=None) -> None:
 
 
 def cmd_admit(args) -> int:
+    fail_on = _resolve_fail_on(args)
     with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
         cfg = _load_mapping(args.config)
         mut = _load_mutation(args.mutation)
@@ -435,10 +520,11 @@ def cmd_admit(args) -> int:
         _emit_single(
             args, d, suite_name="gateadapt.admit", title=f"GateAdapt: {d.artifact_id}", out=out
         )
-    return _exit_code([d.verdict], args.abstain_ok)
+    return _exit_code([d.verdict], fail_on=fail_on)
 
 
 def cmd_compare(args) -> int:
+    fail_on = _resolve_fail_on(args)
     with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
         frag_box: dict[str, Any] = {}
         d = compare_runs(
@@ -472,19 +558,41 @@ def cmd_compare(args) -> int:
             multiplicity=getattr(args, "multiplicity", "alpha_pool"),
             metrics=getattr(args, "metric", None),
             metric_policy=getattr(args, "metric_policy", None),
+            bounds=getattr(args, "bounds", None),
+            strict_panel_disjoint=bool(getattr(args, "strict_panel_disjoint", False)),
+            junit_trials=bool(getattr(args, "junit_trials", False)),
+            junit_time_as_latency=bool(getattr(args, "junit_time_as_latency", False)),
         )
         _maybe_write_fragment(args, frag_box or None)
         _emit_single(
             args, d, suite_name="gateadapt.compare", title=f"GateAdapt: {d.artifact_id}", out=out
         )
-    return _exit_code([d.verdict], args.abstain_ok)
+    return _exit_code([d.verdict], fail_on=fail_on)
 
 
-def _exit_code(verdicts: list[Verdict], abstain_ok: bool) -> int:
-    """Reject anywhere fails; otherwise an abstain is unknown, not passed."""
+def _resolve_fail_on(args) -> str:
+    fail_on = getattr(args, "fail_on", None)
+    abstain_ok = bool(getattr(args, "abstain_ok", False))
+    if fail_on is not None and abstain_ok:
+        raise InputError("cannot combine --fail-on with --abstain-ok")
+    if fail_on is not None:
+        return str(fail_on)
+    return "reject" if abstain_ok else "abstain"
+
+
+def _exit_code(verdicts: list[Verdict], abstain_ok: bool = False, *, fail_on: str | None = None) -> int:
+    """Resolve CLI exit code from verdicts and exit policy.
+
+    - fail_on='abstain' (default): REJECT -> 1, ABSTAIN -> 3, COMMIT -> 0
+    - fail_on='reject' (or abstain_ok=True): REJECT -> 1, ABSTAIN -> 0, COMMIT -> 0
+    - fail_on='never': REJECT -> 0, ABSTAIN -> 0, COMMIT -> 0 (shadow/warn-only)
+    """
+    policy = fail_on if fail_on is not None else ("reject" if abstain_ok else "abstain")
+    if policy == "never":
+        return EXIT_PASS
     if Verdict.REJECT in verdicts:
         return EXIT_REJECT
-    if Verdict.ABSTAIN_WITH_RECORD in verdicts and not abstain_ok:
+    if Verdict.ABSTAIN_WITH_RECORD in verdicts and policy == "abstain":
         return EXIT_ABSTAIN
     return EXIT_PASS
 
@@ -502,7 +610,8 @@ def cmd_audit(args) -> int:
         cfg = _load_mapping(args.config)
         gate = _build_gate(args)
         committed = gate.committed
-        if not committed:
+        artifact_ids = getattr(args, "artifact", None) or None
+        if not committed and not artifact_ids:
             if args.json:
                 print(format_json([], extra={"audit_report": {}}), file=out)
             elif args.markdown:
@@ -517,7 +626,7 @@ def cmd_audit(args) -> int:
                 json_extra={"audit_report": {}},
             )
             return 0
-        decisions = gate.audit(cfg)
+        decisions = gate.audit(cfg, artifact_ids=artifact_ids)
         exit_code = 1 if any(d.detail.get("status") == "revoked" for d in decisions) else 0
         rep = gate.audit_report(cfg)
         extra_lines: list[str] = []
@@ -534,7 +643,7 @@ def cmd_audit(args) -> int:
                 file=out,
             )
         else:
-            print(f"re-auditing {len(committed)} committed mutation(s)")
+            print(f"re-auditing {len(decisions)} committed mutation(s)")
             for d in decisions:
                 status = d.detail.get("status", "")
                 print(
@@ -554,10 +663,39 @@ def cmd_audit(args) -> int:
     return exit_code
 
 
+def cmd_audit_multi(args) -> int:
+    _require_ledger(args.ledger)
+    with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
+        d = audit_multi_metric_runs(
+            args.ledger,
+            args.artifact_id,
+            args.baseline,
+            args.candidate,
+            fmt=args.format,
+            tasks=getattr(args, "tasks", None),
+            intersect=args.intersect,
+            alpha=args.alpha,
+            min_n=args.min_n,
+            pass_k=getattr(args, "pass_k", None),
+            ledger_read_only=bool(getattr(args, "ledger_read_only", False)),
+        )
+        _emit_single(
+            args,
+            d,
+            suite_name="gateadapt.audit_multi",
+            title=f"GateAdapt Multi-Metric Audit: {d.artifact_id}",
+            out=out,
+        )
+    return EXIT_REJECT if d.detail.get("status") == "revoked" else EXIT_PASS
+
+
 def cmd_power(args) -> int:
-    if not (math.isfinite(args.effect) and MIN_NI_MARGIN <= abs(args.effect) <= 1.0):
+    bounds = parse_bounds(args.bounds) if getattr(args, "bounds", None) else None
+    span = (bounds[1] - bounds[0]) if bounds is not None else 1.0
+    scaled_effect = abs(args.effect) / span
+    if not (math.isfinite(args.effect) and MIN_NI_MARGIN <= scaled_effect <= 1.0):
         raise InputError(
-            f"--effect must be finite with magnitude in [{MIN_NI_MARGIN:g}, 1], got {args.effect!r}"
+            f"--effect must be finite with magnitude in [{MIN_NI_MARGIN * span:g}, {span:g}], got {args.effect!r}"
         )
     if not (math.isfinite(args.base) and 0.0 <= args.base <= 1.0):
         raise InputError(f"--base must be in [0, 1], got {args.base!r}")
@@ -565,6 +703,9 @@ def cmd_power(args) -> int:
         raise InputError(f"--alpha must be in (0, 1), got {args.alpha!r}")
     if not (math.isfinite(args.power) and 0.0 < args.power < 1.0):
         raise InputError(f"--power must be in (0, 1), got {args.power!r}")
+    min_n = getattr(args, "min_n", 8)
+    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
+        raise InputError(f"--min-n must be an integer >= 1, got {min_n!r}")
     rho = getattr(args, "rho", 0.0)
     if not (math.isfinite(rho) and -1.0 <= rho <= 1.0):
         raise InputError(f"--rho must be in [-1, 1], got {rho!r}")
@@ -572,46 +713,78 @@ def cmd_power(args) -> int:
     pilot_cand = getattr(args, "candidate", None)
     if bool(pilot_base) != bool(pilot_cand):
         raise InputError("--baseline and --candidate must be supplied together for pilot power estimation")
+    floor_n = max(min_exact_n(args.alpha), min_n)
     if pilot_base and pilot_cand:
+        from statistics import NormalDist, stdev
+
         from .adapters import load_eval_run
 
         fmt = getattr(args, "format", "auto")
         scorer = getattr(args, "scorer", None)
-        b_map = load_eval_run(pilot_base, fmt=fmt, scorer=scorer)
-        c_map = load_eval_run(pilot_cand, fmt=fmt, scorer=scorer)
+        b_map = load_eval_run(pilot_base, fmt=fmt, scorer=scorer, bounds=bounds)
+        c_map = load_eval_run(pilot_cand, fmt=fmt, scorer=scorer, bounds=bounds)
         shared = sorted(set(b_map) & set(c_map))
         if len(shared) < 2:
             raise InputError(
                 f"pilot power estimation needs at least 2 shared tasks, found {len(shared)}"
             )
-        from statistics import stdev
-
-        diffs = [c_map[tid].score - b_map[tid].score for tid in shared]
-        diff_sd = stdev(diffs)
-        if diff_sd <= 0.0:
-            raise InputError(
-                "pilot paired diffs have zero variance; supply a larger pilot or use --rho"
-            )
-        need = tasks_needed(
-            effect=args.effect, alpha=args.alpha, power=args.power, diff_sd=diff_sd
+        b_scores = [b_map[tid].score for tid in shared]
+        c_scores = [c_map[tid].score for tid in shared]
+        is_binary = all(s in (0.0, 1.0) for s in b_scores) and all(
+            s in (0.0, 1.0) for s in c_scores
         )
-        if need <= 0:
-            raise InputError(
-                f"cannot estimate paired tasks needed for effect={args.effect!r}, diff_sd={diff_sd:.4f}"
+        if args.stat == "sign":
+            if not is_binary:
+                raise InputError(
+                    "--stat sign requires binary {0, 1} pilot scores; use --stat z for continuous pilots"
+                )
+            discordant = sum(1 for b, c in zip(b_scores, c_scores, strict=True) if b != c)
+            p_disc = discordant / len(shared)
+            if p_disc <= 0.0:
+                raise InputError(
+                    "pilot has zero discordant binary pairs for --stat sign; supply a larger pilot or use --base/--rho"
+                )
+            za = NormalDist().inv_cdf(1 - args.alpha / 2)
+            zb = NormalDist().inv_cdf(args.power)
+            raw_need = ((za + zb) ** 2 * max(p_disc, scaled_effect)) / (scaled_effect * scaled_effect)
+            need = max(floor_n, math.ceil(raw_need))
+            print(
+                f"paired tasks needed: {need} "
+                f"(effect ±{abs(args.effect):g}, pilot discordant rate {p_disc:.4f} on {len(shared)} paired binary tasks, "
+                f"α {args.alpha}, power {args.power}, sign-test, floor {floor_n})"
             )
-        print(
-            f"paired tasks needed: {need} "
-            f"(effect ±{args.effect}, pilot diff_sd {diff_sd:.4f} on {len(shared)} paired tasks, "
-            f"α {args.alpha}, power {args.power})"
-        )
+        else:
+            diffs = [c - b for b, c in zip(b_scores, c_scores, strict=True)]
+            diff_sd = stdev(diffs)
+            if diff_sd <= 0.0:
+                raise InputError(
+                    "pilot paired diffs have zero variance; supply a larger pilot or use --rho"
+                )
+            need = tasks_needed(
+                effect=scaled_effect,
+                alpha=args.alpha,
+                power=args.power,
+                diff_sd=diff_sd,
+                min_n=min_n,
+            )
+            if need <= 0:
+                raise InputError(
+                    f"cannot estimate paired tasks needed for effect={args.effect!r}, diff_sd={diff_sd * span:.4f}"
+                )
+            print(
+                f"paired tasks needed: {need} "
+                f"(effect ±{abs(args.effect):g}, pilot diff_sd {diff_sd * span:.4f} on {len(shared)} paired tasks, "
+                f"α {args.alpha}, power {args.power}, z-test, floor {floor_n})"
+            )
     else:
         need = tasks_needed(
-            effect=args.effect,
+            effect=scaled_effect,
             base=args.base,
             alpha=args.alpha,
             power=args.power,
             stat=args.stat,
             rho=rho,
+            min_n=min_n,
         )
         if need <= 0:
             raise InputError(
@@ -620,7 +793,8 @@ def cmd_power(args) -> int:
         rho_note = f", ρ {rho}" if rho != 0.0 else ""
         print(
             f"paired tasks needed: {need} "
-            f"(effect ±{args.effect}, base {args.base}{rho_note}, α {args.alpha}, power {args.power}, {args.stat}-test)"
+            f"(effect ±{abs(args.effect):g}, base {args.base}{rho_note}, α {args.alpha}, "
+            f"power {args.power}, {args.stat}-test, floor {floor_n})"
         )
     if args.tasks:
         tasks = load_tasks(args.tasks)
@@ -640,6 +814,7 @@ def cmd_sequence(args) -> int:
     """Admit a stream of mutations through ONE persistent gate, the
     lifecycle story: deferred artifacts wait, promotions and revocations
     happen as later commits change the committed set."""
+    fail_on = _resolve_fail_on(args)
     with _isolate_machine_stdout(bool(args.json or args.markdown)) as out:
         cfg = _load_mapping(args.config)
         gate = _build_gate(args)
@@ -711,7 +886,7 @@ def cmd_sequence(args) -> int:
             json_extra={"deferred": deferred_list},
             junit_decisions=junit_decisions,
         )
-    return _exit_code(verdicts, args.abstain_ok)
+    return _exit_code(verdicts, fail_on=fail_on)
 
 
 def cmd_replay(args) -> int:
@@ -825,9 +1000,11 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--max-p95-latency-ms",
+        "--max-p95-ms",
+        dest="max_p95_latency_ms",
         type=float,
         metavar="MS",
-        help="ceiling on candidate p95 latency in milliseconds",
+        help="ceiling on candidate p95 latency in milliseconds (alias: --max-p95-ms)",
     )
     p.add_argument(
         "--max-latency-increase-pct",
@@ -843,9 +1020,20 @@ def _add_policy_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--multiplicity",
-        choices=("alpha-pool", "alpha_pool", "saffron"),
+        choices=("alpha-pool", "alpha_pool", "saffron", "e-lond", "e_lond"),
         default="alpha-pool",
-        help="multiplicity policy: alpha-pool (default) or saffron (online FDR)",
+        help="multiplicity policy: alpha-pool (default), saffron (online FDR), or e-lond (arbitrary-dependence e-value FDR)",
+    )
+    p.add_argument(
+        "--bounds",
+        metavar="LO:HI",
+        default=None,
+        help="declared score bounds LO:HI for non-[0, 1] scales (e.g. 1:5 or 0:100); out-of-range scores exit 2",
+    )
+    p.add_argument(
+        "--strict-panel-disjoint",
+        action="store_true",
+        help="exit 2 if a SAFFRON run reuses any task ID already recorded in the same family",
     )
 
 
@@ -888,6 +1076,7 @@ def cmd_ledger_merge(args) -> int:
         args.fragments,
         wealth=args.wealth,
         delete_merged=args.delete_merged,
+        strict_panel_disjoint=bool(getattr(args, "strict_panel_disjoint", False)),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -895,16 +1084,29 @@ def cmd_ledger_merge(args) -> int:
         for item in res["merged"]:
             pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
             print(f"merged: {pr_s}{item['mutation_id']} ({item['verdict']}, family {item['family']})")
+            if item.get("panel_overlap"):
+                ov = item["panel_overlap"]
+                print(
+                    f"  WARNING (shared panel overlap under SAFFRON): "
+                    f"{ov['max_overlap_tasks']} shared tasks ({ov['max_overlap_ratio'] * 100:.1f}%) "
+                    f"across {ov['overlapping_entries']} prior entries",
+                    file=sys.stderr,
+                )
         for item in res["skipped"]:
             pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
             print(f"skipped: {pr_s}{item['mutation_id']} ({item['reason']})")
         for item in res["refused"]:
             pr_s = f"PR #{item['pr_number']} " if item.get("pr_number") is not None else ""
             if item.get("reason") == "fdr_level_changed":
+                ev_part = (
+                    f"fragment E={item['e']}"
+                    if "e" in item and item["e"] is not None
+                    else f"fragment p={item.get('p', 1.0):.6f}"
+                )
                 print(
                     f"REFUSED: {pr_s}{item['mutation_id']} ({item['reason']}: "
                     f"family {item['family']} {item['algorithm']} threshold is now "
-                    f"{item['alpha_now']:.6f}, fragment p={item['p']:.6f})",
+                    f"{item['alpha_now']:.6f}, {ev_part})",
                     file=sys.stderr,
                 )
             elif item.get("reason") == "fdr_target_mismatch":
@@ -962,7 +1164,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--code", action="append", metavar="PATH",
                    help="extra agent file or dir to hash into the cache key (repeatable)")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
-    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3 (alias for --fail-on reject)")
+    p.add_argument(
+        "--fail-on",
+        choices=("reject", "abstain", "never"),
+        default=None,
+        help="exit policy: abstain (default: REJECT=1, ABSTAIN=3), reject (REJECT=1, ABSTAIN=0), never (shadow mode: always 0)",
+    )
     _add_pr_ledger_flags(p)
     _add_policy_flags(p)
     _add_report_flags(p)
@@ -970,7 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser(
         "compare",
-        help="gate two pre-recorded eval runs (jsonl, csv, inspect, promptfoo, harbor, ctrf)",
+        help="gate two pre-recorded eval runs (jsonl, csv, inspect, promptfoo, harbor, ctrf, junit)",
     )
     p.add_argument("baseline", help="baseline eval output file or Harbor job directory")
     p.add_argument("candidate", help="candidate eval output file or Harbor job directory")
@@ -1009,7 +1217,24 @@ def main(argv: list[str] | None = None) -> int:
                    help="pair on shared task ids instead of refusing mismatched sets")
     p.add_argument("--pass-k", type=int, metavar="K",
                    help="explicit k for informational pass@k and pass^k reporting on eligible binary tasks")
-    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    p.add_argument(
+        "--trials",
+        dest="junit_trials",
+        action="store_true",
+        help="for JUnit XML input, treat repeated classname::name entries (e.g. pytest reruns) as paired trials instead of exiting 2",
+    )
+    p.add_argument(
+        "--junit-time-as-latency",
+        action="store_true",
+        help="opt in to mapping JUnit testcase time (s) to latency_ms (off by default since pytest time includes fixture setup)",
+    )
+    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3 (alias for --fail-on reject)")
+    p.add_argument(
+        "--fail-on",
+        choices=("reject", "abstain", "never"),
+        default=None,
+        help="exit policy: abstain (default: REJECT=1, ABSTAIN=3), reject (REJECT=1, ABSTAIN=0), never (shadow mode: always 0)",
+    )
     _add_pr_ledger_flags(p)
     _add_policy_flags(p)
     _add_report_flags(p)
@@ -1045,7 +1270,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name")
     p.add_argument("--code", action="append", metavar="PATH")
     p.add_argument("--workers", type=int, default=1, help="parallel worker threads for task runs (default 1)")
-    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3")
+    p.add_argument("--abstain-ok", action="store_true", help="exit 0 on abstain instead of 3 (alias for --fail-on reject)")
+    p.add_argument(
+        "--fail-on",
+        choices=("reject", "abstain", "never"),
+        default=None,
+        help="exit policy: abstain (default: REJECT=1, ABSTAIN=3), reject (REJECT=1, ABSTAIN=0), never (shadow mode: always 0)",
+    )
     _add_pr_ledger_flags(p)
     _add_policy_flags(p)
     _add_report_flags(p)
@@ -1059,6 +1290,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--run")
     g.add_argument("--cmd", dest="cmd_runner", metavar="CMD")
     p.add_argument("--ledger", help="ledger with committed artifacts (.jsonl)")
+    p.add_argument(
+        "--artifact",
+        action="append",
+        metavar="ID",
+        help="re-audit only the specified committed artifact ID (repeatable; keeps full committed stack as context)",
+    )
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
     p.add_argument("--budget-usd", type=float, metavar="USD",
@@ -1078,6 +1315,29 @@ def main(argv: list[str] | None = None) -> int:
     _add_report_flags(p)
     p.set_defaults(fn=cmd_audit)
 
+    p = sub.add_parser(
+        "audit-multi",
+        help="re-audit a committed multi-metric artifact directly from baseline/candidate eval logs",
+    )
+    p.add_argument("artifact_id", help="artifact ID committed in --ledger under a multi-metric policy")
+    p.add_argument("baseline", help="audit baseline eval run")
+    p.add_argument("candidate", help="audit candidate eval run")
+    p.add_argument("--ledger", required=True, help="ledger with committed multi-metric artifact (.jsonl)")
+    p.add_argument("--ledger-read-only", action="store_true", help="audit without writing revoke events to --ledger")
+    p.add_argument("--tasks", help="tasks (.jsonl) supplying task tags for scoped artifacts")
+    p.add_argument(
+        "--format",
+        choices=tuple(f for f in SUPPORTED_FORMATS if f != "junit"),
+        default="auto",
+        help="eval log format (default: auto)",
+    )
+    p.add_argument("--intersect", action="store_true", help="audit shared task IDs only")
+    p.add_argument("--alpha", type=float, default=0.05)
+    p.add_argument("--min-n", type=int, default=8)
+    p.add_argument("--pass-k", type=int, metavar="K")
+    _add_report_flags(p)
+    p.set_defaults(fn=cmd_audit_multi)
+
     p = sub.add_parser("power", help="how many in-scope tasks a verdict needs (planning approximation)")
     p.add_argument("--effect", type=float, required=True, help="effect size, e.g. 0.10")
     p.add_argument("--base", type=float, default=0.5, help="base solve rate")
@@ -1086,8 +1346,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--candidate", help="optional pilot candidate eval run to estimate empirical paired diff SD")
     p.add_argument("--format", choices=SUPPORTED_FORMATS, default="auto", help="pilot eval format (default auto)")
     p.add_argument("--scorer", help="scorer name when pilot logs carry multiple scorers")
+    p.add_argument("--bounds", metavar="LO:HI", default=None, help="declared score bounds LO:HI for non-[0, 1] scales")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--power", type=float, default=0.8)
+    p.add_argument("--min-n", type=int, default=8, help="minimum-n floor (default 8; also floored at exact test minimum)")
     p.add_argument("--stat", choices=["z", "sign"], default="z")
     p.add_argument("--tasks", help="tasks (.jsonl) to compare have-vs-need")
     p.add_argument("--scope", help="scope DSL to count the in-scope region")
@@ -1124,6 +1386,11 @@ def main(argv: list[str] | None = None) -> int:
         "--delete-merged",
         action="store_true",
         help="delete fragment files that successfully merged",
+    )
+    p_m.add_argument(
+        "--strict-panel-disjoint",
+        action="store_true",
+        help="refuse merging a SAFFRON fragment that reuses any task ID already recorded in the family",
     )
     p_m.add_argument("--json", action="store_true", help="machine-readable merge report")
     p_m.set_defaults(fn=cmd_ledger_merge)

@@ -48,13 +48,12 @@ gateadapt compare base.json cand.json --format promptfoo --pass-k 3
 gateadapt compare jobs/base jobs/candidate --format harbor --pass-k 3
 ```
 
-**pytest via CTRF** (not JUnit XML; skipped tests are dropped, so pass `--intersect` if one arm skips tests)
+**pytest (native JUnit XML or CTRF)** (zero extra dependencies with `--junitxml`; repeated testcases require `--trials`; add `--junit-time-as-latency` to opt in to mapping `time` to `latency_ms`)
 
 ```bash
-pip install pytest-json-ctrf
-AGENT_CONFIG=configs/base.yaml pytest --ctrf base.json || [ $? -eq 1 ]
-AGENT_CONFIG=configs/cand.yaml pytest --ctrf cand.json || [ $? -eq 1 ]
-gateadapt compare base.json cand.json --format ctrf
+AGENT_CONFIG=configs/base.yaml pytest --junitxml=base.xml || [ $? -eq 1 ]
+AGENT_CONFIG=configs/cand.yaml pytest --junitxml=cand.xml || [ $? -eq 1 ]
+gateadapt compare base.xml cand.xml --format junit
 ```
 
 **Non-inferiority and guardrails** (requires complete finite nonnegative `cost_usd` and `latency_ms` on every trial in both arms when capped)
@@ -106,7 +105,7 @@ jobs:
           # test-failure exit 1 while preserving crashes.
           (cd base-ref && { pytest tests --ctrf ../base.json || [ $? -eq 1 ]; })
           pytest tests --ctrf cand.json || [ $? -eq 1 ]
-      - uses: taneemishere/gateadapt-library@v0.11.0
+      - uses: taneemishere/gateadapt-library@v0.12.0
         with:
           mode: compare
           format: ctrf

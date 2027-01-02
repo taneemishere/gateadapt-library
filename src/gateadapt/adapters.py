@@ -32,9 +32,11 @@ import shlex
 import shutil
 import struct
 import subprocess
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,9 +54,11 @@ from .multimetric import (
     resolve_metric_policy,
 )
 from .scope import infer_spec
-from .stats import PairedResult, eval_pair, eval_pair_trials
+from .stats import MIN_NI_MARGIN, PairedResult, eval_pair, eval_pair_trials, parse_bounds
 
-SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf")
+SUPPORTED_FORMATS = ("auto", "jsonl", "csv", "inspect", "promptfoo", "harbor", "ctrf", "junit")
+
+_ACTIVE_BOUNDS: ContextVar[tuple[float, float] | None] = ContextVar("_ACTIVE_BOUNDS", default=None)
 
 _INSPECT_GRADES = {
     "c": 1.0,
@@ -122,25 +126,38 @@ def _coerce_score(
     allow_bool_strings: bool = False,
     err_cls: type[Exception] = InputError,
 ) -> float:
+    bounds = _ACTIVE_BOUNDS.get()
     if isinstance(value, bool):
-        return 1.0 if value else 0.0
-    if isinstance(value, int | float):
+        f = 1.0 if value else 0.0
+    elif isinstance(value, int | float):
         f = float(value)
     elif isinstance(value, str):
         s = value.strip()
         low = s.lower()
         if allow_grades and low in _INSPECT_GRADES:
-            return _INSPECT_GRADES[low]
-        if allow_bool_strings and low in _BOOL_STRINGS:
-            return _BOOL_STRINGS[low]
-        try:
-            f = float(s)
-        except ValueError as e:
-            raise err_cls(f"{where}: non-numeric score {value!r}") from e
+            f = _INSPECT_GRADES[low]
+        elif allow_bool_strings and low in _BOOL_STRINGS:
+            f = _BOOL_STRINGS[low]
+        else:
+            try:
+                f = float(s)
+            except ValueError as e:
+                raise err_cls(f"{where}: non-numeric score {value!r}") from e
     else:
         raise err_cls(f"{where}: expected numeric or boolean score, got {type(value).__name__}")
-    if not math.isfinite(f) or not 0.0 <= f <= 1.0:
-        raise err_cls(f"{where}: score {f} is outside [0, 1]")
+    if not math.isfinite(f):
+        raise err_cls(f"{where}: score {f} is not finite")
+    if bounds is not None:
+        lo, hi = bounds
+        if not (lo - 1e-12 <= f <= hi + 1e-12):
+            raise err_cls(
+                f"{where}: score {f} is outside declared bounds [{lo:g}, {hi:g}]"
+            )
+        return min(1.0, max(0.0, (f - lo) / (hi - lo)))
+    if not 0.0 <= f <= 1.0:
+        raise err_cls(
+            f"{where}: score {f} is outside [0, 1] (declare --bounds LO:HI for non-[0, 1] scales)"
+        )
     return f
 
 
@@ -229,6 +246,17 @@ def detect_format(path: str | Path) -> str:
         return "inspect"
     if suf == ".csv":
         return "csv"
+    if suf == ".xml":
+        try:
+            root = ET.parse(p).getroot()
+        except ET.ParseError as e:
+            raise InputError(f"{path}: invalid XML ({e})") from e
+        tag = root.tag.split("}", 1)[-1].lower()
+        if tag in ("testsuites", "testsuite"):
+            return "junit"
+        raise InputError(
+            f"{path}: XML root <{root.tag}> is not a JUnit report (<testsuites> or <testsuite>)"
+        )
     with open(p, "rb") as fh:
         head = fh.read(4)
     if head == b"PK\x03\x04":
@@ -1254,39 +1282,224 @@ def _load_ctrf(path: Path, scorer: str | None = None) -> dict[str, EvalScore]:
     return out
 
 
+def _load_junit(
+    path: Path,
+    scorer: str | None = None,
+    *,
+    trials: bool = False,
+    time_as_latency: bool = False,
+) -> dict[str, EvalScore]:
+    """Load a pytest / JUnit XML report (`--junitxml=report.xml`).
+
+    - Pairs tests on ``classname::name`` (or ``name`` when ``classname`` is empty).
+    - Maps passing tests to ``1.0`` and ``<failure>`` / ``<error>`` to ``0.0``.
+    - Excludes ``<skipped>`` tests (failing closed on mismatched task sets unless
+      ``--intersect`` is passed).
+    - Repeated ``classname::name`` entries (e.g. pytest reruns) fail closed with
+      exit 2 unless ``trials=True`` (``--trials``), in which case repeated entries
+      are paired as multi-trial observations.
+    - Test ``time`` (seconds) is mapped to ``latency_ms`` ONLY when
+      ``time_as_latency=True`` (``--junit-time-as-latency``), because pytest
+      ``time`` includes fixture setup/teardown.
+    """
+    if scorer is not None:
+        raise InputError(
+            f"{path}: JUnit XML format does not support --scorer or --metric ({scorer!r})"
+        )
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as e:
+        raise InputError(f"{path}: invalid JUnit XML ({e})") from e
+
+    root_tag = root.tag.split("}", 1)[-1].lower()
+    if root_tag == "testsuite":
+        suites = [root]
+    elif root_tag == "testsuites":
+        suites = [el for el in root if el.tag.split("}", 1)[-1].lower() == "testsuite"]
+    else:
+        raise InputError(
+            f"{path}: not a JUnit XML report (root tag is <{root.tag}>, expected <testsuites> or <testsuite>)"
+        )
+
+    grouped_scores: dict[str, list[float]] = {}
+    grouped_lat: dict[str, list[float]] = {}
+    grouped_tags: dict[str, dict[str, Any]] = {}
+    seen_ids: set[str] = set()
+
+    for suite in suites:
+        suite_name = (suite.attrib.get("name") or "").strip()
+        for tc in suite.iter():
+            if tc.tag.split("}", 1)[-1].lower() != "testcase":
+                continue
+            name = (tc.attrib.get("name") or "").strip()
+            classname = (tc.attrib.get("classname") or "").strip()
+            if not name:
+                raise InputError(f"{path}: <testcase> is missing required 'name' attribute")
+            tid = f"{classname}::{name}" if classname else name
+            if tid in seen_ids and not trials:
+                raise InputError(
+                    f"{path}: duplicate JUnit testcase {tid!r} (likely pytest reruns); "
+                    "pass --trials to treat repeated testcases as multi-trial observations"
+                )
+            seen_ids.add(tid)
+
+            child_tags = {c.tag.split("}", 1)[-1].lower() for c in tc}
+            if "skipped" in child_tags:
+                continue
+
+            score = 0.0 if ("failure" in child_tags or "error" in child_tags) else 1.0
+            grouped_scores.setdefault(tid, []).append(score)
+
+            if tid not in grouped_tags:
+                tags: dict[str, Any] = {}
+                if classname:
+                    tags["classname"] = classname
+                if suite_name:
+                    tags["suite"] = suite_name
+                grouped_tags[tid] = tags
+
+            if time_as_latency and "time" in tc.attrib:
+                raw_t = tc.attrib["time"].strip()
+                if raw_t:
+                    try:
+                        secs = float(raw_t)
+                    except ValueError as e:
+                        raise InputError(
+                            f"{path}: testcase {tid!r} has non-numeric time={raw_t!r}"
+                        ) from e
+                    if not math.isfinite(secs) or secs < 0.0:
+                        raise InputError(
+                            f"{path}: testcase {tid!r} has invalid time={raw_t!r}"
+                        )
+                    grouped_lat.setdefault(tid, []).append(secs * 1000.0)
+
+    out: dict[str, EvalScore] = {}
+    for tid, sc_list in grouped_scores.items():
+        lat_vals = grouped_lat.get(tid)
+        lat_ms = (
+            (sum(lat_vals) / len(lat_vals))
+            if (lat_vals and len(lat_vals) == len(sc_list))
+            else None
+        )
+        out[tid] = EvalScore(
+            id=tid,
+            score=sum(sc_list) / len(sc_list),
+            tags=grouped_tags.get(tid, {}),
+            latency_ms=lat_ms,
+            trials=tuple(sc_list) if len(sc_list) > 1 else (),
+        )
+    return out
+
+
 def load_eval_run(
     path: str | Path,
     fmt: str = "auto",
     scorer: str | None = None,
+    *,
+    bounds: tuple[float, float] | str | None = None,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
 ) -> dict[str, EvalScore]:
     """Load per-task scores from a pre-recorded evaluation run.
 
     Supported formats: ``jsonl`` (also JSON arrays), ``csv``, ``inspect``
     (Inspect AI ``.eval`` zip or ``.json``), ``promptfoo`` (JSON/JSONL),
-    ``harbor`` (job directory or ``result.json``), and ``ctrf`` (``ctrf.json``).
+    ``harbor`` (job directory or ``result.json``), ``ctrf`` (``ctrf.json``),
+    and ``junit`` (pytest / JUnit XML).
     With ``fmt="auto"``, the format is inferred from the path and file header.
     """
     if fmt not in SUPPORTED_FORMATS:
         raise InputError(
             f"unknown format {fmt!r}; expected one of {', '.join(SUPPORTED_FORMATS)}"
         )
+    norm_bounds = parse_bounds(bounds) if bounds is not None else None
     p = Path(path)
     resolved = detect_format(p) if fmt == "auto" else fmt
     if not p.exists():
         raise InputError(f"{path}: no such file or directory")
-    if resolved == "jsonl":
-        return _load_jsonl(p, scorer)
-    if resolved == "csv":
-        return _load_csv(p, scorer)
-    if resolved == "inspect":
-        return _load_inspect(p, scorer)
-    if resolved == "promptfoo":
-        return _load_promptfoo(p, scorer)
-    if resolved == "harbor":
-        return _load_harbor(p, scorer)
-    if resolved == "ctrf":
-        return _load_ctrf(p, scorer=scorer)
+    tok = _ACTIVE_BOUNDS.set(norm_bounds)
+    try:
+        if resolved == "jsonl":
+            return _load_jsonl(p, scorer)
+        if resolved == "csv":
+            return _load_csv(p, scorer)
+        if resolved == "inspect":
+            return _load_inspect(p, scorer)
+        if resolved == "promptfoo":
+            return _load_promptfoo(p, scorer)
+        if resolved == "harbor":
+            return _load_harbor(p, scorer)
+        if resolved == "ctrf":
+            return _load_ctrf(p, scorer=scorer)
+        if resolved == "junit":
+            return _load_junit(
+                p,
+                scorer=scorer,
+                trials=junit_trials,
+                time_as_latency=junit_time_as_latency,
+            )
+    finally:
+        _ACTIVE_BOUNDS.reset(tok)
     raise InputError(f"unsupported format {resolved!r}")
+
+
+def load_eval_run_multi(
+    path: str | Path,
+    *,
+    metrics: Sequence[str],
+    fmt: str = "auto",
+    bounds_by_metric: Mapping[str, tuple[float, float] | None] | None = None,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
+) -> dict[str, dict[str, EvalScore]]:
+    """Load multiple named metrics from a single eval run file."""
+    return {
+        name: load_eval_run(
+            path,
+            fmt=fmt,
+            scorer=name,
+            bounds=(bounds_by_metric or {}).get(name),
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
+        for name in metrics
+    }
+
+
+def _build_paired_result_for_metric(
+    shared_ids: Sequence[str],
+    base_map: Mapping[str, EvalScore],
+    cand_map: Mapping[str, EvalScore],
+    *,
+    pass_k: int | None = None,
+    bounds: tuple[float, float] | None = None,
+    metric_name: str = "",
+) -> PairedResult:
+    """Build a PairedResult from two EvalScore maps aligned on `shared_ids`."""
+    _ = bounds  # Scores are already validated and rescaled on load
+    tasks = [Task(id=tid, tags=dict(base_map[tid].tags)) for tid in shared_ids]
+    has_multi = False
+    for tid in shared_ids:
+        b_ev, c_ev = base_map[tid], cand_map[tid]
+        b_len = len(b_ev.trials) if b_ev.trials else 1
+        c_len = len(c_ev.trials) if c_ev.trials else 1
+        if b_len != c_len:
+            raise InputError(
+                f"metric {metric_name!r}, task {tid!r} has unequal trial counts "
+                f"({b_len} baseline vs {c_len} candidate)"
+            )
+        if b_len > 1:
+            has_multi = True
+    if has_multi:
+        return eval_pair_trials(
+            tasks,
+            lambda t: (
+                base_map[t.id].trials if base_map[t.id].trials else (base_map[t.id].score,),
+                cand_map[t.id].trials if cand_map[t.id].trials else (cand_map[t.id].score,),
+            ),
+            k=pass_k,
+        )
+    return eval_pair(tasks, lambda t: (base_map[t.id].score, cand_map[t.id].score))
 
 
 # ------------------------------------------------------- offline comparison
@@ -1297,60 +1510,75 @@ def _normalize_run_input(
     fmt: str,
     scorer: str | None,
     label: str,
+    *,
+    bounds: tuple[float, float] | None = None,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
 ) -> dict[str, EvalScore]:
     if isinstance(src, str | Path):
-        return load_eval_run(src, fmt=fmt, scorer=scorer)
+        return load_eval_run(
+            src,
+            fmt=fmt,
+            scorer=scorer,
+            bounds=bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
     if isinstance(src, Mapping):
-        out: dict[str, EvalScore] = {}
-        for k, v in src.items():
-            tid = str(k)
-            if isinstance(v, EvalScore):
-                score = _coerce_score(v.score, f"{label} (task {tid!r})")
-                t_vals = tuple(
-                    _coerce_score(tv, f"{label} (task {tid!r})") for tv in v.trials
-                ) if len(v.trials) > 1 else ()
-                out[tid] = EvalScore(
-                    id=tid,
-                    score=score,
-                    tags=dict(v.tags),
-                    cost_usd=v.cost_usd,
-                    latency_ms=v.latency_ms,
-                    violations=tuple(v.violations),
-                    trials=t_vals,
-                )
-            elif isinstance(v, Mapping):
-                t_vals = ()
-                if isinstance(v.get("trials"), list):
-                    if not v["trials"]:
-                        raise InputError(f"{label} (task {tid!r}): 'trials' must be non-empty")
-                    coerced = [
-                        _coerce_score(tv, f"{label} (task {tid!r})", allow_bool_strings=True)
-                        for tv in v["trials"]
-                    ]
-                    t_vals = tuple(coerced) if len(coerced) > 1 else ()
-                    score = sum(coerced) / len(coerced)
-                else:
-                    raw_s = next(
-                        (v[key] for key in ("score", "reward", "passed", "pass", "success") if key in v and v[key] is not None),
-                        None,
+        tok = _ACTIVE_BOUNDS.set(bounds)
+        try:
+            out: dict[str, EvalScore] = {}
+            for k, v in src.items():
+                tid = str(k)
+                if isinstance(v, EvalScore):
+                    score = _coerce_score(v.score, f"{label} (task {tid!r})")
+                    t_vals = tuple(
+                        _coerce_score(tv, f"{label} (task {tid!r})") for tv in v.trials
+                    ) if len(v.trials) > 1 else ()
+                    out[tid] = EvalScore(
+                        id=tid,
+                        score=score,
+                        tags=dict(v.tags),
+                        cost_usd=v.cost_usd,
+                        latency_ms=v.latency_ms,
+                        violations=tuple(v.violations),
+                        trials=t_vals,
                     )
-                    if raw_s is None:
-                        raise InputError(f"{label} (task {tid!r}): mapping has no 'score' or 'passed' field")
-                    score = _coerce_score(raw_s, f"{label} (task {tid!r})", allow_bool_strings=True)
-                tel = normalize_telemetry(v, f"{label} (task {tid!r})")
-                out[tid] = EvalScore(
-                    id=tid,
-                    score=score,
-                    tags=_scalar_tags(v.get("tags")),
-                    cost_usd=tel.get("cost_usd"),
-                    latency_ms=tel.get("latency_ms"),
-                    violations=tuple(tel.get("violations") or ()),
-                    trials=t_vals,
-                )
-            else:
-                score = _coerce_score(v, f"{label} (task {tid!r})")
-                out[tid] = EvalScore(id=tid, score=score)
-        return out
+                elif isinstance(v, Mapping):
+                    t_vals = ()
+                    if isinstance(v.get("trials"), list):
+                        if not v["trials"]:
+                            raise InputError(f"{label} (task {tid!r}): 'trials' must be non-empty")
+                        coerced = [
+                            _coerce_score(tv, f"{label} (task {tid!r})", allow_bool_strings=True)
+                            for tv in v["trials"]
+                        ]
+                        t_vals = tuple(coerced) if len(coerced) > 1 else ()
+                        score = sum(coerced) / len(coerced)
+                    else:
+                        raw_s = next(
+                            (v[key] for key in ("score", "reward", "passed", "pass", "success") if key in v and v[key] is not None),
+                            None,
+                        )
+                        if raw_s is None:
+                            raise InputError(f"{label} (task {tid!r}): mapping has no 'score' or 'passed' field")
+                        score = _coerce_score(raw_s, f"{label} (task {tid!r})", allow_bool_strings=True)
+                    tel = normalize_telemetry(v, f"{label} (task {tid!r})")
+                    out[tid] = EvalScore(
+                        id=tid,
+                        score=score,
+                        tags=_scalar_tags(v.get("tags")),
+                        cost_usd=tel.get("cost_usd"),
+                        latency_ms=tel.get("latency_ms"),
+                        violations=tuple(tel.get("violations") or ()),
+                        trials=t_vals,
+                    )
+                else:
+                    score = _coerce_score(v, f"{label} (task {tid!r})")
+                    out[tid] = EvalScore(id=tid, score=score)
+            return out
+        finally:
+            _ACTIVE_BOUNDS.reset(tok)
     raise InputError(f"{label}: expected a file path or mapping of task_id -> score")
 
 
@@ -1429,6 +1657,10 @@ def compare_runs(
     multiplicity: str = "alpha_pool",
     metrics: Sequence[MetricSpec | str] | None = None,
     metric_policy: str | None = None,
+    bounds: tuple[float, float] | str | None = None,
+    strict_panel_disjoint: bool = False,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
 ) -> Decision:
     """Gate two pre-recorded eval runs through GateAdapt's statistical core.
 
@@ -1437,12 +1669,14 @@ def compare_runs(
     when ``metrics`` is provided). Uses ``Gate`` (or ``evaluate_multi_metric``
     when ``metrics`` is given) directly, so exact McNemar / sign-flip
     permutation, level-matched CIs, scope filtering, transfer probes, and
-    family alpha pools / SAFFRON online FDR behave consistently.
+    family alpha pools / SAFFRON / e-LOND online FDR behave consistently.
     """
     if (probe_base is None) != (probe_cand is None):
         raise InputError("--probe-base and --probe-cand must be given together")
     if (reserve_base is None) != (reserve_cand is None):
         raise InputError("--reserve-base and --reserve-cand must be given together")
+
+    norm_bounds = parse_bounds(bounds) if bounds is not None else None
 
     if metrics:
         if scorer is not None:
@@ -1483,9 +1717,25 @@ def compare_runs(
             pass_k=pass_k,
             intersect=intersect,
             multiplicity=multiplicity,
+            bounds=norm_bounds,
+            strict_panel_disjoint=strict_panel_disjoint,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
         )
     if metric_policy is not None:
         raise InputError("--metric-policy requires at least one --metric")
+
+    span = (norm_bounds[1] - norm_bounds[0]) if norm_bounds is not None else 1.0
+    raw_margin = (0.02 * span) if margin is None else float(margin)
+    scaled_margin = raw_margin / span
+    norm_mode = str(mode).strip().lower().replace("-", "_")
+    if norm_mode == "non_inferior" and (
+        not math.isfinite(scaled_margin) or not (MIN_NI_MARGIN <= scaled_margin < 1.0)
+    ):
+        raise InputError(
+            f"non-inferiority margin must be in [{MIN_NI_MARGIN * span:g}, {span:g}) "
+            f"for bounds {norm_bounds or (0.0, 1.0)}, got {margin!r}"
+        )
 
     tag_map: dict[str, dict[str, Any]] = {}
     if tasks is not None:
@@ -1493,8 +1743,24 @@ def compare_runs(
         for t in tlist:
             tag_map[t.id] = dict(t.tags)
 
-    dev_base = _normalize_run_input(base, fmt, scorer, "baseline")
-    dev_cand = _normalize_run_input(cand, fmt, scorer, "candidate")
+    dev_base = _normalize_run_input(
+        base,
+        fmt,
+        scorer,
+        "baseline",
+        bounds=norm_bounds,
+        junit_trials=junit_trials,
+        junit_time_as_latency=junit_time_as_latency,
+    )
+    dev_cand = _normalize_run_input(
+        cand,
+        fmt,
+        scorer,
+        "candidate",
+        bounds=norm_bounds,
+        junit_trials=junit_trials,
+        junit_time_as_latency=junit_time_as_latency,
+    )
     dev_tasks, score_table, dev_meta = _pair_deck(
         dev_base, dev_cand, tag_map, label="dev", intersect=intersect
     )
@@ -1502,8 +1768,24 @@ def compare_runs(
     probe_tasks: list[Task] | None = None
     probe_meta: dict[str, int] | None = None
     if probe_base is not None and probe_cand is not None:
-        pb = _normalize_run_input(probe_base, fmt, scorer, "probe baseline")
-        pc = _normalize_run_input(probe_cand, fmt, scorer, "probe candidate")
+        pb = _normalize_run_input(
+            probe_base,
+            fmt,
+            scorer,
+            "probe baseline",
+            bounds=norm_bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
+        pc = _normalize_run_input(
+            probe_cand,
+            fmt,
+            scorer,
+            "probe candidate",
+            bounds=norm_bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
         probe_tasks, probe_scores, probe_meta = _pair_deck(
             pb, pc, tag_map, label="probe", intersect=intersect
         )
@@ -1512,8 +1794,24 @@ def compare_runs(
     reserve_tasks: list[Task] | None = None
     reserve_meta: dict[str, int] | None = None
     if reserve_base is not None and reserve_cand is not None:
-        rb = _normalize_run_input(reserve_base, fmt, scorer, "reserve baseline")
-        rc = _normalize_run_input(reserve_cand, fmt, scorer, "reserve candidate")
+        rb = _normalize_run_input(
+            reserve_base,
+            fmt,
+            scorer,
+            "reserve baseline",
+            bounds=norm_bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
+        rc = _normalize_run_input(
+            reserve_cand,
+            fmt,
+            scorer,
+            "reserve candidate",
+            bounds=norm_bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
         reserve_tasks, reserve_scores, reserve_meta = _pair_deck(
             rb, rc, tag_map, label="reserve", intersect=intersect
         )
@@ -1599,11 +1897,14 @@ def compare_runs(
         ledger_path=str(ledger_path) if ledger_path else None,
         ledger_read_only=ledger_read_only,
         mode=mode,
-        margin=0.02 if margin is None else margin,
+        margin=scaled_margin,
         guardrails=guardrails,
         task_trials=task_trials_map or None,
         pass_k=pass_k,
         multiplicity=multiplicity,
+        strict_panel_disjoint=strict_panel_disjoint,
+        bounds=norm_bounds,
+        _scores_pre_normalized=True,
     )
     # Offline score files only carry two arms for THIS (base, cand) pair; they
     # cannot re-run hypothetical 4-arm combinations against earlier unrelated
@@ -1661,9 +1962,20 @@ def _normalize_multi_metric_input(
     fmt: str,
     metric_name: str,
     label: str,
+    *,
+    bounds: tuple[float, float] | None = None,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
 ) -> dict[str, EvalScore]:
     if isinstance(src, str | Path):
-        return load_eval_run(src, fmt=fmt, scorer=metric_name)
+        return load_eval_run(
+            src,
+            fmt=fmt,
+            scorer=metric_name,
+            bounds=bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
     if isinstance(src, Mapping):
         if metric_name not in src:
             avail = ", ".join(sorted(str(k) for k in src))
@@ -1674,7 +1986,15 @@ def _normalize_multi_metric_input(
             raise InputError(
                 f"{label}[{metric_name!r}]: expected a {{task_id: score}} mapping"
             )
-        return _normalize_run_input(sub, fmt, None, f"{label}[{metric_name!r}]")
+        return _normalize_run_input(
+            sub,
+            fmt,
+            None,
+            f"{label}[{metric_name!r}]",
+            bounds=bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
     raise InputError(f"{label}: expected a file path or mapping, got {type(src).__name__}")
 
 
@@ -1687,6 +2007,8 @@ def _load_multi_metric_stage(
     *,
     label: str,
     intersect: bool,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
 ) -> tuple[
     list[Task],
     dict[str, dict[str, tuple[EvalScore, EvalScore]]],
@@ -1697,8 +2019,24 @@ def _load_multi_metric_stage(
     per_metric_meta: dict[str, dict[str, int]] = {}
 
     for sp in specs:
-        b_map = _normalize_multi_metric_input(base_src, fmt, sp.name, f"{label} baseline")
-        c_map = _normalize_multi_metric_input(cand_src, fmt, sp.name, f"{label} candidate")
+        b_map = _normalize_multi_metric_input(
+            base_src,
+            fmt,
+            sp.name,
+            f"{label} baseline",
+            bounds=sp.bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
+        c_map = _normalize_multi_metric_input(
+            cand_src,
+            fmt,
+            sp.name,
+            f"{label} candidate",
+            bounds=sp.bounds,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
+        )
         tlist, stable, pmeta = _pair_deck(
             b_map, c_map, tag_map, label=f"{label}:{sp.name}", intersect=intersect
         )
@@ -1826,8 +2164,18 @@ def _compare_runs_multi_metric(
     pass_k: int | None,
     intersect: bool,
     multiplicity: str,
+    bounds: tuple[float, float] | None = None,
+    strict_panel_disjoint: bool = False,
+    junit_trials: bool = False,
+    junit_time_as_latency: bool = False,
 ) -> Decision:
-    specs = tuple(parse_metric_spec(s) for s in metrics)
+    parsed_specs = [parse_metric_spec(s) for s in metrics]
+    if bounds is not None:
+        parsed_specs = [
+            MetricSpec(name=sp.name, mode=sp.mode, margin=sp.margin, bounds=sp.bounds or bounds)
+            for sp in parsed_specs
+        ]
+    specs = tuple(parsed_specs)
     policy = resolve_metric_policy(specs, metric_policy)
 
     tag_map: dict[str, dict[str, Any]] = {}
@@ -1848,14 +2196,30 @@ def _compare_runs_multi_metric(
     )
 
     dev_tasks, dev_scores, dev_pmeta = _load_multi_metric_stage(
-        base, cand, specs, fmt, tag_map, label="dev", intersect=intersect
+        base,
+        cand,
+        specs,
+        fmt,
+        tag_map,
+        label="dev",
+        intersect=intersect,
+        junit_trials=junit_trials,
+        junit_time_as_latency=junit_time_as_latency,
     )
     probe_tasks: list[Task] | None = None
     probe_scores: dict[str, dict[str, tuple[EvalScore, EvalScore]]] | None = None
     probe_pmeta: dict[str, int] | None = None
     if probe_base is not None and probe_cand is not None:
         probe_tasks, probe_scores, probe_pmeta = _load_multi_metric_stage(
-            probe_base, probe_cand, specs, fmt, tag_map, label="probe", intersect=intersect
+            probe_base,
+            probe_cand,
+            specs,
+            fmt,
+            tag_map,
+            label="probe",
+            intersect=intersect,
+            junit_trials=junit_trials,
+            junit_time_as_latency=junit_time_as_latency,
         )
         check_disjoint({"dev": dev_tasks, "probe": probe_tasks})
 
@@ -1941,6 +2305,7 @@ def _compare_runs_multi_metric(
         ledger_read_only=ledger_read_only,
         fragment_out=fragment_out,
         extra_detail=extra,
+        strict_panel_disjoint=strict_panel_disjoint,
     )
     if intersect:
         probe_dropped = bool(

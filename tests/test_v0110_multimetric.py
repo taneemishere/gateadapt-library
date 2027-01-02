@@ -186,7 +186,8 @@ def test_hybrid_holm_divides_only_by_superiority_count():
     m1_ent = next(m for m in d.detail["metrics"] if m["name"] == "m1")
     g1_ent = next(m for m in d.detail["metrics"] if m["name"] == "g1")
     assert m1_ent["alpha_threshold"] == pytest.approx(0.025)
-    assert g1_ent["alpha_threshold"] == pytest.approx(0.05)
+    assert g1_ent["alpha_threshold"] == pytest.approx(0.025)
+    assert g1_ent["alpha_two_sided"] == pytest.approx(0.05)
 
 
 def test_holm_step_down_claims_second_metric_at_full_alpha():
@@ -403,11 +404,13 @@ def test_ledger_policy_persistence_audit_and_saffron_merge(tmp_path: Path):
     assert pols["pr-101"]["metric_policy"] == "iut"
     assert [m["name"] for m in pols["pr-101"]["metrics"]] == ["accuracy", "faithfulness"]
 
-    # Single-metric Gate.audit() fails closed on multi-metric ledger commits
+    # Single-metric Gate.audit() warns and marks unaudited instead of silently skipping or crashing
     tasks = [Task(id=f"t{i}", tags={}) for i in range(10)]
     gate = Gate(run=lambda t, cfg: 1.0, dev=tasks, ledger_path=str(ledger))
-    with pytest.raises(InputError, match="multi-metric policy"):
-        gate.audit({})
+    mm_audit = gate.audit({})
+    assert len(mm_audit) == 1
+    assert mm_audit[0].detail["status"] == "unaudited_multi_metric"
+    assert "warning" in mm_audit[0].detail
 
     # audit_multi_metric keeps healthy commit, revokes on confirmed metric harm
     d_keep = audit_multi_metric(ledger, "pr-101", {"accuracy": acc_win, "faithfulness": faith_ok})
