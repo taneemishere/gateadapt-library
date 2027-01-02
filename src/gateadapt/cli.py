@@ -664,11 +664,14 @@ def cmd_audit_multi(args) -> int:
             args.baseline,
             args.candidate,
             fmt=args.format,
+            tasks=getattr(args, "tasks", None),
             intersect=args.intersect,
             alpha=args.alpha,
             min_n=args.min_n,
             pass_k=getattr(args, "pass_k", None),
+            junit_trials=bool(getattr(args, "junit_trials", False)),
             junit_time_as_latency=bool(getattr(args, "junit_time_as_latency", False)),
+            ledger_read_only=bool(getattr(args, "ledger_read_only", False)),
         )
         _emit_single(
             args,
@@ -1308,11 +1311,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("baseline", help="audit baseline eval run")
     p.add_argument("candidate", help="audit candidate eval run")
     p.add_argument("--ledger", required=True, help="ledger with committed multi-metric artifact (.jsonl)")
+    p.add_argument("--ledger-read-only", action="store_true", help="audit without writing revoke events to --ledger")
+    p.add_argument("--tasks", help="tasks (.jsonl) supplying task tags for scoped artifacts")
     p.add_argument("--format", choices=SUPPORTED_FORMATS, default="auto", help="eval log format (default: auto)")
     p.add_argument("--intersect", action="store_true", help="audit shared task IDs only")
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--min-n", type=int, default=8)
     p.add_argument("--pass-k", type=int, metavar="K")
+    p.add_argument("--trials", dest="junit_trials", action="store_true", help="treat repeated JUnit testcases as paired trials")
     p.add_argument("--junit-time-as-latency", action="store_true")
     _add_report_flags(p)
     p.set_defaults(fn=cmd_audit_multi)

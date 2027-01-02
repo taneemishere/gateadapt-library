@@ -1374,7 +1374,11 @@ def _load_junit(
     out: dict[str, EvalScore] = {}
     for tid, sc_list in grouped_scores.items():
         lat_vals = grouped_lat.get(tid)
-        lat_ms = (sum(lat_vals) / len(lat_vals)) if lat_vals else None
+        lat_ms = (
+            (sum(lat_vals) / len(lat_vals))
+            if (lat_vals and len(lat_vals) == len(sc_list))
+            else None
+        )
         out[tid] = EvalScore(
             id=tid,
             score=sum(sc_list) / len(sc_list),
@@ -1898,6 +1902,7 @@ def compare_runs(
         multiplicity=multiplicity,
         strict_panel_disjoint=strict_panel_disjoint,
         bounds=norm_bounds,
+        _scores_pre_normalized=True,
     )
     # Offline score files only carry two arms for THIS (base, cand) pair; they
     # cannot re-run hypothetical 4-arm combinations against earlier unrelated

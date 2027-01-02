@@ -200,6 +200,7 @@ class Gate:
         multiplicity: str = "alpha_pool",
         strict_panel_disjoint: bool = False,
         bounds: tuple[float, float] | None = None,
+        _scores_pre_normalized: bool = False,
     ):
         if int(workers) < 1:
             raise InputError(f"workers must be >= 1, got {workers}")
@@ -238,6 +239,7 @@ class Gate:
         self._bounds_span: float = (
             (self.bounds[1] - self.bounds[0]) if self.bounds is not None else 1.0
         )
+        self._scores_pre_normalized: bool = bool(_scores_pre_normalized)
         if isinstance(margin, bool):
             raise InputError(
                 f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
@@ -248,11 +250,14 @@ class Gate:
             raise InputError(
                 f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
             ) from e
+        if self.bounds is not None and not self._scores_pre_normalized:
+            margin_f = margin_f / self._bounds_span
         if norm_mode == "non_inferior" and (
             not math.isfinite(margin_f) or not (MIN_NI_MARGIN <= margin_f < 1.0)
         ):
+            span_hi = self._bounds_span if (self.bounds is not None and not self._scores_pre_normalized) else 1.0
             raise InputError(
-                f"non-inferiority margin must be in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
+                f"non-inferiority margin must be in [{MIN_NI_MARGIN * span_hi:g}, {span_hi:g}), got {margin!r}"
             )
         self.workers = int(workers)
         self.trials = int(trials)
@@ -336,6 +341,7 @@ class Gate:
             cache=EpisodeCache(cache_path),
             budget_usd=budget_usd,
             max_call_cost_usd=max_call_cost_usd,
+            bounds=None if self._scores_pre_normalized else self.bounds,
         )
         # a ledger path is load-bearing: the committed set rebuilds from it,
         # so stacked admission works across processes, not just CLI sessions
@@ -1532,9 +1538,10 @@ class Gate:
     def _after_commit(
         self, base_config: dict, rng: random.Random
     ) -> list[dict[str, Any]]:
-        return self._lifecycle_probe(base_config, rng) + self._retry_deferred(
-            base_config, rng
-        )
+        events = self._lifecycle_probe(base_config, rng)
+        if self.multiplicity != "e_lond":
+            events = events + self._retry_deferred(base_config, rng)
+        return events
 
     def shift(self, dev: list[Task] | None = None, probe: list[Task] | None = None) -> None:
         """Epoch boundary: swap in today's decks. Drift is a swap, not growth,
@@ -2089,8 +2096,26 @@ class Gate:
         self.surface.flush()
         if self.ledger_path and not self.ledger_read_only:
             with ledger_lock(self.ledger_path):
+                fam = mutation.family_name
+                if self.multiplicity == "saffron" and self.strict_panel_disjoint:
+                    panel_ids_rec = (detail.get("panel") or {}).get("task_ids")
+                    if panel_ids_rec:
+                        live_for_overlap = read_ledger(self.ledger_path)
+                        live_overlap = check_panel_overlap(live_for_overlap, fam, panel_ids_rec)
+                        if live_overlap is not None:
+                            if pre_commit_snap is not None:
+                                self._restore_lifecycle(pre_commit_snap)
+                            self._pools.pop(fam, None)
+                            self._ledger_fdr_snapshot = live_for_overlap
+                            raise InputError(
+                                f"panel overlap detected for family {fam!r} under SAFFRON: "
+                                f"{live_overlap['max_overlap_tasks']} shared tasks "
+                                f"({live_overlap['max_overlap_ratio'] * 100:.1f}%) across "
+                                f"{live_overlap['overlapping_entries']} prior entries "
+                                f"({', '.join(live_overlap['overlapping_artifacts'][:5])}); "
+                                "use disjoint panels per PR or switch to --multiplicity e-lond / alpha-pool"
+                            )
                 if pending_alpha:
-                    fam = mutation.family_name
                     fdr_evs = [ev for ev in pending_alpha if ev.get("event") == "fdr_step"]
                     if fdr_evs:
                         live_events = read_ledger(self.ledger_path)
@@ -2271,6 +2296,7 @@ class Gate:
                             alpha=self.alpha,
                             min_n=self.min_n,
                             meta_pairs=mm_meta,
+                            ledger_read_only=self.ledger_read_only,
                         )
                         if d_mm.detail.get("status") == "revoked":
                             self.committed = [c for c in self.committed if c.id != m.id]
@@ -2300,11 +2326,21 @@ class Gate:
                         )
                     )
                     continue
-                pol_margin = float(stored.get("margin", 0.02))
+                pol_bounds = (
+                    parse_bounds(stored["bounds"])
+                    if stored.get("bounds") is not None
+                    else self.bounds
+                )
+                pol_span = (pol_bounds[1] - pol_bounds[0]) if pol_bounds is not None else 1.0
+                pol_margin_raw = float(stored.get("margin", 0.02 * pol_span))
+                pol_margin_norm = pol_margin_raw / pol_span
                 pol_gr = Guardrails.from_dict(stored.get("guardrails"))
             else:
                 pol_mode = self.mode
-                pol_margin = self.margin
+                pol_bounds = self.bounds
+                pol_span = self._bounds_span
+                pol_margin_norm = self.margin
+                pol_margin_raw = self.margin * pol_span
                 pol_gr = self.guardrails
                 print(
                     f"gateadapt: warning: artifact {m.id!r} has no stored admission policy "
@@ -2322,25 +2358,27 @@ class Gate:
             )
             detail: dict[str, Any] = {
                 "n": res.n,
-                "diff": res.diff,
+                "diff": res.diff * pol_span,
                 "wins": res.wins,
                 "losses": res.losses,
                 "p": res.p,
                 "mode": pol_mode,
             }
+            if pol_bounds is not None:
+                detail["bounds"] = [pol_bounds[0], pol_bounds[1]]
             if fallback:
                 detail["policy_fallback"] = True
             if pol_mode == "non_inferior":
                 ci_ni = res.non_inferiority_ci(level=1 - self.alpha)
-                detail["margin"] = pol_margin
-                detail["ci"] = list(ci_ni)
+                detail["margin"] = pol_margin_raw
+                detail["ci"] = [ci_ni[0] * pol_span, ci_ni[1] * pol_span]
                 detail["ci_level"] = 1 - self.alpha
-                detail["p"] = non_inferiority_p(res, pol_margin)
+                detail["p"] = non_inferiority_p(res, pol_margin_norm)
                 detail["revoke_rule"] = (
-                    f"ci_lo < -{pol_margin:g} at {(1 - self.alpha) * 100:g}% level"
+                    f"ci_lo < -{pol_margin_raw:g} at {(1 - self.alpha) * 100:g}% level"
                 )
             else:
-                detail["revoke_rule"] = f"diff <= -{_HARM_FLOOR} and p < {self.alpha}"
+                detail["revoke_rule"] = f"diff <= -{_HARM_FLOOR * pol_span:g} and p < {self.alpha}"
             if gr is not None:
                 detail["guardrails"] = gr
 
@@ -2351,22 +2389,28 @@ class Gate:
             elif res.n < self.min_n:
                 detail["status"] = "kept_scope_starved"
             elif pol_mode == "non_inferior":
-                if detail["ci"][0] < -pol_margin:
+                if ci_ni[0] < -pol_margin_norm:
                     self._revoke(
                         m,
                         "ni_margin_breach",
-                        {"diff": res.diff, "ci_lo": detail["ci"][0], "margin": pol_margin},
+                        {
+                            "diff": res.diff * pol_span,
+                            "ci_lo": ci_ni[0] * pol_span,
+                            "margin": pol_margin_raw,
+                        },
                     )
                     detail["status"] = "revoked"
                 else:
                     detail["status"] = "kept"
             elif _harm(res, self.alpha):
-                self._revoke(m, "drift_harm", {"diff": res.diff})
+                self._revoke(m, "drift_harm", {"diff": res.diff * pol_span})
                 detail["status"] = "revoked"
             else:
                 detail["status"] = "kept"
             detail["state_after"] = self.artifact_state(m.id)["state"].value
-            if self.ledger_path:
+            if self.ledger_read_only:
+                detail["provisional"] = True
+            elif self.ledger_path:
                 append_event(
                     self.ledger_path,
                     {

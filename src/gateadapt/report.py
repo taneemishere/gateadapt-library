@@ -219,9 +219,13 @@ def format_markdown(
             label = f"{label} (PROVISIONAL)"
         verdict = f"**{label}**"
         if det.get("mode") == "multi_metric" and "status" in det and "metrics" in det:
-            region = f"n={det.get('n', 0)}"
-            n_ok = sum(1 for m in det["metrics"] if isinstance(m, dict) and not m.get("harm"))
-            diff_s = f"`{det.get('metric_policy', 'iut')}` ({n_ok}/{len(det['metrics'])} ok)"
+            if det.get("status") == "unaudited_multi_metric":
+                region = "-"
+                diff_s = f"`{det.get('metric_policy', 'iut')}` (unaudited: {len(det['metrics'])} metrics)"
+            else:
+                region = f"n={det.get('n', 0)}"
+                n_ok = sum(1 for m in det["metrics"] if isinstance(m, dict) and not m.get("harm"))
+                diff_s = f"`{det.get('metric_policy', 'iut')}` ({n_ok}/{len(det['metrics'])} ok)"
             ci_s = "-"
             p_s = "-"
             wl_s = "-"
@@ -528,6 +532,8 @@ def format_markdown(
         flip_lines: list[str] = []
         if det.get("mode") == "multi_metric" and det.get("metrics"):
             for m in det["metrics"]:
+                if not isinstance(m, dict):
+                    continue
                 m_fl = m.get("flipped") or {}
                 if m_fl.get("wins") or m_fl.get("losses"):
                     txt = _fmt_flipped_inline(m_fl, m.get("wins", 0), m.get("losses", 0))

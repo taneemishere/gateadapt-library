@@ -37,12 +37,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .decks import load_tasks
 from .errors import InputError
 from .guardrails import Guardrails, evaluate_guardrails, validate_telemetry_completeness
 from .ledger import (
     _append,
     build_fragment,
     check_panel_overlap,
+    committed_from_ledger,
     ledger_lock,
     panel_fingerprint,
     policies_from_ledger,
@@ -51,8 +53,10 @@ from .ledger import (
     rebuild_fdr_pool,
     validate_and_apply_fdr_steps,
 )
-from .models import Decision, LifecycleState, Mutation, Verdict
+from .models import Decision, LifecycleState, Mutation, Task, Verdict
 from .multiplicity import ELOND, SAFFRON, AlphaPool, OnlineFDRPool
+from .scope import infer_spec
+from .scope import validate as validate_scope
 from .stats import (
     MIN_NI_MARGIN,
     PairedResult,
@@ -1013,6 +1017,17 @@ def evaluate_multi_metric(
         with ledger_lock(ledger_path):
             if mult in ("saffron", "e_lond"):
                 existing = read_ledger(ledger_path)
+                if mult == "saffron" and strict_panel_disjoint and dev_id_list:
+                    live_overlap = check_panel_overlap(existing, fam_name, dev_id_list)
+                    if live_overlap is not None:
+                        raise InputError(
+                            f"panel overlap detected for family {fam_name!r} under SAFFRON: "
+                            f"{live_overlap['max_overlap_tasks']} shared tasks "
+                            f"({live_overlap['max_overlap_ratio'] * 100:.1f}%) across "
+                            f"{live_overlap['overlapping_entries']} prior entries "
+                            f"({', '.join(live_overlap['overlapping_artifacts'][:5])}); "
+                            "use disjoint panels per PR or switch to --multiplicity e-lond / alpha-pool"
+                        )
                 fresh_pool, fresh_target = rebuild_fdr_pool(existing, fam_name, mult, alpha)
                 fdr_evs = [e for e in pending_events if e.get("event") == "fdr_step"]
                 ok, reason_info = validate_and_apply_fdr_steps(fresh_pool, fresh_target, fdr_evs)
@@ -1067,6 +1082,7 @@ def audit_multi_metric(
     alpha: float = 0.05,
     min_n: int = 8,
     meta_pairs: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = (),
+    ledger_read_only: bool = False,
 ) -> Decision:
     """Re-audit a committed multi-metric artifact against its stored ledger policy.
 
@@ -1168,19 +1184,22 @@ def audit_multi_metric(
     }
     if gr is not None:
         detail["guardrails"] = gr
+    if ledger_read_only:
+        detail["provisional"] = True
 
     if status == "revoked":
         reason = "guardrails" if gr_breach else "metric_harm"
-        with ledger_lock(ledger_path):
-            _append(
-                ledger_path,
-                {
-                    "event": "revoke",
-                    "artifact_id": artifact_id,
-                    "reason": reason,
-                    "detail": detail,
-                },
-            )
+        if not ledger_read_only:
+            with ledger_lock(ledger_path):
+                _append(
+                    ledger_path,
+                    {
+                        "event": "revoke",
+                        "artifact_id": artifact_id,
+                        "reason": reason,
+                        "detail": detail,
+                    },
+                )
         return Decision(artifact_id=artifact_id, verdict=Verdict.REJECT, detail=detail)
     return Decision(artifact_id=artifact_id, verdict=Verdict.COMMIT, detail=detail)
 
@@ -1192,19 +1211,23 @@ def audit_multi_metric_runs(
     candidate: str | Path,
     *,
     fmt: str = "auto",
+    tasks: str | Path | Sequence[Task] | None = None,
     intersect: bool = False,
     alpha: float = 0.05,
     min_n: int = 8,
     pass_k: int | None = None,
+    junit_trials: bool = False,
     junit_time_as_latency: bool = False,
+    ledger_read_only: bool = False,
 ) -> Decision:
     """File-based re-audit of a committed multi-metric artifact.
 
-    Reads the artifact's recorded metric specs, bounds, and guardrails from
-    `ledger_path`, loads `baseline` and `candidate` eval logs directly, and
-    delegates to `audit_multi_metric()`.
+    Reads the artifact's committed scope, recorded metric specs, bounds, and
+    guardrails from `ledger_path`, loads `baseline` and `candidate` eval logs
+    directly, filters to the artifact's declared scope, and delegates to
+    `audit_multi_metric()`.
     """
-    from .adapters import _build_paired_result_for_metric, load_eval_run_multi
+    from .adapters import _load_multi_metric_stage, _measure_multi_metric_stage
 
     policies = policies_from_ledger(ledger_path)
     stored = policies.get(artifact_id)
@@ -1212,68 +1235,47 @@ def audit_multi_metric_runs(
         raise InputError(
             f"artifact {artifact_id!r} has no committed multi-metric policy in {ledger_path}"
         )
-    specs = tuple(MetricSpec.from_dict(m) for m in stored.get("metrics", ()))
-    metric_names = [sp.name for sp in specs]
-    bounds_map = {sp.name: sp.bounds for sp in specs}
-    base_multi = load_eval_run_multi(
-        baseline,
-        fmt=fmt,
-        metrics=metric_names,
-        bounds_by_metric=bounds_map,
-        junit_time_as_latency=junit_time_as_latency,
-    )
-    cand_multi = load_eval_run_multi(
-        candidate,
-        fmt=fmt,
-        metrics=metric_names,
-        bounds_by_metric=bounds_map,
-        junit_time_as_latency=junit_time_as_latency,
-    )
-    base_ids = set(base_multi[metric_names[0]])
-    cand_ids = set(cand_multi[metric_names[0]])
-    if base_ids != cand_ids and not intersect:
-        only_b = sorted(base_ids - cand_ids)
-        only_c = sorted(cand_ids - base_ids)
-        parts = []
-        if only_b:
-            parts.append(f"{len(only_b)} only in baseline ({_fmt_ids(only_b)})")
-        if only_c:
-            parts.append(f"{len(only_c)} only in candidate ({_fmt_ids(only_c)})")
+    committed = committed_from_ledger(ledger_path)
+    mut = next((m for m in committed if m.id == artifact_id), None)
+    if mut is None:
         raise InputError(
-            "audit baseline and candidate task sets do not match: "
-            + "; ".join(parts)
-            + " (pass intersect=True to audit shared tasks only)"
+            f"artifact {artifact_id!r} is not currently committed in {ledger_path}"
         )
-    shared = sorted(base_ids & cand_ids)
-    if not shared:
-        raise InputError("no shared task IDs between audit baseline and candidate")
 
-    metric_results: dict[str, PairedResult] = {}
-    for sp in specs:
-        metric_results[sp.name] = _build_paired_result_for_metric(
-            shared,
-            base_multi[sp.name],
-            cand_multi[sp.name],
-            pass_k=pass_k,
-            bounds=sp.bounds,
-            metric_name=sp.name,
-        )
-    first = metric_names[0]
+    specs = tuple(MetricSpec.from_dict(m) for m in stored.get("metrics", ()))
+    tag_map: dict[str, dict[str, Any]] = {}
+    if tasks is not None:
+        tlist = load_tasks(tasks) if isinstance(tasks, str | Path) else list(tasks)
+        for t in tlist:
+            tag_map[t.id] = dict(t.tags)
 
-    def _ev_meta(ev: Any) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        if ev.cost_usd is not None:
-            out["cost_usd"] = ev.cost_usd
-        if ev.latency_ms is not None:
-            out["latency_ms"] = ev.latency_ms
-        if ev.violations:
-            out["violations"] = list(ev.violations)
-        return out
+    ordered_tasks, per_metric_scores, _ = _load_multi_metric_stage(
+        baseline,
+        candidate,
+        specs,
+        fmt,
+        tag_map,
+        label="audit",
+        intersect=intersect,
+        junit_trials=junit_trials,
+        junit_time_as_latency=junit_time_as_latency,
+    )
+    if mut.scope_ast is not None and mut.scope_ast != ("all",):
+        scope_errs = validate_scope(mut.scope_ast, infer_spec(ordered_tasks))
+        if scope_errs:
+            raise InputError(
+                f"cannot evaluate stored scope {mut.scope_text or mut.scope_ast!r} for artifact {artifact_id!r} "
+                f"on audit logs ({'; '.join(scope_errs)}); pass tasks=... (--tasks) supplying task tags"
+            )
 
-    meta_pairs = [
-        (tid, _ev_meta(base_multi[first][tid]), _ev_meta(cand_multi[first][tid]))
-        for tid in shared
-    ]
+    metric_results, meta_pairs = _measure_multi_metric_stage(
+        ordered_tasks,
+        per_metric_scores,
+        specs,
+        mut,
+        label="audit",
+        pass_k=pass_k,
+    )
     return audit_multi_metric(
         ledger_path,
         artifact_id,
@@ -1281,4 +1283,5 @@ def audit_multi_metric_runs(
         alpha=alpha,
         min_n=min_n,
         meta_pairs=meta_pairs,
+        ledger_read_only=ledger_read_only,
     )

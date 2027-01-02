@@ -583,3 +583,317 @@ def test_cli_max_p95_ms_alias_fail_on_and_pass_k_note(tmp_path: Path, capsys):
     # Conflicting --fail-on and --abstain-ok exits 2
     rc_conf = main(["compare", str(b_f), str(c_f), "--fail-on", "never", "--abstain-ok"])
     assert rc_conf == 2
+
+
+# ---------------------------------------------------------------------------
+# 8. PR #9 review regression tests (all 8 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_pr9_fix1_scoped_audit_multi_metric_runs(tmp_path: Path):
+    """Scoped multi-metric artifacts must only audit in-scope tasks."""
+    ledger = tmp_path / "scoped.jsonl"
+    tasks_file = tmp_path / "tasks.jsonl"
+    b_dev = tmp_path / "b_dev.jsonl"
+    c_dev = tmp_path / "c_dev.jsonl"
+    b_aud = tmp_path / "b_aud.jsonl"
+    c_aud = tmp_path / "c_aud.jsonl"
+
+    tasks = [
+        {"id": f"r{i}", "tags": {"type": "refusal"}} for i in range(20)
+    ] + [
+        {"id": f"o{i}", "tags": {"type": "other"}} for i in range(40)
+    ]
+    tasks_file.write_text("\n".join(json.dumps(t) for t in tasks) + "\n", encoding="utf-8")
+
+    # Dev: refusal tasks improve dramatically on acc and hold faith
+    b_dev.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 0.0 if t["id"].startswith("r") else 0.5, "faith": 1.0}})
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_dev.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 1.0 if t["id"].startswith("r") else 0.5, "faith": 1.0}})
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    d_commit = compare_runs(
+        b_dev,
+        c_dev,
+        tasks=tasks_file,
+        scope='tags.type == "refusal"',
+        metrics=["acc:superiority", "faith:non-inferior:0.20"],
+        artifact_id="scoped-mm",
+        ledger_path=ledger,
+    )
+    assert d_commit.verdict == Verdict.COMMIT
+
+    # Audit: refusal tasks ALL regress (1 -> 0), while 40 unrelated 'other' tasks improve (0 -> 1).
+    # Without scope filtering the combined panel would look positive (+0.33); with scope filtering it MUST revoke!
+    b_aud.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 1.0 if t["id"].startswith("r") else 0.0, "faith": 1.0}})
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_aud.write_text(
+        "\n".join(
+            json.dumps({"id": t["id"], "scores": {"acc": 0.0 if t["id"].startswith("r") else 1.0, "faith": 1.0}})
+            for t in tasks
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Missing tags when scope requires tags.type fails clearly
+    with pytest.raises(InputError, match="cannot evaluate stored scope"):
+        audit_multi_metric_runs(ledger, "scoped-mm", b_aud, c_aud)
+
+    # Supplying tasks= filters strictly to the 20 refusal tasks and revokes!
+    d_aud = audit_multi_metric_runs(ledger, "scoped-mm", b_aud, c_aud, tasks=tasks_file)
+    assert d_aud.verdict == Verdict.REJECT
+    assert d_aud.detail["status"] == "revoked"
+    assert d_aud.detail["n"] == 20
+
+
+def test_pr9_fix2_junit_missing_trial_time_rejected_by_latency_guardrail(tmp_path: Path):
+    """If any repeated JUnit trial omits `time`, latency guardrail must fail closed."""
+    b_xml = tmp_path / "b.xml"
+    c_xml = tmp_path / "c.xml"
+    b_xml.write_text(
+        '<?xml version="1.0"?>\n<testsuite name="pytest">\n'
+        + "\n".join(
+            f'  <testcase classname="t" name="c{i}" time="0.10" />\n'
+            f'  <testcase classname="t" name="c{i}" time="0.10" />'
+            for i in range(10)
+        )
+        + "\n</testsuite>\n",
+        encoding="utf-8",
+    )
+    # Candidate omits `time` on trial 2 of c0
+    c_rows = [
+        '  <testcase classname="t" name="c0" time="0.15" />',
+        '  <testcase classname="t" name="c0" />',
+    ] + [
+        f'  <testcase classname="t" name="c{i}" time="0.15" />\n'
+        f'  <testcase classname="t" name="c{i}" time="0.15" />'
+        for i in range(1, 10)
+    ]
+    c_xml.write_text(
+        '<?xml version="1.0"?>\n<testsuite name="pytest">\n' + "\n".join(c_rows) + "\n</testsuite>\n",
+        encoding="utf-8",
+    )
+    # Without latency guardrail: allowed
+    d_ok = compare_runs(b_xml, c_xml, junit_trials=True, junit_time_as_latency=True)
+    assert d_ok.verdict in (Verdict.COMMIT, Verdict.ABSTAIN_WITH_RECORD, Verdict.REJECT)
+    # With latency guardrail: incomplete trial timing MUST fail closed with InputError
+    with pytest.raises(InputError, match="latency_ms"):
+        compare_runs(
+            b_xml,
+            c_xml,
+            junit_trials=True,
+            junit_time_as_latency=True,
+            guardrails=Guardrails(max_p95_latency_ms=200.0),
+        )
+
+
+def test_pr9_fix3_and_fix8_live_bounds_and_bounded_ni_audit(tmp_path: Path):
+    """Live Gate(--bounds 1:5) normalizes rubric scores and Gate.audit scales stored NI margins."""
+    from gateadapt.errors import AgentError
+
+    ledger = tmp_path / "bounded.jsonl"
+    tasks = [Task(id=f"t{i}", tags={}) for i in range(100)]
+
+    # Live runner returning 1..5 rubric scores (diff = +0.0 on 1..5, margin = 0.4 == 0.10 normalized)
+    def rubric_run(task: Task, cfg: dict) -> float:
+        return 4.0 if cfg.get("v2") else 4.0
+
+    g = Gate(
+        run=rubric_run,
+        dev=tasks,
+        draws=1,
+        mode="non_inferior",
+        margin=0.4,
+        bounds=(1.0, 5.0),
+        ledger_path=str(ledger),
+    )
+    m = Mutation(id="rubric-ni", patch={"v2": True}, scope="all")
+    d = g.admit({}, m)
+    assert d.verdict == Verdict.COMMIT
+    assert d.detail["margin"] == pytest.approx(0.4)
+    assert d.detail["bounds"] == [1.0, 5.0]
+
+    # Out-of-range live score (> 5.0) raises AgentError naming the declared [1, 5] bounds
+    g_bad = Gate(run=lambda t, cfg: 6.0, dev=tasks[:12], draws=1, bounds=(1.0, 5.0))
+    with pytest.raises(AgentError, match=r"\[1, 5\]"):
+        g_bad.admit({}, Mutation(id="oob", patch={"v2": True}, scope="all"))
+
+    # Audit where candidate drops by 1.0 point on 1..5 rubric (-0.25 normalized).
+    # Unscaled bug would compare -0.25 >= -0.4 and falsely KEEP; fixed code compares -0.25 < -0.10 and REVOKES!
+    g_aud = Gate(
+        run=lambda t, cfg: 3.0 if cfg.get("v2") else 4.0,
+        dev=tasks,
+        draws=1,
+        bounds=(1.0, 5.0),
+        ledger_path=str(ledger),
+    )
+    aud_decisions = g_aud.audit({})
+    assert len(aud_decisions) == 1
+    assert aud_decisions[0].verdict == Verdict.REJECT
+    assert aud_decisions[0].detail["status"] == "revoked"
+    assert aud_decisions[0].detail["margin"] == pytest.approx(0.4)
+    assert aud_decisions[0].detail["diff"] == pytest.approx(-1.0)
+
+
+def test_pr9_fix4_elond_disables_deferred_promotion(tmp_path: Path):
+    """Under e-LOND, post-commit lifecycle must NOT promote deferred artifacts via sign test."""
+    dev = [Task(id=f"d{i}", tags={}) for i in range(60)]
+    probe = [Task(id=f"p{i}", tags={}) for i in range(40)]
+
+    # A has 0 solo gain (abstains -> deferred); B has strong solo gain (+0.9) and makes A+B even better (+1.0)
+    def run_fn(task: Task, cfg: dict) -> float:
+        has_a = bool(cfg.get("a"))
+        has_b = bool(cfg.get("b"))
+        if has_a and has_b:
+            return 1.0
+        if has_b:
+            return 0.65
+        return 0.1
+
+    g = Gate(
+        run=run_fn,
+        dev=dev,
+        probe=probe,
+        draws=1,
+        multiplicity="e_lond",
+        alpha=0.05,
+        ledger_path=str(tmp_path / "elond.jsonl"),
+    )
+    d_a = g.admit({}, Mutation(id="mut-a", patch={"a": True}, scope="all", family="fam"))
+    assert d_a.verdict == Verdict.ABSTAIN_WITH_RECORD
+    d_b = g.admit({}, Mutation(id="mut-b", patch={"b": True}, scope="all", family="fam"))
+    assert d_b.verdict == Verdict.COMMIT
+    # Only mut-b may be committed; mut-a must NOT be promoted outside e-LOND!
+    committed_ids = [m.id for m in g.committed]
+    assert "mut-b" in committed_ids
+    assert "mut-a" not in committed_ids
+
+
+def test_pr9_fix5_concurrent_strict_panel_disjoint_rechecked_under_lock(tmp_path: Path):
+    """Strict SAFFRON panel disjointness must be re-checked under lock at publication time."""
+    ledger = tmp_path / "race.jsonl"
+    tasks = [Task(id=f"t{i}", tags={}) for i in range(30)]
+    r_win = lambda t, cfg: 1.0 if cfg.get("ok") else 0.0  # noqa: E731
+
+    # Simulate two concurrent processes: g2 reads empty ledger before g1 writes, then g1 publishes
+    # BEFORE g2's _record acquires ledger_lock.
+    g1 = Gate(
+        run=r_win,
+        dev=tasks,
+        draws=1,
+        multiplicity="saffron",
+        strict_panel_disjoint=True,
+        ledger_path=str(ledger),
+    )
+    g2 = Gate(
+        run=r_win,
+        dev=tasks,
+        draws=1,
+        multiplicity="saffron",
+        strict_panel_disjoint=True,
+        ledger_path=str(ledger),
+    )
+
+    orig_probe = g2._transfer_probe
+
+    def racing_probe(*args, **kwargs):
+        # While g2 is mid-evaluation (past the early check), g1 commits on the SAME panel!
+        assert g1.admit({}, Mutation(id="pr-first", patch={"ok": True}, scope="all", family="race")).verdict == Verdict.COMMIT
+        return orig_probe(*args, **kwargs)
+
+    g2._transfer_probe = racing_probe  # type: ignore[method-assign]
+    with pytest.raises(InputError, match="panel overlap detected"):
+        g2.admit({}, Mutation(id="pr-second", patch={"ok": True}, scope="all", family="race"))
+
+    # Ledger must contain ONLY pr-first, never pr-second, and g2's in-memory committed set rolled back
+    committed_ids = [m.id for m in g2.committed]
+    assert "pr-second" not in committed_ids
+    raw_lines = ledger.read_text(encoding="utf-8")
+    assert "pr-first" in raw_lines
+    assert "pr-second" not in raw_lines
+
+
+def test_pr9_fix6_and_fix7_readonly_audit_and_markdown_on_unaudited_multimetric(tmp_path: Path):
+    """Read-only Gate.audit must not mutate ledger.jsonl, and format_markdown must handle unaudited_multi_metric."""
+    ledger = tmp_path / "ro_audit.jsonl"
+    b_f = tmp_path / "b.jsonl"
+    c_f = tmp_path / "c.jsonl"
+    b_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "scores": {"acc": 0.0 if i < 20 else 1.0, "faith": 1.0}})
+            for i in range(60)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "scores": {"acc": 1.0, "faith": 1.0}})
+            for i in range(60)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        compare_runs(
+            b_f,
+            c_f,
+            metrics=["acc:superiority", "faith:non-inferior:0.08"],
+            artifact_id="mm-ro",
+            ledger_path=ledger,
+        ).verdict
+        == Verdict.COMMIT
+    )
+    tasks = [Task(id=f"s{i}", tags={}) for i in range(20)]
+    g_w = Gate(run=lambda t, cfg: 1.0 if cfg.get("ok") else 0.0, dev=tasks, draws=1, ledger_path=str(ledger))
+    assert g_w.admit({}, Mutation(id="single-ro", patch={"ok": True}, scope="all")).verdict == Verdict.COMMIT
+
+    before_bytes = ledger.read_bytes()
+
+    # Read-only Gate.audit with harming multi-metric results MUST NOT modify ledger.jsonl
+    g_ro = Gate(
+        run=lambda t, cfg: 1.0 if cfg.get("ok") else 0.0,
+        dev=tasks,
+        draws=1,
+        ledger_path=str(ledger),
+        ledger_read_only=True,
+    )
+    bad_faith = _make_pair([1.0] * 60, [0.0] * 30 + [1.0] * 30)
+    ok_acc = _make_pair([0.0] * 20 + [1.0] * 40, [1.0] * 60)
+    res_ro = g_ro.audit({}, multi_metric_results={"mm-ro": {"acc": ok_acc, "faith": bad_faith}})
+    by_id = {d.artifact_id: d for d in res_ro}
+    assert by_id["mm-ro"].detail["status"] == "revoked"
+    assert by_id["mm-ro"].detail["provisional"] is True
+    assert ledger.read_bytes() == before_bytes
+
+    # Also test format_markdown on unaudited_multi_metric (Fix #7: string metric names must not crash!)
+    g_ro2 = Gate(
+        run=lambda t, cfg: 1.0 if cfg.get("ok") else 0.0,
+        dev=tasks,
+        draws=1,
+        ledger_path=str(ledger),
+        ledger_read_only=True,
+    )
+    res_un = g_ro2.audit({})
+    md = format_markdown(res_un)
+    assert "mm-ro" in md
+    assert "unaudited" in md.lower()
+    assert ledger.read_bytes() == before_bytes
+

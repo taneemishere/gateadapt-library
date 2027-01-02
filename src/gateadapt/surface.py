@@ -207,6 +207,7 @@ class RunSurface:
         cache: EpisodeCache | None = None,
         budget_usd: float | None = None,
         max_call_cost_usd: float | None = None,
+        bounds: tuple[float, float] | None = None,
     ):
         self.budget: BudgetTracker | None = (
             BudgetTracker(budget_usd) if budget_usd is not None else None
@@ -239,9 +240,13 @@ class RunSurface:
                 "(the conservative per-call cost ceiling) to enforce a hard pre-dispatch cap"
             )
         self.max_call_cost_usd: float | None = max_call_cost_usd
+        self.bounds: tuple[float, float] | None = bounds
         self.run = run
         self.draws = max(1, int(draws))
-        self.name = name or default_run_name(run)
+        base_name = name or default_run_name(run)
+        if bounds is not None:
+            base_name = f"{base_name}@bounds={bounds[0]:g}:{bounds[1]:g}"
+        self.name = base_name
         self.cache = cache if cache is not None else EpisodeCache()
         self.budget_usd = self.budget.cap_usd if self.budget is not None else None
         self.episodes = 0  # fresh run() calls this session
@@ -350,13 +355,16 @@ class RunSurface:
                     raise AgentError(
                         f"run() returned {type(raw).__name__} on task {task.id!r}; expected score in [0, 1]"
                     ) from e
-            if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            lo_b, hi_b = self.bounds if self.bounds is not None else (0.0, 1.0)
+            if not math.isfinite(score) or not lo_b <= score <= hi_b:
                 if self.budget is not None:
                     self.budget.abort(reserved)
                 self.flush()
                 raise AgentError(
-                    f"run() returned {score} on task {task.id!r}; scores must be in [0, 1]"
+                    f"run() returned {score} on task {task.id!r}; scores must be in [{lo_b:g}, {hi_b:g}]"
                 )
+            if self.bounds is not None:
+                score = (score - lo_b) / (hi_b - lo_b)
             with self._lock:
                 self.cache.append(key, score, meta=meta)
             if self.budget is not None:
