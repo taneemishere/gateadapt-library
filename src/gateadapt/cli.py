@@ -603,7 +603,8 @@ def cmd_audit(args) -> int:
         cfg = _load_mapping(args.config)
         gate = _build_gate(args)
         committed = gate.committed
-        if not committed:
+        artifact_ids = getattr(args, "artifact", None) or None
+        if not committed and not artifact_ids:
             if args.json:
                 print(format_json([], extra={"audit_report": {}}), file=out)
             elif args.markdown:
@@ -618,7 +619,6 @@ def cmd_audit(args) -> int:
                 json_extra={"audit_report": {}},
             )
             return 0
-        artifact_ids = getattr(args, "artifact", None) or None
         decisions = gate.audit(cfg, artifact_ids=artifact_ids)
         exit_code = 1 if any(d.detail.get("status") == "revoked" for d in decisions) else 0
         rep = gate.audit_report(cfg)

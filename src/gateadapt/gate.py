@@ -1352,6 +1352,24 @@ class Gate:
             return []
         return [t for t in self.probe.items if x.fires(t) and y.fires(t)]
 
+    def _revoke_orphans(self) -> list[dict[str, Any]]:
+        """Revoke any committed artifact whose declared or promoted partner is
+        no longer committed (repeating until fixed point for chains)."""
+        events: list[dict[str, Any]] = []
+        while True:
+            committed_ids = {m.id for m in self.committed}
+            found = False
+            for m in list(self.committed):
+                dep = m.partner or self.promoted_via.get(m.id)
+                if dep and dep not in committed_ids:
+                    events.append(
+                        self._revoke(m, "partner_absent", {"partner": dep})
+                    )
+                    found = True
+            if not found:
+                break
+        return events
+
     def _lifecycle_probe(
         self, base_config: dict, rng: random.Random
     ) -> list[dict[str, Any]]:
@@ -1359,14 +1377,7 @@ class Gate:
         partner left the set is revoked), then the pairwise interaction probe
        , joint gains become interaction detections, joint harms revoke the
         artifact whose effect inverted. Runs on the fresh probe deck."""
-        events: list[dict[str, Any]] = []
-        committed_ids = {m.id for m in self.committed}
-        for m in list(self.committed):
-            dep = m.partner or self.promoted_via.get(m.id)
-            if dep and dep not in committed_ids:
-                events.append(
-                    self._revoke(m, "partner_absent", {"partner": dep})
-                )
+        events: list[dict[str, Any]] = self._revoke_orphans()
         live = list(self.committed)
         for i, x in enumerate(live):
             for y in live[i + 1 :]:
@@ -2463,11 +2474,15 @@ class Gate:
                 )
             )
         if any(d.detail.get("status") == "revoked" for d in decisions):
-            # a revoked partner can orphan a conditional artifact, rerun
-            # the lifecycle probe so dependents do not linger, and return
-            # those revocations too, the caller owns the same picture the
-            # ledger gets
-            for ev in self._lifecycle_probe(base_config, self._rng("post-audit")):
+            # a revoked partner can orphan a conditional artifact; for filtered
+            # audits run only orphan cleanup so unrelated unselected pairs are
+            # never probed or revoked outside the selection
+            post_evs = (
+                self._revoke_orphans()
+                if artifact_ids is not None
+                else self._lifecycle_probe(base_config, self._rng("post-audit"))
+            )
+            for ev in post_evs:
                 if ev["event"] == "revoke":
                     decisions.append(
                         Decision(

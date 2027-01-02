@@ -978,4 +978,87 @@ def test_pr9_round2_bounds_mismatch_audit_small_range_default_margin_and_no_juni
     assert any(c.get("m01") and not c.get("m02") for c in seen_configs)
 
 
+def test_pr9_round4_filtered_audit_orphan_only_and_empty_ledger_artifact_error(tmp_path: Path):
+    """Verify the 2 round-4 PR #9 findings:
+    1) Filtered Gate.audit revokes orphaned dependents of a revoked artifact,
+       but does NOT revoke unrelated conflicting pairs outside the selection.
+    2) CLI `audit --artifact ID` on an empty ledger exits 2 instead of 0.
+    """
+    dev = [Task(id=f"d{i}", tags={}) for i in range(24)]
+    probe = [Task(id=f"p{i}", tags={}) for i in range(24)]
+    ledger = tmp_path / "filt_orphan.jsonl"
+
+    # During admission: A, dep_a (partner=A), B, C are all beneficial and non-conflicting
+    def good_run(task: Task, cfg: dict) -> float:
+        s = 0.1
+        if cfg.get("a"):
+            s += 0.3
+        if cfg.get("dep_a"):
+            s += 0.2
+        if cfg.get("b"):
+            s += 0.2
+        if cfg.get("c"):
+            s += 0.2
+        return min(1.0, s)
+
+    g = Gate(run=good_run, dev=dev, probe=probe, draws=1, ledger_path=str(ledger))
+    assert g.admit({}, Mutation(id="A", patch={"a": True}, scope="all")).verdict == Verdict.COMMIT
+    assert g.admit({}, Mutation(id="dep_a", patch={"dep_a": True}, scope="all", partner="A")).verdict == Verdict.COMMIT
+    assert g.admit({}, Mutation(id="B", patch={"b": True}, scope="all")).verdict == Verdict.COMMIT
+    assert g.admit({}, Mutation(id="C", patch={"c": True}, scope="all")).verdict == Verdict.COMMIT
+
+    # After drift: A is harmful, AND B+C now cancel each other out on probe!
+    def drifted_run(task: Task, cfg: dict) -> float:
+        if cfg.get("b") and cfg.get("c") and task.id.startswith("p"):
+            return 0.0  # severe B+C cancellation on probe
+        s = 0.5
+        if cfg.get("a"):
+            s -= 0.4  # A regresses strongly
+        if cfg.get("b"):
+            s += 0.25
+        if cfg.get("c"):
+            s += 0.25
+        return max(0.0, min(1.0, s))
+
+    g_aud = Gate(run=drifted_run, dev=dev, probe=probe, draws=1, ledger_path=str(ledger))
+    decs = g_aud.audit({}, artifact_ids=["A"])
+    revoked_ids = {d.artifact_id for d in decs if d.detail.get("status") == "revoked"}
+    # A is revoked for drift harm, and dep_a is revoked as an orphan because partner A left;
+    # B and C must NOT be revoked during a filtered audit of A!
+    assert "A" in revoked_ids
+    assert "dep_a" in revoked_ids
+    assert "B" not in revoked_ids
+    assert "C" not in revoked_ids
+    remaining = {m.id for m in g_aud.committed}
+    assert {"B", "C"}.issubset(remaining)
+
+    # CLI `audit --artifact missing-id` on an empty ledger MUST exit 2 (input error), not 0!
+    empty_ledger = tmp_path / "empty.jsonl"
+    empty_ledger.write_text("", encoding="utf-8")
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text("{}\n", encoding="utf-8")
+    tasks_file = tmp_path / "tasks.jsonl"
+    tasks_file.write_text("\n".join(json.dumps({"id": f"t{i}", "tags": {}}) for i in range(10)) + "\n", encoding="utf-8")
+    runner = tmp_path / "r.py"
+    runner.write_text("def run(task, cfg): return 1.0\n", encoding="utf-8")
+    rc = main(
+        [
+            "audit",
+            "--config",
+            str(cfg_file),
+            "--tasks",
+            str(tasks_file),
+            "--run",
+            f"{runner}:run",
+            "--ledger",
+            str(empty_ledger),
+            "--artifact",
+            "release-a",
+            "--json",
+        ]
+    )
+    assert rc == 2
+
+
+
 
