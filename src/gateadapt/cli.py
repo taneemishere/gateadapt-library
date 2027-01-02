@@ -618,7 +618,8 @@ def cmd_audit(args) -> int:
                 json_extra={"audit_report": {}},
             )
             return 0
-        decisions = gate.audit(cfg)
+        artifact_ids = getattr(args, "artifact", None) or None
+        decisions = gate.audit(cfg, artifact_ids=artifact_ids)
         exit_code = 1 if any(d.detail.get("status") == "revoked" for d in decisions) else 0
         rep = gate.audit_report(cfg)
         extra_lines: list[str] = []
@@ -635,7 +636,7 @@ def cmd_audit(args) -> int:
                 file=out,
             )
         else:
-            print(f"re-auditing {len(committed)} committed mutation(s)")
+            print(f"re-auditing {len(decisions)} committed mutation(s)")
             for d in decisions:
                 status = d.detail.get("status", "")
                 print(
@@ -1282,6 +1283,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--run")
     g.add_argument("--cmd", dest="cmd_runner", metavar="CMD")
     p.add_argument("--ledger", help="ledger with committed artifacts (.jsonl)")
+    p.add_argument(
+        "--artifact",
+        action="append",
+        metavar="ID",
+        help="re-audit only the specified committed artifact ID (repeatable; keeps full committed stack as context)",
+    )
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--trials", type=int, default=1, help="paired trials per task, clustered by case (default 1)")
     p.add_argument("--budget-usd", type=float, metavar="USD",

@@ -944,4 +944,38 @@ def test_pr9_round2_bounds_mismatch_audit_small_range_default_margin_and_no_juni
     with pytest.raises(InputError, match="format 'junit'"):
         audit_multi_metric_runs(ledger, "rubric-m", tmp_path / "b.xml", tmp_path / "c.xml", fmt="junit")
 
+    # 4) Mixed-bounds ledger: audit a selected artifact with artifact_ids=[...] while preserving full stack context
+    mixed_ledger = tmp_path / "mixed_bounds.jsonl"
+    seen_configs: list[dict] = []
+
+    def stacked_run(task: Task, cfg: dict) -> float:
+        seen_configs.append(dict(cfg))
+        score = 0.0
+        if cfg.get("m01"):
+            score += 0.5
+        if cfg.get("m02"):
+            score += 0.5
+        return score
+
+    g_01 = Gate(run=stacked_run, dev=tasks, draws=1, ledger_path=str(mixed_ledger))
+    assert g_01.admit({}, Mutation(id="m01", patch={"m01": True}, scope="all")).verdict == Verdict.COMMIT
+
+    g_02 = Gate(run=stacked_run, dev=tasks, draws=1, bounds=(0.0, 2.0), ledger_path=str(mixed_ledger))
+    assert g_02.admit({}, Mutation(id="m02", patch={"m02": True}, scope="all")).verdict == Verdict.COMMIT
+
+    # Unfiltered audit fails fast on bounds mismatch
+    with pytest.raises(InputError, match="artifact_ids"):
+        g_02.audit({})
+
+    # Filtered audit on a fresh Gate checks only m02's bounds (0:2) while STILL keeping m01 in the deployment stack!
+    g_02_aud = Gate(run=stacked_run, dev=tasks, draws=1, bounds=(0.0, 2.0), ledger_path=str(mixed_ledger))
+    seen_configs.clear()
+    d_m02 = g_02_aud.audit({}, artifact_ids=["m02"])
+    assert len(d_m02) == 1
+    assert d_m02[0].artifact_id == "m02"
+    assert d_m02[0].detail["status"] == "kept"
+    assert any(c.get("m01") and c.get("m02") for c in seen_configs)
+    assert any(c.get("m01") and not c.get("m02") for c in seen_configs)
+
+
 

@@ -25,7 +25,7 @@ import math
 import random
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -2252,6 +2252,7 @@ class Gate:
         base_config: dict,
         tasks: list[Task] | None = None,
         *,
+        artifact_ids: Sequence[str] | None = None,
         multi_metric_results: Mapping[str, Mapping[str, PairedResult]] | None = None,
         multi_metric_meta_pairs: Mapping[str, list[tuple[str, Mapping[str, Any], Mapping[str, Any]]]] | None = None,
     ) -> list[Decision]:
@@ -2261,6 +2262,10 @@ class Gate:
         warning for older ledger entries). Measured harm or guardrail breach
         revokes; a starved region keeps but records.
 
+        Pass `artifact_ids` to re-audit a subset of committed artifacts (e.g.
+        when one ledger holds commits admitted under different score bounds)
+        while still measuring each artifact against the full committed stack.
+
         On mixed ledgers containing multi-metric commits:
         - If `multi_metric_results` supplies paired results for a multi-metric
           artifact, routes it directly to `audit_multi_metric()`.
@@ -2268,8 +2273,19 @@ class Gate:
           `ABSTAIN_WITH_RECORD` decision (`status='unaudited_multi_metric'`)
           instead of silently skipping it or crashing single-metric audits."""
         pool = tasks or self.dev.items
+        if artifact_ids is not None:
+            wanted = {str(aid) for aid in artifact_ids}
+            committed_by_id = {m.id: m for m in self.committed}
+            missing = sorted(wanted - set(committed_by_id))
+            if missing:
+                raise InputError(
+                    f"artifact(s) not currently committed in ledger: {', '.join(repr(x) for x in missing)}"
+                )
+            targets = [m for m in list(self.committed) if m.id in wanted]
+        else:
+            targets = list(self.committed)
         gate_bounds = self.bounds if self.bounds is not None else (0.0, 1.0)
-        for m in list(self.committed):
+        for m in targets:
             stored = self._artifact_policies.get(m.id)
             if stored is None or str(stored.get("mode", "superiority")) == "multi_metric":
                 continue
@@ -2282,10 +2298,10 @@ class Gate:
                     f"[{expected_bounds[0]:g}, {expected_bounds[1]:g}], but audit Gate is "
                     f"configured with [{gate_bounds[0]:g}, {gate_bounds[1]:g}]; "
                     f"pass bounds={expected_bounds} (--bounds {expected_bounds[0]:g}:{expected_bounds[1]:g}) "
-                    "so audit scores and stored margins use the same scale"
+                    "or pass artifact_ids=[...] (--artifact ID) to audit a subset with matching bounds"
                 )
         decisions: list[Decision] = []
-        for m in list(self.committed):
+        for m in targets:
             rng = self._rng(f"reaudit-{m.id}")
             others = [c for c in self.committed if c is not m]
             stored = self._artifact_policies.get(m.id)
