@@ -23,7 +23,7 @@ inputs:
     required: false
     default: ""
   format:
-    description: "Eval log format: auto, jsonl, csv, inspect, promptfoo, harbor, ctrf"
+    description: "Eval log format: auto, jsonl, csv, inspect, promptfoo, harbor, ctrf, junit"
     required: false
     default: "auto"
   scorer:
@@ -174,9 +174,29 @@ inputs:
     required: false
     default: ""
   multiplicity:
-    description: "Multiplicity policy: 'alpha-pool' (default) or 'saffron' (online FDR)"
+    description: "Multiplicity policy: 'alpha-pool' (default), 'saffron' (online FDR), or 'e-lond' (arbitrary-dependence e-value FDR)"
     required: false
     default: "alpha-pool"
+  bounds:
+    description: "Declared score bounds LO:HI for non-[0, 1] scales (e.g. '1:5' or '0:100')"
+    required: false
+    default: ""
+  strict-panel-disjoint:
+    description: "Exit 2 if a SAFFRON run reuses any task ID already recorded in the family ('true' or 'false')"
+    required: false
+    default: "false"
+  junit-trials:
+    description: "Treat repeated JUnit classname::name entries as paired trials ('true' or 'false')"
+    required: false
+    default: "false"
+  junit-time-as-latency:
+    description: "Opt in to mapping JUnit testcase time (s) to latency_ms ('true' or 'false')"
+    required: false
+    default: "false"
+  fail-on:
+    description: "Exit policy: 'abstain' (default), 'reject', or 'never' (shadow mode)"
+    required: false
+    default: ""
   max-cost:
     description: "Ceiling on candidate mean cost per task (USD)"
     required: false
@@ -297,6 +317,11 @@ runs:
         GA_MARGIN: ${{ inputs.margin }}
         GA_PASS_K: ${{ inputs.pass-k }}
         GA_MULTIPLICITY: ${{ inputs.multiplicity }}
+        GA_BOUNDS: ${{ inputs.bounds }}
+        GA_STRICT_PANEL_DISJOINT: ${{ inputs.strict-panel-disjoint }}
+        GA_JUNIT_TRIALS: ${{ inputs.junit-trials }}
+        GA_JUNIT_TIME_AS_LATENCY: ${{ inputs.junit-time-as-latency }}
+        GA_FAIL_ON: ${{ inputs.fail-on }}
         GA_MAX_COST: ${{ inputs.max-cost }}
         GA_MAX_COST_INCREASE_PCT: ${{ inputs.max-cost-increase-pct }}
         GA_MAX_P95_LATENCY_MS: ${{ inputs.max-p95-latency-ms }}
@@ -342,6 +367,10 @@ runs:
                     argv += [flag, val]
             if env("GA_INTERSECT").lower() == "true":
                 argv.append("--intersect")
+            if env("GA_JUNIT_TRIALS").lower() == "true":
+                argv.append("--trials")
+            if env("GA_JUNIT_TIME_AS_LATENCY").lower() == "true":
+                argv.append("--junit-time-as-latency")
             raw_metrics = os.environ.get("GA_METRICS", "")
             for line in raw_metrics.replace(",", "\n").splitlines():
                 spec = line.strip()
@@ -382,6 +411,8 @@ runs:
             ("--mode", "GA_TEST_MODE"),
             ("--margin", "GA_MARGIN"),
             ("--multiplicity", "GA_MULTIPLICITY"),
+            ("--bounds", "GA_BOUNDS"),
+            ("--fail-on", "GA_FAIL_ON"),
             ("--max-cost", "GA_MAX_COST"),
             ("--max-cost-increase-pct", "GA_MAX_COST_INCREASE_PCT"),
             ("--max-p95-latency-ms", "GA_MAX_P95_LATENCY_MS"),
@@ -392,6 +423,8 @@ runs:
             val = env(key)
             if val:
                 argv += [flag, val]
+        if env("GA_STRICT_PANEL_DISJOINT").lower() == "true":
+            argv.append("--strict-panel-disjoint")
         if env("GA_LEDGER_READ_ONLY").lower() == "true":
             argv.append("--ledger-read-only")
         if env("GA_PR_NUMBER") and (env("GA_FRAGMENT_DIR") or env("GA_WRITE_FRAGMENT")):
@@ -528,14 +561,15 @@ runs:
       shell: bash
       env:
         GA_RC: ${{ steps.gate.outputs.exit_code }}
+        GA_FAIL_ON: ${{ inputs.fail-on }}
         GA_FAIL_ON_ABSTAIN: ${{ inputs.fail-on-abstain }}
       run: |
         rc="${GA_RC:-2}"
         if [ "$rc" -eq 0 ]; then
           exit 0
         elif [ "$rc" -eq 3 ]; then
-          if [ "$GA_FAIL_ON_ABSTAIN" = "true" ]; then
-            echo "::error::GateAdapt abstained (not enough evidence) and fail-on-abstain is enabled."
+          if [ "$GA_FAIL_ON" = "abstain" ] || [ "$GA_FAIL_ON_ABSTAIN" = "true" ]; then
+            echo "::error::GateAdapt abstained (not enough evidence) and fail-on abstain is enabled."
             exit 3
           fi
           echo "::warning::GateAdapt abstained (not enough evidence to certify or reject)."

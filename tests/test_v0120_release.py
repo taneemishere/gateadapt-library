@@ -1,0 +1,585 @@
+"""Comprehensive test suite for GateAdapt v0.12.0 features and P0/P1 fixes."""
+
+from __future__ import annotations
+
+import json
+import random
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from gateadapt import (
+    ELOND,
+    Gate,
+    Guardrails,
+    Mutation,
+    PairedResult,
+    Task,
+    Verdict,
+    audit_multi_metric_runs,
+    betting_ni_e,
+    betting_superiority_e,
+    compare_runs,
+    detect_format,
+    eval_pair,
+    evaluate_multi_metric,
+    format_junit,
+    format_markdown,
+    load_eval_run,
+    merge_fragments,
+    non_inferiority_p,
+    read_ledger,
+    tasks_needed,
+    write_fragment,
+)
+from gateadapt.cli import main
+from gateadapt.errors import InputError
+
+
+def _make_pair(base: list[float], cand: list[float], prefix: str = "t") -> PairedResult:
+    tasks = [Task(id=f"{prefix}{i}", tags={}) for i in range(len(base))]
+    return eval_pair(tasks, lambda t: (base[int(t.id[len(prefix) :])], cand[int(t.id[len(prefix) :])]))
+
+
+# ---------------------------------------------------------------------------
+# 1. Canonical sha256(task_id) betting order & exact mixed binary NI
+# ---------------------------------------------------------------------------
+
+
+def test_betting_e_and_mixed_binary_ni_are_order_invariant():
+    n = 60
+    rng = random.Random(42)
+    base = [0.0 if i < 20 else 1.0 for i in range(n)]
+    cand = [1.0 if i < 16 else (0.0 if i < 24 else 1.0) for i in range(n)]
+    ids = [f"task-{i:03d}" for i in range(n)]
+
+    tasks_a = [Task(id=tid, tags={}) for tid in ids]
+    scores = {tid: (base[i], cand[i]) for i, tid in enumerate(ids)}
+    res_a = eval_pair(tasks_a, lambda t: scores[t.id])
+
+    ids_shuf = list(ids)
+    rng.shuffle(ids_shuf)
+    tasks_b = [Task(id=tid, tags={}) for tid in ids_shuf]
+    res_b = eval_pair(tasks_b, lambda t: scores[t.id])
+
+    assert res_a.binary and res_a.wins > 0 and res_a.losses > 0
+    assert betting_superiority_e(res_a) == pytest.approx(betting_superiority_e(res_b), rel=1e-12)
+    assert betting_ni_e(res_a, 0.15) == pytest.approx(betting_ni_e(res_b, 0.15), rel=1e-12)
+    assert non_inferiority_p(res_a, 0.15) == pytest.approx(non_inferiority_p(res_b, 0.15), rel=1e-12)
+    assert res_a.non_inferiority_ci(0.95) == pytest.approx(res_b.non_inferiority_ci(0.95), rel=1e-12)
+
+
+def test_mixed_binary_ni_uses_exact_betting_martingale_and_is_more_conservative_than_tango():
+    # Per-item mixed binary (w > 0, l > 0) routes through exact betting martingale;
+    # aggregate-count PairedResult (per_item=[]) keeps Tango fallback.
+    base = [1.0] * 40 + [0.0] * 40
+    cand = [1.0] * 38 + [0.0] * 2 + [1.0] * 4 + [0.0] * 36  # w=4, l=2, diff=+0.025
+    res_item = _make_pair(base, cand)
+    res_agg = PairedResult(
+        n=res_item.n,
+        wins=res_item.wins,
+        losses=res_item.losses,
+        diff=res_item.diff,
+        diff_se=res_item.diff_se,
+        per_item=[],
+        binary=True,
+    )
+    p_bet = non_inferiority_p(res_item, margin=0.05)
+    p_tango = non_inferiority_p(res_agg, margin=0.05)
+    # Exact finite-sample betting NI is conservative relative to asymptotic Tango
+    assert p_bet >= p_tango
+
+
+# ---------------------------------------------------------------------------
+# 2. --bounds LO:HI (single-metric, multi-metric, out-of-range exit 2)
+# ---------------------------------------------------------------------------
+
+
+def test_bounds_single_and_multi_metric_original_units_and_out_of_range(tmp_path: Path):
+    base_f = tmp_path / "base.jsonl"
+    cand_f = tmp_path / "cand.jsonl"
+    n = 24
+    b_rows = [{"id": f"q{i}", "scores": {"rubric": 3.0, "safety": 80.0}} for i in range(n)]
+    c_rows = [{"id": f"q{i}", "scores": {"rubric": 4.5, "safety": 82.0}} for i in range(n)]
+    base_f.write_text("\n".join(json.dumps(r) for r in b_rows) + "\n", encoding="utf-8")
+    cand_f.write_text("\n".join(json.dumps(r) for r in c_rows) + "\n", encoding="utf-8")
+
+    # Single-metric 1:5 rubric
+    d = compare_runs(base_f, cand_f, scorer="rubric", bounds="1:5", artifact_id="rubric-1-5")
+    assert d.verdict == Verdict.COMMIT
+    assert d.detail["diff"] == pytest.approx(1.5, abs=1e-6)
+    assert d.detail["bounds"] == [1.0, 5.0]
+    assert d.detail["ci"][0] > 0.0
+
+    # Multi-metric with per-metric bounds [LO:HI]
+    d_mm = compare_runs(
+        base_f,
+        cand_f,
+        metrics=["rubric:superiority[1:5]", "safety:non-inferior:25[0:100]"],
+        artifact_id="mm-bounded",
+    )
+    assert d_mm.verdict == Verdict.COMMIT
+    r_ent = next(m for m in d_mm.detail["metrics"] if m["name"] == "rubric")
+    s_ent = next(m for m in d_mm.detail["metrics"] if m["name"] == "safety")
+    assert r_ent["diff"] == pytest.approx(1.5, abs=1e-6)
+    assert s_ent["diff"] == pytest.approx(2.0, abs=1e-6)
+    assert s_ent["margin"] == pytest.approx(25.0, abs=1e-6)
+
+    # Out-of-range score exits 2 naming offending task BEFORE spending alpha
+    bad_f = tmp_path / "bad.jsonl"
+    bad_rows = list(c_rows)
+    bad_rows[7] = {"id": "q7", "scores": {"rubric": 5.5, "safety": 82.0}}
+    bad_f.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
+    ledger = tmp_path / "ledger.jsonl"
+
+    with pytest.raises(InputError, match="q7"):
+        compare_runs(base_f, bad_f, scorer="rubric", bounds="1:5", ledger_path=ledger)
+    assert not ledger.exists()
+
+    rc = main(["compare", str(base_f), str(bad_f), "--scorer", "rubric", "--bounds", "1:5"])
+    assert rc == 2
+
+
+# ---------------------------------------------------------------------------
+# 3. e-LOND (single + multi-metric mean composite + e-Holm labels)
+# ---------------------------------------------------------------------------
+
+
+def test_elond_single_metric_and_multi_metric_mean_composite_and_eholm(tmp_path: Path):
+    el = ELOND(alpha=0.05)
+    a1 = el.peek_alpha()
+    assert a1 == pytest.approx(0.05 * 0.437490165, rel=1e-6)
+    el.observe(100.0, discovered=True)
+    # R_1 = 1 -> multiplier = (1 + 1) = 2
+    a2 = el.peek_alpha()
+    assert a2 == pytest.approx(0.05 * (0.437490165 / (2**1.6)) * 2.0, rel=1e-6)
+
+    # Single-metric e-LOND via compare_runs with strong win commits
+    n = 80
+    base = {f"t{i}": 0.0 for i in range(n)}
+    cand = {f"t{i}": (1.0 if i < 65 else 0.0) for i in range(n)}
+    d = compare_runs(base, cand, multiplicity="e-lond", alpha=0.05, artifact_id="elond-1")
+    assert d.verdict == Verdict.COMMIT
+    assert d.detail["multiplicity"] == "e_lond"
+    assert "ci95" not in d.detail  # alpha_t != 0.05 -> ci95 MUST be omitted
+
+    # Multi-metric holm under e-LOND: uses mean composite (1/S)*sum(E_s), NOT max/S,
+    # and labels winning metrics via e-Holm.
+    # Craft two metrics whose individual e-values are each above 1/alpha_t but let's also
+    # verify composite E = mean(E_s) explicitly.
+    m1 = _make_pair([0.0] * 60 + [1.0] * 20, [1.0] * 80)
+    m2 = _make_pair([0.0] * 30 + [1.0] * 50, [1.0] * 80)
+    g1 = _make_pair([1.0] * 80, [1.0] * 80)
+    d_mm = evaluate_multi_metric(
+        {"m1": m1, "m2": m2, "g1": g1},
+        ["m1:superiority", "m2:superiority", "g1:non-inferior:0.10"],
+        metric_policy="holm",
+        multiplicity="e-lond",
+        alpha=0.05,
+        artifact_id="elond-holm",
+    )
+    assert d_mm.verdict == Verdict.COMMIT
+    e1 = betting_superiority_e(m1)
+    e2 = betting_superiority_e(m2)
+    e_g1 = betting_ni_e(g1, 0.10)
+    expected_comp = min(0.5 * (e1 + e2), e_g1)
+    assert d_mm.detail["e"] == pytest.approx(expected_comp, rel=1e-4)
+    assert "m1" in d_mm.detail["winning_metrics"]
+    # Verify e-Holm label thresholds: rank 1 requires 2 / alpha_t, rank 2 requires 1 / alpha_t
+    m1_ent = next(m for m in d_mm.detail["metrics"] if m["name"] == "m1")
+    m2_ent = next(m for m in d_mm.detail["metrics"] if m["name"] == "m2")
+    assert m1_ent["e_threshold"] == pytest.approx(2.0 / d_mm.detail["alpha"], rel=1e-3)
+    assert m2_ent["e_threshold"] == pytest.approx(1.0 / d_mm.detail["alpha"], rel=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# 4. Panel-overlap tracking across EVERY prior family entry + strict mode
+# ---------------------------------------------------------------------------
+
+
+def test_panel_overlap_checks_every_prior_family_entry(tmp_path: Path):
+    ledger = tmp_path / "ledger.jsonl"
+    # PR 1: panel A (a0..a29)
+    base_a = {f"a{i}": 0.0 for i in range(30)}
+    cand_a = {f"a{i}": 1.0 for i in range(30)}
+    d1 = compare_runs(
+        base_a, cand_a, family="fam", artifact_id="pr-1", multiplicity="saffron", ledger_path=ledger
+    )
+    assert "panel_overlap" not in d1.detail
+
+    # PR 2: completely disjoint panel B (b0..b29)
+    base_b = {f"b{i}": 0.0 for i in range(30)}
+    cand_b = {f"b{i}": 1.0 for i in range(30)}
+    d2 = compare_runs(
+        base_b, cand_b, family="fam", artifact_id="pr-2", multiplicity="saffron", ledger_path=ledger
+    )
+    assert "panel_overlap" not in d2.detail
+
+    # PR 3: reuses panel A (even though PR 2 was disjoint!) -> MUST detect overlap with PR 1!
+    d3 = compare_runs(
+        base_a, cand_a, family="fam", artifact_id="pr-3", multiplicity="saffron", ledger_path=ledger
+    )
+    assert "panel_overlap" in d3.detail
+    assert "pr-1" in d3.detail["panel_overlap"]["overlapping_artifacts"]
+    assert d3.detail["panel_overlap"]["max_overlap_tasks"] == 30
+
+    md = format_markdown(d3)
+    assert "shared panel overlap under SAFFRON" in md
+
+    # Strict mode fails closed (exit 2) before touching ledger
+    before = ledger.read_text(encoding="utf-8")
+    with pytest.raises(InputError, match="panel overlap"):
+        compare_runs(
+            base_a,
+            cand_a,
+            family="fam",
+            artifact_id="pr-4",
+            multiplicity="saffron",
+            ledger_path=ledger,
+            strict_panel_disjoint=True,
+        )
+    assert ledger.read_text(encoding="utf-8") == before
+
+
+# ---------------------------------------------------------------------------
+# 5. SAFFRON / e-LOND ledger merge: re-decides commit & rewrites alpha/ci
+# ---------------------------------------------------------------------------
+
+
+def test_saffron_merge_rewrites_alpha_ci_and_refuses_stale_commit(tmp_path: Path):
+    ledger = tmp_path / "ledger.jsonl"
+
+    # Two concurrent PR fragments evaluated read-only against empty ledger (both see step 1 alpha_1)
+    # PR 1: non-committing with p=1.0 > lam=0.5 (1 win, 1 loss) -> advances SAFFRON step without
+    # candidate credit, dropping step 2 alpha_2 from ~0.00547 to ~0.00180!
+    frag1: dict = {}
+    compare_runs(
+        {f"a{i}": (1.0 if i == 1 else 0.0) for i in range(20)},
+        {f"a{i}": (1.0 if i == 0 else 0.0) for i in range(20)},
+        family="fam-s",
+        artifact_id="pr-1",
+        multiplicity="saffron",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag1,
+    )
+    # PR 2: borderline win that passes at alpha_1 (~0.00547) but FAILS at alpha_2 (~0.00180)!
+    # 9 wins / 0 losses -> sign_test_p(9, 0) = 2 / 512 = 0.00390625 -> < 0.00547 but > 0.00180!
+    frag2: dict = {}
+    d2 = compare_runs(
+        {f"b{i}": 0.0 for i in range(20)},
+        {f"b{i}": (1.0 if i < 9 else 0.0) for i in range(20)},
+        family="fam-s",
+        artifact_id="pr-2",
+        multiplicity="saffron",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag2,
+    )
+    assert d2.verdict == Verdict.COMMIT  # passed at provisional alpha_1
+
+    # PR 3: strong win (18 wins / 0 losses -> p ~ 7.6e-6) passes even at alpha_2 -> merges AND rewrites alpha/ci!
+    frag3: dict = {}
+    d3 = compare_runs(
+        {f"c{i}": 0.0 for i in range(20)},
+        {f"c{i}": (1.0 if i < 18 else 0.0) for i in range(20)},
+        family="fam-s",
+        artifact_id="pr-3",
+        multiplicity="saffron",
+        ledger_path=ledger,
+        ledger_read_only=True,
+        fragment_out=frag3,
+    )
+    assert d3.verdict == Verdict.COMMIT
+    alpha_frag3 = d3.detail["alpha"]
+
+    f1 = tmp_path / "f1.json"
+    f2 = tmp_path / "f2.json"
+    f3 = tmp_path / "f3.json"
+    frag1["pr_number"] = 1
+    frag2["pr_number"] = 2
+    frag3["pr_number"] = 3
+    write_fragment(f1, frag1)
+    write_fragment(f2, frag2)
+    write_fragment(f3, frag3)
+
+    res = merge_fragments(ledger, [f1, f2, f3])
+    merged_ids = [m["mutation_id"] for m in res["merged"]]
+    refused_ids = [r["mutation_id"] for r in res["refused"]]
+    assert merged_ids == ["pr-1", "pr-3"]
+    assert refused_ids == ["pr-2"]
+    assert res["refused"][0]["reason"] == "fdr_level_changed"
+
+    # Inspect persisted ledger for pr-3: alpha and ci_level MUST match merged step 2, NOT stale alpha_frag3!
+    events = read_ledger(ledger)
+    pr3_fdr = [e for e in events if e.get("event") == "fdr_step"][-1]
+    pr3_verdict = [
+        e for e in events if e.get("event") == "verdict" and e["artifact"]["id"] == "pr-3"
+    ][-1]
+    assert pr3_fdr["alpha"] < alpha_frag3
+    assert pr3_fdr["alpha_fragment"] == pytest.approx(alpha_frag3, abs=1e-6)
+    assert pr3_verdict["detail"]["alpha"] == pytest.approx(pr3_fdr["alpha"], abs=1e-6)
+    assert pr3_verdict["detail"]["alpha_recomputed_on_merge"] is True
+    assert pr3_verdict["detail"]["ci_level_fragment"] == pytest.approx(1.0 - alpha_frag3, abs=1e-6)
+    assert "ci_fragment" in pr3_verdict["detail"]
+    assert "ci" not in pr3_verdict["detail"]
+    assert "ci95" not in pr3_verdict["detail"]
+
+
+# ---------------------------------------------------------------------------
+# 6. pytest JUnit XML input adapter + richer per-metric JUnit output
+# ---------------------------------------------------------------------------
+
+
+def _write_junit(path: Path, cases: list[tuple[str, str, str, float | None]]) -> Path:
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite", {"name": "pytest"})
+    for cls, name, outcome, secs in cases:
+        attrs = {"classname": cls, "name": name}
+        if secs is not None:
+            attrs["time"] = f"{secs:.3f}"
+        tc = ET.SubElement(suite, "testcase", attrs)
+        if outcome == "fail":
+            ET.SubElement(tc, "failure", {"message": "assert False"})
+        elif outcome == "error":
+            ET.SubElement(tc, "error", {"message": "boom"})
+        elif outcome == "skip":
+            ET.SubElement(tc, "skipped", {"message": "xfail"})
+    path.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
+    return path
+
+
+def test_junit_input_adapter_defaults_duplicates_trials_and_time_opt_in(tmp_path: Path):
+    base_cases = [("tests.test_agent", f"test_case_{i}", "fail" if i < 12 else "pass", 0.25) for i in range(16)]
+    cand_cases = [("tests.test_agent", f"test_case_{i}", "pass", 0.15) for i in range(16)]
+    b_xml = _write_junit(tmp_path / "base.xml", base_cases)
+    c_xml = _write_junit(tmp_path / "cand.xml", cand_cases)
+
+    assert detect_format(b_xml) == "junit"
+
+    # Default: time is NOT mapped to latency_ms
+    loaded_default = load_eval_run(b_xml)
+    assert loaded_default["tests.test_agent::test_case_0"].score == 0.0
+    assert loaded_default["tests.test_agent::test_case_15"].score == 1.0
+    assert loaded_default["tests.test_agent::test_case_0"].latency_ms is None
+
+    # Opt-in: --junit-time-as-latency maps seconds -> ms
+    loaded_lat = load_eval_run(b_xml, junit_time_as_latency=True)
+    assert loaded_lat["tests.test_agent::test_case_0"].latency_ms == pytest.approx(250.0)
+
+    # compare_runs end-to-end auto-detects JUnit XML and commits
+    d = compare_runs(b_xml, c_xml, artifact_id="pytest-pr")
+    assert d.verdict == Verdict.COMMIT
+
+    # Skipped testcase causes mismatch unless --intersect is passed
+    b_skip = _write_junit(
+        tmp_path / "b_skip.xml",
+        base_cases[:-1] + [("tests.test_agent", "test_case_15", "skip", 0.1)],
+    )
+    with pytest.raises(InputError):
+        compare_runs(b_skip, c_xml)
+    d_int = compare_runs(b_skip, c_xml, intersect=True)
+    assert d_int.verdict == Verdict.COMMIT
+
+    # Repeated classname::name (pytest reruns) exits 2 unless --trials is set!
+    dup_base = _write_junit(tmp_path / "dup_b.xml", base_cases + base_cases)
+    dup_cand = _write_junit(tmp_path / "dup_c.xml", cand_cases + cand_cases)
+    with pytest.raises(InputError, match="--trials"):
+        load_eval_run(dup_base)
+    assert main(["compare", str(dup_base), str(dup_cand)]) == 2
+    assert main(["compare", str(dup_base), str(dup_cand), "--trials"]) == 0
+
+
+def test_richer_junit_output_per_metric_and_guardrails():
+    n = 40
+    m1 = _make_pair([0.0] * 15 + [1.0] * (n - 15), [1.0] * n)
+    m2 = _make_pair([1.0] * n, [0.0] * 25 + [1.0] * (n - 25))
+    d = evaluate_multi_metric(
+        {"acc": m1, "faith": m2},
+        ["acc:superiority", "faith:non-inferior:0.05"],
+        artifact_id="pr-99",
+        guardrails=Guardrails(max_cost_usd=0.01),
+        meta_pairs=[(f"t{i}", {"cost_usd": 0.005}, {"cost_usd": 0.05}) for i in range(n)],
+    )
+    xml_str = format_junit(d, suite_name="gateadapt.compare")
+    root = ET.fromstring(xml_str)
+    suite = root.find("testsuite")
+    assert suite is not None
+    tcs = suite.findall("testcase")
+    names = [(tc.attrib["classname"], tc.attrib["name"]) for tc in tcs]
+    assert ("gateadapt.compare", "pr-99") in names
+    assert ("gateadapt.compare.metric", "pr-99::acc") in names
+    assert ("gateadapt.compare.metric", "pr-99::faith") in names
+    assert ("gateadapt.compare.guardrail", "pr-99::dev:max_cost_usd") in names
+    assert int(suite.attrib["tests"]) == len(tcs)
+
+
+# ---------------------------------------------------------------------------
+# 7. Cloud Devin P0/P1 fixes (power, NI α/2 table, audit_multi_metric_runs,
+#    mixed-ledger Gate.audit, --max-p95-ms, --fail-on, --pass-k note)
+# ---------------------------------------------------------------------------
+
+
+def test_power_stat_sign_and_min_n_floor(tmp_path: Path, capsys):
+    # Low-variance continuous pilot MUST NOT recommend n=1 (floored at max(min_exact_n, min_n))
+    b_cont = tmp_path / "b_cont.jsonl"
+    c_cont = tmp_path / "c_cont.jsonl"
+    b_cont.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "score": 0.50 + 0.005 * (i % 3)}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    c_cont.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "score": 0.60 + 0.004 * (i % 2)}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    assert tasks_needed(effect=0.10, diff_sd=0.02, min_n=12) >= 12
+    assert tasks_needed(effect=0.10, diff_sd=0.02, min_n=1) >= 6
+
+    # --stat sign on continuous pilot MUST fail closed (exit 2)
+    rc_bad = main(
+        ["power", "--effect", "0.10", "--baseline", str(b_cont), "--candidate", str(c_cont), "--stat", "sign"]
+    )
+    assert rc_bad == 2
+    assert "binary" in capsys.readouterr().err
+
+    # --stat z on continuous pilot floors at --min-n (default 8)
+    rc_ok = main(
+        ["power", "--effect", "0.10", "--baseline", str(b_cont), "--candidate", str(c_cont), "--min-n", "12"]
+    )
+    assert rc_ok == 0
+    out = capsys.readouterr().out
+    assert "paired tasks needed: 12" in out
+
+    # --stat sign on binary pilot succeeds
+    b_bin = tmp_path / "b_bin.jsonl"
+    c_bin = tmp_path / "c_bin.jsonl"
+    b_bin.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "score": 0 if i < 6 else 1}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    c_bin.write_text(
+        "\n".join(json.dumps({"id": f"t{i}", "score": 1 if i < 10 else 0}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    rc_sign = main(
+        ["power", "--effect", "0.10", "--baseline", str(b_bin), "--candidate", str(c_bin), "--stat", "sign"]
+    )
+    assert rc_sign == 0
+    assert "sign-test" in capsys.readouterr().out
+
+
+def test_ni_table_threshold_and_audit_multi_runs_and_mixed_ledger(tmp_path: Path, capsys):
+    # NI table displays explicit (α/2) threshold matching one-sided p_NI
+    n = 150
+    acc = _make_pair([0.0] * 25 + [1.0] * (n - 25), [1.0] * n)
+    faith = _make_pair([1.0] * n, [0.0] * 2 + [1.0] * (n - 2))
+    d = evaluate_multi_metric(
+        {"accuracy": acc, "faithfulness": faith},
+        ["accuracy:superiority", "faithfulness:non-inferior:0.05"],
+        alpha=0.05,
+        artifact_id="pr-ni",
+    )
+    md = format_markdown(d)
+    assert "(α/2)" in md
+    assert "<details>" in md
+
+    # audit_multi_metric populates state_after, and audit_multi_metric_runs works on files
+    ledger = tmp_path / "mixed.jsonl"
+    b_f = tmp_path / "b.jsonl"
+    c_f = tmp_path / "c.jsonl"
+    b_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "scores": {"acc": 0.0 if i < 20 else 1.0, "faith": 1.0}})
+            for i in range(60)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "scores": {"acc": 1.0, "faith": 1.0}})
+            for i in range(60)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    d_c = compare_runs(
+        b_f,
+        c_f,
+        metrics=["acc:superiority", "faith:non-inferior:0.08"],
+        artifact_id="mm-1",
+        ledger_path=ledger,
+    )
+    assert d_c.verdict == Verdict.COMMIT
+
+    d_aud = audit_multi_metric_runs(ledger, "mm-1", b_f, c_f)
+    assert d_aud.detail["status"] == "kept"
+    assert d_aud.detail["state_after"] == "committed"
+
+    # CLI audit-multi works too
+    assert main(["audit-multi", "mm-1", str(b_f), str(c_f), "--ledger", str(ledger)]) == 0
+
+    # Mixed ledger: add a single-metric commit, then Gate.audit() routes mm-1 when provided
+    # and warns without crashing when not provided
+    tasks = [Task(id=f"s{i}", tags={}) for i in range(20)]
+    g = Gate(run=lambda t, cfg: 1.0 if cfg.get("ok") else 0.0, dev=tasks, draws=1, ledger_path=str(ledger))
+    m_single = Mutation(id="single-1", patch={"ok": True}, scope="all")
+    assert g.admit({}, m_single).verdict == Verdict.COMMIT
+
+    # Without multi_metric_results: single-1 is audited, mm-1 warns + returns unaudited_multi_metric
+    res_warn = g.audit({})
+    by_id = {x.artifact_id: x for x in res_warn}
+    assert by_id["single-1"].detail["status"] == "kept"
+    assert by_id["mm-1"].detail["status"] == "unaudited_multi_metric"
+    assert "was NOT audited" in capsys.readouterr().err
+
+    # With multi_metric_results: routes mm-1 directly to audit_multi_metric (and can revoke it!)
+    bad_faith = _make_pair([1.0] * 60, [0.0] * 30 + [1.0] * 30)
+    ok_acc = _make_pair([0.0] * 20 + [1.0] * 40, [1.0] * 60)
+    res_routed = g.audit({}, multi_metric_results={"mm-1": {"acc": ok_acc, "faith": bad_faith}})
+    by_id2 = {x.artifact_id: x for x in res_routed}
+    assert by_id2["mm-1"].detail["status"] == "revoked"
+    assert by_id2["mm-1"].detail["state_after"] == "revoked"
+    assert by_id2["single-1"].detail["status"] == "kept"
+
+
+def test_cli_max_p95_ms_alias_fail_on_and_pass_k_note(tmp_path: Path, capsys):
+    b_f = tmp_path / "b.jsonl"
+    c_f = tmp_path / "c.jsonl"
+    b_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "trials": [0.4, 0.5, 0.6], "latency_ms": 100.0})
+            for i in range(16)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_f.write_text(
+        "\n".join(
+            json.dumps({"id": f"t{i}", "trials": [0.41, 0.51, 0.61], "latency_ms": 500.0})
+            for i in range(16)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # --max-p95-ms triggers guardrail REJECT (exit 1)
+    rc_rej = main(["compare", str(b_f), str(c_f), "--max-p95-ms", "200"])
+    assert rc_rej == 1
+    out_rej = capsys.readouterr().out
+    assert "guardrail breach" in out_rej
+
+    # --fail-on never returns 0 even on REJECT
+    rc_never = main(["compare", str(b_f), str(c_f), "--max-p95-ms", "200", "--fail-on", "never"])
+    assert rc_never == 0
+    capsys.readouterr()
+
+    # --pass-k on continuous trials notes why pass@k was skipped, and --fail-on reject exits 0 on ABSTAIN
+    rc_abs = main(["compare", str(b_f), str(c_f), "--pass-k", "3", "--fail-on", "reject", "--json"])
+    assert rc_abs == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "pass_k_skipped_reason" in payload["detail"]["trials"]
+
+    # Conflicting --fail-on and --abstain-ok exits 2
+    rc_conf = main(["compare", str(b_f), str(c_f), "--fail-on", "never", "--abstain-ok"])
+    assert rc_conf == 2

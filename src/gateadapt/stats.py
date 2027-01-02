@@ -131,22 +131,38 @@ class PairedResult:
         `lo > -margin` holds iff `non_inferiority_p(self, margin) < (1 - level) / 2`,
         and `hi < -margin` holds iff `inferiority_p(self, margin) < (1 - level) / 2`.
 
-        Binary panels use the exact Clopper-Pearson bound when one discordant
-        side is empty and a Student-t/boundary-guarded Tango (1998) score
-        interval otherwise; continuous bounded panels (diffs in [-1, 1]) use
-        Waudby-Smith & Ramdas (2024) diversified betting (falling back to
-        Maurer-Pontil empirical Bernstein only without per-item scores)."""
+        Binary panels with per-item rows use the exact Clopper-Pearson bound when
+        one discordant side is empty and the exact Waudby-Smith & Ramdas (2024)
+        diversified betting martingale on {-1, 0, +1} (in canonical hashed
+        task-ID order) when mixed; aggregate-only binary counts without per-item
+        rows fall back to the Student-t/boundary-guarded Tango (1998) score
+        interval. Continuous bounded panels (diffs in [-1, 1]) use diversified
+        betting (falling back to Maurer-Pontil empirical Bernstein only without
+        per-item scores)."""
         if self.n == 0:
             return (-1.0, 1.0)
+        delta = (1.0 - level) / 2.0
         if self.binary:
+            if len(self.per_item) == self.n:
+                diffs = _ordered_betting_diffs(self)
+                lo = (
+                    max(-1.0, -clopper_pearson(self.losses, self.n, level)[1])
+                    if self.wins == 0
+                    else _betting_ni_lower_diff(diffs, delta)
+                )
+                hi = (
+                    min(1.0, clopper_pearson(self.wins, self.n, level)[1])
+                    if self.losses == 0
+                    else -_betting_ni_lower_diff([-d for d in diffs], delta)
+                )
+                return min(lo, self.diff), max(hi, self.diff)
             lo = _binary_ni_lower(self.wins, self.losses, self.n, level)
             hi = -_binary_ni_lower(self.losses, self.wins, self.n, level)
             return min(lo, self.diff), max(hi, self.diff)
         if self.n == 1 and len(self.per_item) != self.n:
             return (-1.0, 1.0)
-        delta = (1.0 - level) / 2.0
         if len(self.per_item) == self.n:
-            diffs = [float(r["diff"]) for r in self.per_item]
+            diffs = _ordered_betting_diffs(self)
             lo, hi = _betting_ni_ci(diffs, delta)
             return min(lo, self.diff), max(hi, self.diff)
         hw = _eb_half_width(self.diff_se, self.n, delta)
@@ -593,6 +609,11 @@ def summarize_trials(
                     "cand": c_pow,
                     "eligible_tasks": n_elig,
                 }
+        elif k is not None:
+            info["pass_k_skipped_reason"] = (
+                f"0 binary tasks with >= {target_k} trials eligible "
+                "(pass@k and pass^k require binary {0, 1} trial outcomes)"
+            )
     return info
 
 
@@ -941,6 +962,26 @@ _BETTING_FRACTIONS: tuple[float, ...] = (
 _LOG_BETTING_GRID = math.log(len(_BETTING_FRACTIONS))
 
 
+def _ordered_betting_diffs(measure: PairedResult) -> list[float]:
+    """Return paired diffs in canonical SHA-256(task_id) order before any score
+    is consumed by a betting martingale, preventing order-dependent cherry-picking."""
+    if len(measure.per_item) == measure.n and measure.n > 0:
+        keyed = sorted(
+            (
+                hashlib.sha256(str(r.get("id", "")).encode("utf-8")).digest(),
+                str(r.get("id", "")),
+                idx,
+                float(r["diff"]),
+            )
+            for idx, r in enumerate(measure.per_item)
+        )
+        return [d for _, _, _, d in keyed]
+    if measure.binary and measure.n > 0:
+        ties = max(0, measure.n - measure.wins - measure.losses)
+        return [1.0] * measure.wins + [0.0] * ties + [-1.0] * measure.losses
+    return []
+
+
 def _betting_log_e(xs: Sequence[float], m: float) -> float:
     """Log e-value log K_n^+(m) for H0: E[X] <= m with X_i in [0, 1]."""
     if not xs or m >= 1.0:
@@ -952,13 +993,19 @@ def _betting_log_e(xs: Sequence[float], m: float) -> float:
     for f in _BETTING_FRACTIONS:
         one_minus_f = 1.0 - f
         f_over_m = f * inv_m
-        lk = 0.0
-        for x in xs:
-            lk += math.log(one_minus_f + f_over_m * x)
+        lk = math.fsum(math.log(one_minus_f + f_over_m * x) for x in xs)
         log_vals.append(lk)
     mx = max(log_vals)
     avg = sum(math.exp(v - mx) for v in log_vals) / len(_BETTING_FRACTIONS)
     return mx + math.log(avg)
+
+
+def _exp_evalue(log_e: float) -> float:
+    if not math.isfinite(log_e):
+        return math.inf if log_e > 0.0 else 0.0
+    if log_e > 709.0:
+        return math.inf
+    return math.exp(log_e)
 
 
 def _betting_zero_diff_log_e(n: int, margin: float) -> float:
@@ -995,13 +1042,22 @@ def _betting_ni_lower_m(xs: Sequence[float], delta: float) -> float:
     return lo
 
 
+def _betting_ni_lower_diff(diffs: Sequence[float], delta: float) -> float:
+    """Exact one-sided lower confidence bound on E[D], D_i in [-1, 1], at tail `delta`."""
+    if not diffs or not (0.0 < delta < 1.0):
+        return -1.0
+    xs = [min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs]
+    lo_m = _betting_ni_lower_m(xs, delta)
+    return max(-1.0, 2.0 * lo_m - 1.0)
+
+
 def _betting_ni_ci(diffs: Sequence[float], delta: float) -> tuple[float, float]:
     """Two-sided finite-sample betting CI for E[D], D_i in [-1, 1], with each
     tail controlled at `delta` (two-sided level 1 - 2 * delta)."""
     if not diffs or not (0.0 < delta < 1.0):
         return (-1.0, 1.0)
-    xs = sorted(min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs)
-    xs_neg = sorted(1.0 - x for x in xs)
+    xs = [min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs]
+    xs_neg = [1.0 - x for x in xs]
     lo_m = _betting_ni_lower_m(xs, delta)
     lo_neg_m = _betting_ni_lower_m(xs_neg, delta)
     return (max(-1.0, 2.0 * lo_m - 1.0), min(1.0, 1.0 - 2.0 * lo_neg_m))
@@ -1013,7 +1069,7 @@ def _betting_ni_p(diffs: Sequence[float], margin: float) -> float:
         return 1.0
     if margin >= 1.0:
         return 0.0
-    xs = sorted(min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs)
+    xs = [min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs]
     le = _betting_log_e(xs, 0.5 * (1.0 - margin))
     if le <= 0.0:
         return 1.0
@@ -1024,11 +1080,55 @@ def _betting_inf_p(diffs: Sequence[float], margin: float) -> float:
     """One-sided betting p-value for H0: E[D] >= -margin (D_i in [-1, 1])."""
     if not diffs or margin <= 0.0 or margin >= 1.0:
         return 1.0
-    xs_neg = sorted(min(1.0, max(0.0, 0.5 * (1.0 - d))) for d in diffs)
+    xs_neg = [min(1.0, max(0.0, 0.5 * (1.0 - d))) for d in diffs]
     le = _betting_log_e(xs_neg, 0.5 * (1.0 + margin))
     if le <= 0.0:
         return 1.0
     return math.exp(-le)
+
+
+def betting_ni_e(measure: PairedResult, margin: float) -> float:
+    """Exact finite-sample betting e-value for H0: E[D] <= -margin (D_i in [-1, 1]).
+
+    Task order is fixed by SHA-256(task_id) before any score is read. Satisfies
+    E_{H0}[E] <= 1 for any bounded paired diffs (binary, continuous, multi-trial)
+    and any sample size n >= 1. Returns 1.0 when per-item rows are unavailable
+    for non-binary data."""
+    if measure.n == 0 or not (math.isfinite(margin) and margin > 0.0):
+        return 1.0
+    if margin >= 1.0:
+        return math.inf
+    diffs = _ordered_betting_diffs(measure)
+    if not diffs:
+        return 1.0
+    xs = [min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs]
+    return _exp_evalue(_betting_log_e(xs, 0.5 * (1.0 - margin)))
+
+
+def betting_superiority_e(measure: PairedResult) -> float:
+    """Exact finite-sample betting e-value for H0: E[D] <= 0 (D_i in [-1, 1]).
+
+    Task order is fixed by SHA-256(task_id) before any score is read. Satisfies
+    E_{H0}[E] <= 1 for any bounded paired diffs (binary, continuous, multi-trial)
+    and any sample size n >= 1."""
+    if measure.n == 0:
+        return 1.0
+    diffs = _ordered_betting_diffs(measure)
+    if not diffs:
+        return 1.0
+    xs = [min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs]
+    return _exp_evalue(_betting_log_e(xs, 0.5))
+
+
+def betting_inferiority_e(measure: PairedResult, margin: float = 0.0) -> float:
+    """Exact finite-sample betting e-value for H0: E[D] >= -margin (D_i in [-1, 1])."""
+    if measure.n == 0 or not (math.isfinite(margin) and 0.0 <= margin < 1.0):
+        return 1.0
+    diffs = _ordered_betting_diffs(measure)
+    if not diffs:
+        return 1.0
+    xs_neg = [min(1.0, max(0.0, 0.5 * (1.0 - d))) for d in diffs]
+    return _exp_evalue(_betting_log_e(xs_neg, 0.5 * (1.0 + margin)))
 
 
 def _betting_zero_diff_min_n(margin: float, delta: float) -> int | None:
@@ -1093,9 +1193,13 @@ def non_inferiority_p(measure: PairedResult, margin: float) -> float:
     if margin >= 1.0:
         return 0.0
     if measure.binary:
+        if len(measure.per_item) == measure.n:
+            if measure.wins == 0:
+                return _binary_ni_p(0, measure.losses, measure.n, -margin)
+            return _betting_ni_p(_ordered_betting_diffs(measure), margin)
         return _binary_ni_p(measure.wins, measure.losses, measure.n, -margin)
     if len(measure.per_item) == measure.n:
-        return _betting_ni_p([float(r["diff"]) for r in measure.per_item], margin)
+        return _betting_ni_p(_ordered_betting_diffs(measure), margin)
     if measure.n == 1:
         return 1.0
     return _eb_p(measure.diff_se, measure.n, measure.diff + margin)
@@ -1111,9 +1215,13 @@ def inferiority_p(measure: PairedResult, margin: float) -> float:
     if margin >= 1.0:
         return 1.0
     if measure.binary:
+        if len(measure.per_item) == measure.n:
+            if measure.losses == 0:
+                return _binary_ni_p(0, measure.wins, measure.n, margin)
+            return _betting_inf_p(_ordered_betting_diffs(measure), margin)
         return _binary_ni_p(measure.losses, measure.wins, measure.n, margin)
     if len(measure.per_item) == measure.n:
-        return _betting_inf_p([float(r["diff"]) for r in measure.per_item], margin)
+        return _betting_inf_p(_ordered_betting_diffs(measure), margin)
     if measure.n == 1:
         return 1.0
     return _eb_p(measure.diff_se, measure.n, -margin - measure.diff)
@@ -1242,15 +1350,24 @@ def non_inferiority_needed(
     headroom = measure.diff + margin if measure.diff > -margin else margin
     if not (math.isfinite(headroom) and headroom > 0.0):
         return 0
-    if not measure.binary:
+    uses_betting = (not measure.binary) or (
+        measure.binary and measure.wins > 0 and len(measure.per_item) == measure.n
+    )
+    if uses_betting:
         delta = alpha / 2.0
         target = -math.log(delta)
         if len(measure.per_item) == measure.n and measure.n >= 1 and measure.diff > -margin:
-            xs = [min(1.0, max(0.0, 0.5 * (float(r["diff"]) + 1.0))) for r in measure.per_item]
+            diffs = _ordered_betting_diffs(measure)
+            if all(abs(d) <= 1e-15 for d in diffs):
+                total = _betting_zero_diff_min_n(margin, delta)
+                if total is None:
+                    return 0
+                return max(total - measure.n, 1)
+            xs = [min(1.0, max(0.0, 0.5 * (d + 1.0))) for d in diffs]
             m0 = 0.5 * (1.0 - margin)
             inv_m0 = 1.0 / m0
             rates = [
-                sum(math.log(1.0 - f + f * inv_m0 * x) for x in xs) / measure.n
+                math.fsum(math.log(1.0 - f + f * inv_m0 * x) for x in xs) / measure.n
                 for f in _BETTING_FRACTIONS
             ]
             max_rate = max(rates)
@@ -1332,6 +1449,41 @@ def fisher_p(p1: float, p2: float) -> float:
     return math.exp(-z) * (1 + z)
 
 
+def min_exact_n(alpha: float = 0.05) -> int:
+    """Smallest number of paired tasks n at which a two-sided exact sign or
+    sign-flip test can reject at level `alpha` (2 * 2^-n < alpha)."""
+    if not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+        return 1
+    return max(1, int(math.floor(1.0 - math.log2(alpha))) + 1)
+
+
+def parse_bounds(raw: str | tuple[float, float] | list[float]) -> tuple[float, float]:
+    """Parse declared score bounds `LO:HI` or `(lo, hi)` with finite `lo < hi`."""
+    from .errors import InputError
+
+    if isinstance(raw, tuple | list):
+        if len(raw) != 2 or any(isinstance(v, bool) for v in raw):
+            raise InputError(f"bounds must be a 2-tuple (lo, hi), got {raw!r}")
+        lo_s, hi_s = raw
+        try:
+            lo, hi = float(lo_s), float(hi_s)
+        except (TypeError, ValueError) as e:
+            raise InputError(f"bounds must be finite numbers, got {raw!r}") from e
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in raw.strip().split(":")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise InputError(f"invalid --bounds {raw!r}: expected 'LO:HI' (e.g. '1:5' or '0:100')")
+        try:
+            lo, hi = float(parts[0]), float(parts[1])
+        except ValueError as e:
+            raise InputError(f"invalid --bounds {raw!r}: expected numeric 'LO:HI'") from e
+    else:
+        raise InputError(f"bounds must be 'LO:HI' or (lo, hi), got {raw!r}")
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        raise InputError(f"bounds must be finite with lo < hi, got [{lo!r}, {hi!r}]")
+    return (lo, hi)
+
+
 def tasks_needed(
     effect: float,
     base: float = 0.5,
@@ -1340,6 +1492,7 @@ def tasks_needed(
     stat: str = "z",
     rho: float = 0.0,
     diff_sd: float | None = None,
+    min_n: int = 1,
 ) -> int:
     """Paired-item count planning approximation to resolve an effect of size
     `effect` at two-sided `alpha` with the given `power`.
@@ -1348,7 +1501,9 @@ def tasks_needed(
     provided, uses `((z_a + z_b) * diff_sd / effect)^2` directly. Otherwise
     models Bernoulli outcomes around `base` with paired arm correlation `rho`
     in [-1, 1] (`rho = 0.0` recovers the independent-arm approximation; positive
-    `rho` shrinks paired variance)."""
+    `rho` shrinks paired variance). Always floors any positive recommendation
+    at `max(min_exact_n(alpha), min_n)` so it never recommends a sample size
+    below what the exact test or gate `min_n` can decide."""
     effect = abs(effect)
     if (
         not (math.isfinite(effect) and effect > 0.0)
@@ -1357,6 +1512,7 @@ def tasks_needed(
         or not (math.isfinite(rho) and -1.0 <= rho <= 1.0)
     ):
         return 0
+    floor_n = max(min_exact_n(alpha), max(1, int(min_n)))
     za = NormalDist().inv_cdf(1 - alpha / 2)
     zb = NormalDist().inv_cdf(power)
     denom = effect * effect
@@ -1366,7 +1522,7 @@ def tasks_needed(
         if not (math.isfinite(diff_sd) and diff_sd > 0.0):
             return 0
         raw_emp = ((za + zb) ** 2 * (diff_sd * diff_sd)) / denom
-        return math.ceil(raw_emp) if math.isfinite(raw_emp) else 0
+        return max(floor_n, math.ceil(raw_emp)) if math.isfinite(raw_emp) else 0
     p_b = min(max(base, 0.0), 1.0)
     p_m = min(max(p_b + effect, 0.0), 1.0)
     delta = abs(p_m - p_b)
@@ -1379,9 +1535,9 @@ def tasks_needed(
         if den <= 0.0 or not math.isfinite(den):
             return 0
         raw_sign = num / den
-        return math.ceil(raw_sign) if math.isfinite(raw_sign) else 0
+        return max(floor_n, math.ceil(raw_sign)) if math.isfinite(raw_sign) else 0
     var = max(0.0, p_disc - delta * delta)
     if var <= 0.0:
         return 0
     raw = ((za + zb) ** 2 * var) / denom
-    return math.ceil(raw) if math.isfinite(raw) else 0
+    return max(floor_n, math.ceil(raw)) if math.isfinite(raw) else 0

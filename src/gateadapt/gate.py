@@ -39,9 +39,11 @@ from .ledger import (
     _append,
     append_event,
     build_fragment,
+    check_panel_overlap,
     committed_from_ledger,
     ledger_lock,
     lifecycle_from_ledger,
+    panel_fingerprint,
     policies_from_ledger,
     pools_from_ledger,
     read_ledger,
@@ -58,7 +60,7 @@ from .models import (
     Task,
     Verdict,
 )
-from .multiplicity import SAFFRON, AlphaPool, OnlineFDRPool
+from .multiplicity import ELOND, SAFFRON, AlphaPool, OnlineFDRPool
 from .mutation import apply_mutation, effective_config
 from .scope import evaluate, infer_spec, to_jsonable, validate
 from .stats import (
@@ -66,6 +68,9 @@ from .stats import (
     ConditionalResult,
     PairedResult,
     below_target_p,
+    betting_inferiority_e,
+    betting_ni_e,
+    betting_superiority_e,
     eval_conditional,
     eval_pair,
     eval_pair_trials,
@@ -75,6 +80,7 @@ from .stats import (
     non_inferiority_feasibility,
     non_inferiority_needed,
     non_inferiority_p,
+    parse_bounds,
     sign_needed,
     sign_test_p,
     tasks_needed,
@@ -192,6 +198,8 @@ class Gate:
         pass_k: int | None = None,
         ledger_read_only: bool = False,
         multiplicity: str = "alpha_pool",
+        strict_panel_disjoint: bool = False,
+        bounds: tuple[float, float] | None = None,
     ):
         if int(workers) < 1:
             raise InputError(f"workers must be >= 1, got {workers}")
@@ -200,7 +208,7 @@ class Gate:
         norm_mode = str(mode).strip().lower().replace("-", "_")
         if norm_mode not in ("superiority", "non_inferior"):
             raise InputError(
-                f"unknown mode {mode!r}; expected 'superiority' or 'non_inferior'"
+                f"unknown mode {mode!r}; expected 'superiority' or 'non-inferior'"
             )
         norm_mult = str(multiplicity).strip().lower().replace("-", "_")
         if norm_mult == "addis":
@@ -208,21 +216,28 @@ class Gate:
                 "multiplicity='addis' is not supported in Gate because ADDIS requires "
                 "null p-values to be conditionally super-uniform given P <= tau < 1, "
                 "which discrete sign/permutation tests do not satisfy; use "
-                "multiplicity='saffron' (online FDR valid for all discrete and continuous tests) "
-                "or 'alpha_pool'"
+                "multiplicity='saffron' (online FDR for independent panels), "
+                "'e_lond' (online FDR under arbitrary dependence), or 'alpha_pool'"
             )
-        if norm_mult not in ("alpha_pool", "saffron"):
+        if norm_mult not in ("alpha_pool", "saffron", "e_lond"):
             raise InputError(
                 f"unknown multiplicity {multiplicity!r}; "
-                "expected 'alpha_pool' or 'saffron'"
+                "expected 'alpha_pool', 'saffron', or 'e_lond'"
             )
-        if norm_mult == "saffron" and (generate is not None or reserve is not None):
+        if norm_mult in ("saffron", "e_lond") and (generate is not None or reserve is not None):
             raise InputError(
-                "multiplicity='saffron' cannot be combined with cumulative synthesis "
+                f"multiplicity={norm_mult!r} cannot be combined with cumulative synthesis "
                 "(--generate / --reserve), which reuses observations across rounds; "
                 "use multiplicity='alpha_pool' for multi-round synthesis"
             )
         self.multiplicity = norm_mult
+        self.strict_panel_disjoint = bool(strict_panel_disjoint)
+        self.bounds: tuple[float, float] | None = (
+            parse_bounds(bounds) if bounds is not None else None
+        )
+        self._bounds_span: float = (
+            (self.bounds[1] - self.bounds[0]) if self.bounds is not None else 1.0
+        )
         if isinstance(margin, bool):
             raise InputError(
                 f"non-inferiority margin must be a number in [{MIN_NI_MARGIN:g}, 1), got {margin!r}"
@@ -330,10 +345,11 @@ class Gate:
         self._artifact_policies: dict[str, dict[str, Any]] = (
             policies_from_ledger(ledger_path) if ledger_path else {}
         )
-        self._pools: dict[str, AlphaPool | OnlineFDRPool] = {}
+        self._pools: dict[str, AlphaPool | OnlineFDRPool | ELOND] = {}
         self._ledger_fdr_snapshot: list[dict[str, Any]] = []
+        self._in_memory_verdicts: list[dict[str, Any]] = []
         if ledger_path:
-            if self.multiplicity == "saffron":
+            if self.multiplicity in ("saffron", "e_lond"):
                 # Snapshot raw ledger events and load each family lazily in
                 # _pool() so an unrelated family recorded at a different alpha
                 # never blocks a new family from running at its own alpha.
@@ -389,15 +405,18 @@ class Gate:
         return ids
 
     def _current_policy(self) -> dict[str, Any]:
-        return {
+        pol: dict[str, Any] = {
             "mode": self.mode,
-            "margin": self.margin,
+            "margin": self.margin * self._bounds_span,
             "guardrails": (
                 self.guardrails.to_dict()
                 if self.guardrails is not None and self.guardrails.active
                 else None
             ),
         }
+        if self.bounds is not None:
+            pol["bounds"] = [self.bounds[0], self.bounds[1]]
+        return pol
 
     def _admit_committed(self, mutation: Mutation) -> None:
         """Append to the committed set, replacing any prior same-id entry.
@@ -441,9 +460,11 @@ class Gate:
         )
         return {aid: self.artifact_state(aid) for aid in ids}
 
-    def _new_pool(self) -> AlphaPool | OnlineFDRPool:
+    def _new_pool(self) -> AlphaPool | OnlineFDRPool | ELOND:
         if self.multiplicity == "saffron":
             return SAFFRON(alpha=self.alpha)
+        if self.multiplicity == "e_lond":
+            return ELOND(alpha=self.alpha)
         # without an item source only the dev look can ever run, so it
         # prices at wealth/2 (the nominal alpha) instead of a quarter
         looks = self.looks if (self._generate or self._reserve) else 2
@@ -455,7 +476,7 @@ class Gate:
         """Validate recorded online-FDR target alpha for every family in a
         planned sequence before running the first admission, so a later family
         mismatch cannot leave earlier sequence writes unreported."""
-        if self.multiplicity != "saffron":
+        if self.multiplicity not in ("saffron", "e_lond"):
             return
         seen: set[str] = set()
         for m in mutations:
@@ -464,11 +485,11 @@ class Gate:
                 seen.add(fam)
                 self._pool(m)
 
-    def _pool(self, mutation: Mutation) -> AlphaPool | OnlineFDRPool:
+    def _pool(self, mutation: Mutation) -> AlphaPool | OnlineFDRPool | ELOND:
         """One multiplicity controller per mutation family."""
         fam = mutation.family_name
         if fam not in self._pools:
-            if self.multiplicity == "saffron" and self._ledger_fdr_snapshot:
+            if self.multiplicity in ("saffron", "e_lond") and self._ledger_fdr_snapshot:
                 pool, _ = rebuild_fdr_pool(
                     self._ledger_fdr_snapshot, fam, self.multiplicity, self.alpha
                 )
@@ -483,13 +504,15 @@ class Gate:
         elif self.ledger_path and not self.ledger_read_only:
             append_event(self.ledger_path, event)
 
-    def _sync_pool_from_ledger(self, pool: AlphaPool | OnlineFDRPool, family: str) -> None:
+    def _sync_pool_from_ledger(
+        self, pool: AlphaPool | OnlineFDRPool | ELOND, family: str
+    ) -> None:
         if not self.ledger_path or self.ledger_read_only:
             # In read-only mode, Gate.__init__ already snapshotted the ledger's
             # family pools once; do not overwrite accumulated in-memory spend
             # across mutations in a read-only sequence.
             return
-        if isinstance(pool, OnlineFDRPool):
+        if isinstance(pool, OnlineFDRPool | ELOND):
             with ledger_lock(self.ledger_path):
                 existing = read_ledger(self.ledger_path)
             fresh, _ = rebuild_fdr_pool(existing, family, self.multiplicity, self.alpha)
@@ -501,11 +524,11 @@ class Gate:
             pool._spent = st["spent"]
             pool._look_index = st["looks"]
 
-    def _reserve_look(self, pool: AlphaPool | OnlineFDRPool, family: str) -> float:
+    def _reserve_look(self, pool: AlphaPool | OnlineFDRPool | ELOND, family: str) -> float:
         """Allocate and spend the next look in memory and buffer the ledger
         event until the admission reaches a verdict. Invalid runs that raise
         InputError/AgentError roll back without writing look_spend events."""
-        if isinstance(pool, OnlineFDRPool):
+        if isinstance(pool, OnlineFDRPool | ELOND):
             return pool.peek_alpha()
         alpha = pool.allocate()
         if alpha > 0:
@@ -515,8 +538,10 @@ class Gate:
             )
         return alpha
 
-    def _refund(self, pool: AlphaPool | OnlineFDRPool, family: str, alpha: float) -> None:
-        if isinstance(pool, OnlineFDRPool):
+    def _refund(
+        self, pool: AlphaPool | OnlineFDRPool | ELOND, family: str, alpha: float
+    ) -> None:
+        if isinstance(pool, OnlineFDRPool | ELOND):
             return
         pool.refund(alpha)
         if pool.refund_decided:
@@ -538,27 +563,80 @@ class Gate:
             return 1.0
         return min(1.0, max(0.0, float(p_val)))
 
+    def _fdr_commit_e(self, m: PairedResult) -> float:
+        """True finite-sample betting e-value for the commit hypothesis under e-LOND."""
+        if m.n < self.min_n:
+            return 0.0
+        if self.mode == "non_inferior":
+            return betting_ni_e(m, self.margin)
+        if m.diff <= 0.0:
+            return 0.0
+        return betting_superiority_e(m)
+
     def _observe_fdr(
         self,
-        pool: AlphaPool | OnlineFDRPool,
+        pool: AlphaPool | OnlineFDRPool | ELOND,
         family: str,
         p_fdr: float,
         *,
         discovered: bool,
         scope_corrected: bool = False,
         detail: dict[str, Any] | None = None,
+        e_fdr: float | None = None,
     ) -> None:
+        if isinstance(pool, ELOND):
+            e_val = 0.0 if e_fdr is None else float(e_fdr)
+            alpha_t, is_disc = pool.observe(e_val, discovered=discovered)
+            e_thresh = (1.0 / alpha_t) if alpha_t > 0.0 else float("inf")
+            ev_e: dict[str, Any] = {
+                "event": "fdr_step",
+                "family": family,
+                "algorithm": "e_lond",
+                "target_alpha": self.alpha,
+                "alpha": alpha_t,
+                "e": e_val if math.isfinite(e_val) else 1e300,
+                "e_threshold": round(e_thresh, 6) if math.isfinite(e_thresh) else "inf",
+                "discovered": is_disc,
+                "step": pool.steps,
+                "fdr_hat": round(pool.fdp_hat, 6),
+                "discoveries": pool.discoveries,
+            }
+            if scope_corrected:
+                ev_e["scope_corrected"] = True
+            self._pending_alpha.append(ev_e)
+            if detail is not None:
+                detail["multiplicity"] = "e_lond"
+                detail["e"] = round(e_val, 6) if math.isfinite(e_val) else "inf"
+                detail["e_threshold"] = round(e_thresh, 6) if math.isfinite(e_thresh) else "inf"
+                detail["fdr_hat"] = round(pool.fdp_hat, 6)
+                detail["fdr_step_index"] = pool.steps
+                detail["fdr_step"] = {
+                    "algorithm": "e_lond",
+                    "target_alpha": self.alpha,
+                    "alpha": round(alpha_t, 6),
+                    "e": round(e_val, 6) if math.isfinite(e_val) else "inf",
+                    "e_threshold": round(e_thresh, 6) if math.isfinite(e_thresh) else "inf",
+                    "discovered": is_disc,
+                    "step": pool.steps,
+                    "fdr_hat": round(pool.fdp_hat, 6),
+                    "discoveries": pool.discoveries,
+                }
+            return
         if not isinstance(pool, OnlineFDRPool):
             return
         alpha_t, is_disc = pool.observe(p_fdr, discovered=discovered)
+        p_clamped = min(1.0, max(0.0, float(p_fdr)))
         ev: dict[str, Any] = {
             "event": "fdr_step",
             "family": family,
             "algorithm": self.multiplicity,
             "target_alpha": self.alpha,
             "alpha": alpha_t,
-            "p": min(1.0, max(0.0, float(p_fdr))),
+            "p": p_clamped,
             "discovered": is_disc,
+            "step": pool.steps,
+            "fdr_hat": round(pool.fdp_hat, 6),
+            "discoveries": pool.discoveries,
         }
         if scope_corrected:
             ev["scope_corrected"] = True
@@ -566,6 +644,17 @@ class Gate:
         if detail is not None:
             detail["multiplicity"] = self.multiplicity
             detail["fdr_hat"] = round(pool.fdp_hat, 6)
+            detail["fdr_step_index"] = pool.steps
+            detail["fdr_step"] = {
+                "algorithm": self.multiplicity,
+                "target_alpha": self.alpha,
+                "alpha": round(alpha_t, 6),
+                "p": round(p_clamped, 6),
+                "discovered": is_disc,
+                "step": pool.steps,
+                "fdr_hat": round(pool.fdp_hat, 6),
+                "discoveries": pool.discoveries,
+            }
 
     # ---- measurement helpers -------------------------------------------------
 
@@ -720,8 +809,45 @@ class Gate:
 
         Returns ``(verdict_or_none, deciding_p, ci_at_1_minus_alpha)``.
         In both modes the interval is the exact inversion of the deciding test.
+        Under ``multiplicity='e_lond'``, commits use true finite-sample betting
+        e-values (``E_t >= 1 / alpha_look``) rather than p-values.
         """
         level = 1 - alpha_look
+        if self.multiplicity == "e_lond":
+            if self.mode == "non_inferior":
+                ci = m.non_inferiority_ci(level=level)
+                e_ni = betting_ni_e(m, self.margin)
+                e_inf = betting_inferiority_e(m, self.margin)
+                p_ni = min(1.0, 1.0 / e_ni) if e_ni > 0.0 else 1.0
+                if m.n >= self.min_n:
+                    if (math.isinf(e_ni) and alpha_look > 0.0) or (
+                        e_ni * alpha_look >= 1.0 - 1e-12
+                    ):
+                        return Verdict.COMMIT, p_ni, ci
+                    if (math.isinf(e_inf) and alpha_look > 0.0) or (
+                        e_inf * alpha_look >= 1.0 - 1e-12
+                    ):
+                        p_inf = min(1.0, 1.0 / e_inf) if e_inf > 0.0 else 1.0
+                        return Verdict.REJECT, p_inf, ci
+                return None, p_ni, ci
+            ci = m.ci(level=level)
+            e_sup = betting_superiority_e(m)
+            e_harm = betting_inferiority_e(m, margin=0.0)
+            p_markov = min(1.0, 1.0 / e_sup) if e_sup > 0.0 else 1.0
+            if m.n >= self.min_n:
+                if m.diff > 0.0 and (
+                    (math.isinf(e_sup) and alpha_look > 0.0)
+                    or (e_sup * alpha_look >= 1.0 - 1e-12)
+                ):
+                    return Verdict.COMMIT, p_markov, ci
+                if m.diff < 0.0 and (
+                    (math.isinf(e_harm) and alpha_look > 0.0)
+                    or (e_harm * alpha_look >= 1.0 - 1e-12)
+                ):
+                    p_harm = min(1.0, 1.0 / e_harm) if e_harm > 0.0 else 1.0
+                    return Verdict.REJECT, p_harm, ci
+            return None, p_markov, ci
+
         if self.mode == "non_inferior":
             ci = m.non_inferiority_ci(level=level)
             p_ni = non_inferiority_p(m, self.margin)
@@ -1453,7 +1579,7 @@ class Gate:
         # any InputError / AgentError rolls back cleanly without spending alpha
         # or writing look_spend events.
         self._sync_pool_from_ledger(pool, mutation.family_name)
-        if isinstance(pool, OnlineFDRPool):
+        if isinstance(pool, OnlineFDRPool | ELOND):
             saved_snap: dict[str, Any] | None = pool.snapshot()
             saved_spent, saved_looks = 0.0, 0
         else:
@@ -1473,7 +1599,7 @@ class Gate:
         try:
             return self._admit_body(base_config, mutation, pool, alpha1, looks_trace, rng)
         except BaseException:
-            if isinstance(pool, OnlineFDRPool) and saved_snap is not None:
+            if isinstance(pool, OnlineFDRPool | ELOND) and saved_snap is not None:
                 pool.restore(saved_snap)
             elif isinstance(pool, AlphaPool):
                 pool._spent = saved_spent
@@ -1485,7 +1611,7 @@ class Gate:
         self,
         base_config: dict,
         mutation: Mutation,
-        pool: AlphaPool,
+        pool: AlphaPool | OnlineFDRPool | ELOND,
         alpha1: float,
         looks_trace: list[dict[str, Any]],
         rng: random.Random,
@@ -1493,35 +1619,66 @@ class Gate:
         m, meta_pairs = self._region_measure_with_meta(
             self.dev.items, base_config, self.committed, mutation, mutation.fires, rng
         )
+        panel_ids = [str(r["id"]) for r in m.per_item]
+        panel_rec = panel_fingerprint(panel_ids) if panel_ids else None
+        overlap_info: dict[str, Any] | None = None
+        if self.multiplicity == "saffron" and panel_ids:
+            prior_events: list[dict[str, Any]] = []
+            if self.ledger_path:
+                prior_events.extend(
+                    self._ledger_fdr_snapshot
+                    if self.ledger_read_only
+                    else read_ledger(self.ledger_path)
+                )
+            prior_events.extend(self._in_memory_verdicts)
+            overlap_info = check_panel_overlap(prior_events, mutation.family_name, panel_ids)
+            if overlap_info is not None and self.strict_panel_disjoint:
+                raise InputError(
+                    f"panel overlap detected for family {mutation.family_name!r} under SAFFRON: "
+                    f"{overlap_info['max_overlap_tasks']} shared tasks "
+                    f"({overlap_info['max_overlap_ratio'] * 100:.1f}%) across "
+                    f"{overlap_info['overlapping_entries']} prior entries "
+                    f"({', '.join(overlap_info['overlapping_artifacts'][:5])}); "
+                    "use disjoint panels per PR or switch to --multiplicity e-lond / alpha-pool"
+                )
+
         v1, p1, ci1 = self._decide_measure(m, alpha1)
-        base_detail = {
+        ci_level1 = 1 - alpha1
+        span = self._bounds_span
+        lo_b = self.bounds[0] if self.bounds is not None else 0.0
+        base_detail: dict[str, Any] = {
+            "family": mutation.family_name,
             "region_n": m.n,
             "dev_n": len(self.dev.items),
-            "diff": m.diff,
-            "diff_se": m.diff_se,
+            "diff": m.diff * span,
+            "diff_se": m.diff_se * span,
             "p": p1,
-            # look shares are uniform (wealth / looks), so alpha1 is the
-            # level every test in this admission runs at; the interval at
-            # 1 - alpha is the inversion of the deciding test. "ci95" is the
-            # pre-0.6.1 key, kept for API compatibility; it carries the
-            # level-matched interval too, whatever its name says
-            "ci": list(ci1),
-            "ci_level": 1 - alpha1,
+            "ci": [ci1[0] * span, ci1[1] * span],
+            "ci_level": ci_level1,
             "wins": m.wins,
             "losses": m.losses,
-            "base_mean": m.base_mean,
+            "base_mean": lo_b + m.base_mean * span,
             "alpha": alpha1,
             "looks": looks_trace,
         }
+        if self.bounds is not None:
+            base_detail["bounds"] = [self.bounds[0], self.bounds[1]]
+        if panel_rec is not None:
+            base_detail["panel"] = panel_rec
+        if overlap_info is not None:
+            base_detail["panel_overlap"] = overlap_info
         if self.mode == "non_inferior":
             base_detail["mode"] = "non_inferior"
-            base_detail["margin"] = self.margin
+            base_detail["margin"] = self.margin * span
         if m.trials_info is not None:
             base_detail["trials"] = m.trials_info
         flipped = _flipped_summary(m)
         if flipped:
             base_detail["flipped"] = flipped
-        base_detail["ci95"] = base_detail["ci"]  # deprecated alias, same interval
+        # Deprecated alias kept ONLY when ci_level == 0.95 (scheduled for removal in v1.0.0);
+        # omitted whenever ci_level != 0.95 so scripts never silently misread a non-95% interval.
+        if abs(ci_level1 - 0.95) < 1e-6:
+            base_detail["ci95"] = base_detail["ci"]
 
         gr = evaluate_guardrails(self.guardrails, meta_pairs, stage="dev")
         if gr is not None:
@@ -1529,15 +1686,21 @@ class Gate:
             if not gr["passed"]:
                 self._refund(pool, mutation.family_name, alpha1)
                 self._observe_fdr(
-                    pool, mutation.family_name, 1.0, discovered=False, detail=base_detail
+                    pool,
+                    mutation.family_name,
+                    1.0,
+                    discovered=False,
+                    detail=base_detail,
+                    e_fdr=0.0,
                 )
                 base_detail["caught_by"] = "guardrails"
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
 
         p1_fdr = self._fdr_commit_p(m, p1)
+        e1_fdr = self._fdr_commit_e(m) if self.multiplicity == "e_lond" else None
 
         if v1 == Verdict.COMMIT:
-            if self.mode == "superiority":
+            if self.mode == "superiority" and self.multiplicity != "e_lond":
                 # heterogeneity guard. If the effect concentrates in a subregion,
                 # the correct verdict is a commit on the narrowed scope.
                 corrected = self._scope_correct(
@@ -1552,6 +1715,7 @@ class Gate:
                         discovered=True,
                         scope_corrected=True,
                         detail=base_detail,
+                        e_fdr=e1_fdr,
                     )
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
             ok, probe_m, why, gr_probe = self._transfer_probe(
@@ -1560,13 +1724,23 @@ class Gate:
             if not ok:
                 self._refund(pool, mutation.family_name, alpha1)
                 self._observe_fdr(
-                    pool, mutation.family_name, p1_fdr, discovered=False, detail=base_detail
+                    pool,
+                    mutation.family_name,
+                    p1_fdr,
+                    discovered=False,
+                    detail=base_detail,
+                    e_fdr=e1_fdr,
                 )
                 self._note_probe_failure(base_detail, probe_m, why, gr_probe)
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
             self._refund(pool, mutation.family_name, alpha1)
             self._observe_fdr(
-                pool, mutation.family_name, p1_fdr, discovered=True, detail=base_detail
+                pool,
+                mutation.family_name,
+                p1_fdr,
+                discovered=True,
+                detail=base_detail,
+                e_fdr=e1_fdr,
             )
             base_detail["transfer_probe"] = (
                 "skipped (no probe deck)" if probe_m is None else "pass"
@@ -1574,7 +1748,7 @@ class Gate:
             return self._commit(mutation, base_detail, rng, base_config)
 
         if v1 == Verdict.REJECT:
-            if self.mode == "superiority":
+            if self.mode == "superiority" and self.multiplicity != "e_lond":
                 corrected = self._scope_correct(
                     base_config, self.committed, mutation, alpha1, rng
                 )
@@ -1592,7 +1766,12 @@ class Gate:
                     return self._scope_corrected(mutation, corrected, base_detail, rng, base_config)
             self._refund(pool, mutation.family_name, alpha1)
             self._observe_fdr(
-                pool, mutation.family_name, p1_fdr, discovered=False, detail=base_detail
+                pool,
+                mutation.family_name,
+                p1_fdr,
+                discovered=False,
+                detail=base_detail,
+                e_fdr=e1_fdr,
             )
             return self._record(mutation, Verdict.REJECT, base_detail, rng)
 
@@ -1601,7 +1780,7 @@ class Gate:
         scan: dict[str, Any] = {"cands": []}
         resolved = mutation
         best_cand: dict[str, Any] | None = None
-        if self.mode == "superiority":
+        if self.mode == "superiority" and self.multiplicity != "e_lond":
             scan = self._scope_scan(
                 self.dev.items, base_config, self.committed, mutation, rng, alpha1
             )
@@ -1646,7 +1825,12 @@ class Gate:
                 )
 
         self._observe_fdr(
-            pool, mutation.family_name, p1_fdr, discovered=False, detail=base_detail
+            pool,
+            mutation.family_name,
+            p1_fdr,
+            discovered=False,
+            detail=base_detail,
+            e_fdr=e1_fdr,
         )
 
         if self._generate is not None or self._reserve is not None:
@@ -1660,17 +1844,18 @@ class Gate:
                 # top-level stats must be that measurement, not the
                 # inconclusive dev scan that triggered synthesis
                 _v2, p2, ci2 = self._decide_measure(m2, alpha_syn)
+                ci_level2 = 1 - alpha_syn
                 base_detail.update(
                     {
                         "region_n": m2.n,
-                        "diff": m2.diff,
-                        "diff_se": m2.diff_se,
+                        "diff": m2.diff * span,
+                        "diff_se": m2.diff_se * span,
                         "p": p2,
-                        "ci": list(ci2),
-                        "ci_level": 1 - alpha_syn,
+                        "ci": [ci2[0] * span, ci2[1] * span],
+                        "ci_level": ci_level2,
                         "wins": m2.wins,
                         "losses": m2.losses,
-                        "base_mean": m2.base_mean,
+                        "base_mean": lo_b + m2.base_mean * span,
                         "decided_by": "synthesis_pool",
                     }
                 )
@@ -1679,7 +1864,10 @@ class Gate:
                     base_detail["flipped"] = flipped2
                 else:
                     base_detail.pop("flipped", None)
-                base_detail["ci95"] = base_detail["ci"]
+                if abs(ci_level2 - 0.95) < 1e-6:
+                    base_detail["ci95"] = base_detail["ci"]
+                else:
+                    base_detail.pop("ci95", None)
                 if m2.trials_info is not None:
                     base_detail["trials"] = m2.trials_info
                 if gr2 is not None:
@@ -1712,7 +1900,7 @@ class Gate:
                 self._note_probe_failure(base_detail, probe_m, why, gr_probe)
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
             if v2 == Verdict.REJECT:
-                if isinstance(pool, OnlineFDRPool):
+                if isinstance(pool, OnlineFDRPool | ELOND):
                     base_detail["multiplicity"] = self.multiplicity
                     base_detail["fdr_hat"] = round(pool.fdp_hat, 6)
                 return self._record(mutation, Verdict.REJECT, base_detail, rng)
@@ -1744,7 +1932,7 @@ class Gate:
             "have": m.n,
             "need": max(need, 0),
             "unit": unit,
-            "at_effect": at_effect,
+            "at_effect": at_effect * span,
         }
         if m.n < self.min_n:
             # below min_n nothing can decide, whatever the statistic says
@@ -1916,18 +2104,42 @@ class Gate:
                             self._pools.pop(fam, None)
                             self._ledger_fdr_snapshot = live_events
                             raise
-                        ok_fdr, fdr_refuse = validate_and_apply_fdr_steps(
+                        ok_fdr, fdr_info = validate_and_apply_fdr_steps(
                             live_pool, rec_t, fdr_evs
                         )
                         pool = self._pools.get(fam)
-                        if isinstance(pool, OnlineFDRPool):
+                        if isinstance(pool, OnlineFDRPool | ELOND):
                             pool.restore(live_pool.snapshot())
                         if not ok_fdr:
                             if pre_commit_snap is not None:
                                 self._restore_lifecycle(pre_commit_snap)
                             verdict = Verdict.ABSTAIN_WITH_RECORD
-                            detail = {"family": fam, **fdr_refuse}
+                            detail = {"family": fam, **fdr_info}
                             pending_alpha = []
+                        else:
+                            upd_steps = list(fdr_info.get("updated_steps") or fdr_evs)
+                            upd_iter = iter(upd_steps)
+                            pending_alpha = [
+                                next(upd_iter) if ev.get("event") == "fdr_step" else ev
+                                for ev in pending_alpha
+                            ]
+                            if upd_steps:
+                                last_step = upd_steps[-1]
+                                merged_a = float(last_step["alpha"])
+                                frag_a = float(
+                                    last_step.get("alpha_fragment", detail.get("alpha", merged_a))
+                                )
+                                detail["alpha"] = round(merged_a, 6)
+                                detail["fdr_hat"] = last_step.get("fdr_hat")
+                                detail["fdr_step_index"] = last_step.get("step")
+                                if abs(merged_a - frag_a) > 1e-12:
+                                    detail["alpha_fragment"] = round(frag_a, 6)
+                                    detail["alpha_recomputed_on_merge"] = True
+                                    if "ci" in detail:
+                                        detail["ci_fragment"] = detail.pop("ci")
+                                    if "ci_level" in detail:
+                                        detail["ci_level_fragment"] = detail.pop("ci_level")
+                                    detail.pop("ci95", None)
                     else:
                         st = pools_from_ledger(self.ledger_path).get(fam)
                         live_spent = st["spent"] if st is not None else 0.0
@@ -1975,6 +2187,7 @@ class Gate:
                 ):
                     event["policy"] = self._current_policy()
                 _append(self.ledger_path, event)
+                self._in_memory_verdicts.append(event)
         else:
             self._publish_non_commit(mutation, verdict, detail)
             detail["state_after"] = self.artifact_state(mutation.id)["state"].value
@@ -2001,16 +2214,31 @@ class Gate:
                 events=[*pending_alpha, event_ro],
             )
             self.fragments.append(self.last_fragment)
+            self._in_memory_verdicts.append(event_ro)
         return Decision(artifact_id=mutation.id, verdict=verdict, detail=detail)
 
     # ---- lifecycle: re-audit committed mutations ------------------------------
 
-    def audit(self, base_config: dict, tasks: list[Task] | None = None) -> list[Decision]:
+    def audit(
+        self,
+        base_config: dict,
+        tasks: list[Task] | None = None,
+        *,
+        multi_metric_results: Mapping[str, Mapping[str, PairedResult]] | None = None,
+        multi_metric_meta_pairs: Mapping[str, list[tuple[str, Mapping[str, Any], Mapping[str, Any]]]] | None = None,
+    ) -> list[Decision]:
         """Re-measure every committed mutation's marginal effect (committed set
         vs committed-minus-it) on its region, judged under the admission policy
         stored in the ledger (falling back to the current Gate policy with a
         warning for older ledger entries). Measured harm or guardrail breach
-        revokes; a starved region keeps but records."""
+        revokes; a starved region keeps but records.
+
+        On mixed ledgers containing multi-metric commits:
+        - If `multi_metric_results` supplies paired results for a multi-metric
+          artifact, routes it directly to `audit_multi_metric()`.
+        - Otherwise emits a loud warning on stderr and returns an explicit
+          `ABSTAIN_WITH_RECORD` decision (`status='unaudited_multi_metric'`)
+          instead of silently skipping it or crashing single-metric audits."""
         pool = tasks or self.dev.items
         decisions: list[Decision] = []
         for m in list(self.committed):
@@ -2024,11 +2252,54 @@ class Gate:
                     metric_names = [
                         str(sp.get("name", "?")) for sp in (stored.get("metrics") or ())
                     ]
-                    raise InputError(
+                    if (
+                        self.ledger_path
+                        and multi_metric_results is not None
+                        and m.id in multi_metric_results
+                    ):
+                        from .multimetric import audit_multi_metric
+
+                        mm_meta = (
+                            multi_metric_meta_pairs.get(m.id, ())
+                            if multi_metric_meta_pairs is not None
+                            else ()
+                        )
+                        d_mm = audit_multi_metric(
+                            self.ledger_path,
+                            m.id,
+                            multi_metric_results[m.id],
+                            alpha=self.alpha,
+                            min_n=self.min_n,
+                            meta_pairs=mm_meta,
+                        )
+                        if d_mm.detail.get("status") == "revoked":
+                            self.committed = [c for c in self.committed if c.id != m.id]
+                            if m.id not in self.revoked:
+                                self.revoked.append(m.id)
+                        decisions.append(d_mm)
+                        continue
+                    warn_msg = (
                         f"artifact {m.id!r} was committed under a multi-metric policy "
-                        f"({stored.get('metric_policy', 'iut')}: {metric_names}); "
-                        "audit it with audit_multi_metric() supplying all recorded metrics"
+                        f"({stored.get('metric_policy', 'iut')}: {metric_names}) and was NOT "
+                        "audited; pass multi_metric_results={...} to Gate.audit() or run "
+                        "audit_multi_metric() / audit_multi_metric_runs()"
                     )
+                    print(f"gateadapt: warning: {warn_msg}", file=sys.stderr)
+                    decisions.append(
+                        Decision(
+                            artifact_id=m.id,
+                            verdict=Verdict.ABSTAIN_WITH_RECORD,
+                            detail={
+                                "status": "unaudited_multi_metric",
+                                "mode": "multi_metric",
+                                "metric_policy": stored.get("metric_policy", "iut"),
+                                "metrics": metric_names,
+                                "warning": warn_msg,
+                                "state_after": self.artifact_state(m.id)["state"].value,
+                            },
+                        )
+                    )
+                    continue
                 pol_margin = float(stored.get("margin", 0.02))
                 pol_gr = Guardrails.from_dict(stored.get("guardrails"))
             else:

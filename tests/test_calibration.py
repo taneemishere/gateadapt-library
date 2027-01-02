@@ -219,5 +219,6 @@ def test_detail_ci95_compat_key_in_synthesis():
         draws=1,
     )
     d = g.admit({}, M)
-    assert d.detail["ci95"] == d.detail["ci"]
+    assert "ci95" not in d.detail
+    assert "ci" in d.detail
     assert abs(d.detail["ci_level"] - 0.975) < 1e-9

@@ -154,6 +154,134 @@ def fdr_steps_from_ledger(path: str | Path) -> dict[str, list[dict[str, Any]]]:
     return steps
 
 
+_PANEL_MAX_IDS = 5000
+
+
+def panel_fingerprint(task_ids: Sequence[str]) -> dict[str, Any]:
+    """Canonical panel fingerprint for task-ID overlap tracking across PRs."""
+    sorted_ids = sorted({str(t) for t in task_ids if str(t)})
+    digest = hashlib.sha256("\n".join(sorted_ids).encode("utf-8")).hexdigest()[:16]
+    fp: dict[str, Any] = {
+        "panel_hash": digest,
+        "panel_n": len(sorted_ids),
+    }
+    if len(sorted_ids) <= _PANEL_MAX_IDS:
+        fp["task_ids"] = sorted_ids
+    else:
+        fp["task_ids"] = sorted_ids[:_PANEL_MAX_IDS]
+        fp["task_ids_truncated"] = True
+    return fp
+
+
+def _extract_panel_from_event(ev: dict[str, Any]) -> dict[str, Any] | None:
+    if ev.get("event") != "verdict":
+        return None
+    det = ev.get("detail")
+    if isinstance(det, dict) and isinstance(det.get("panel"), dict):
+        return det["panel"]
+    if isinstance(ev.get("panel"), dict):
+        return ev["panel"]
+    return None
+
+
+def family_panels_from_events(
+    events: Sequence[dict[str, Any]],
+    family: str,
+) -> list[dict[str, Any]]:
+    """Return panel records for every earlier verdict in `family`."""
+    out: list[dict[str, Any]] = []
+    for ev in events:
+        if ev.get("event") != "verdict":
+            continue
+        det = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+        art = ev.get("artifact") if isinstance(ev.get("artifact"), dict) else {}
+        ev_fam = str(det.get("family") or art.get("family") or "")
+        if ev_fam != family:
+            continue
+        panel = _extract_panel_from_event(ev)
+        if panel is None:
+            continue
+        raw_ids = panel.get("task_ids")
+        ids_set = {str(t) for t in raw_ids} if isinstance(raw_ids, list) else set()
+        out.append({
+            "artifact_id": str(art.get("id") or ev.get("artifact_id") or "?"),
+            "panel_hash": str(panel.get("panel_hash") or ""),
+            "panel_n": int(panel.get("panel_n") or len(ids_set)),
+            "task_ids": ids_set,
+        })
+    return out
+
+
+def check_panel_overlap(
+    events: Sequence[dict[str, Any]],
+    family: str,
+    task_ids: Sequence[str],
+) -> dict[str, Any] | None:
+    """Check `task_ids` against **every** earlier verdict in `family`.
+
+    Returns `None` when the panel is disjoint from every prior entry in
+    `family`, or a structured overlap summary listing the worst overlap and
+    all overlapping earlier artifacts.
+    """
+    incoming = {str(t) for t in task_ids if str(t)}
+    if not incoming:
+        return None
+    prior = family_panels_from_events(events, family)
+    if not prior:
+        return None
+    in_hash = panel_fingerprint(sorted(incoming))["panel_hash"]
+    hits: list[dict[str, Any]] = []
+    for entry in prior:
+        prev_ids: set[str] = entry["task_ids"]
+        if prev_ids:
+            shared = len(incoming & prev_ids)
+            exact = (shared == len(incoming) == len(prev_ids)) or (
+                bool(entry["panel_hash"]) and entry["panel_hash"] == in_hash
+            )
+        elif entry["panel_hash"] and entry["panel_hash"] == in_hash:
+            shared = len(incoming)
+            exact = True
+        else:
+            shared = 0
+            exact = False
+        if shared > 0:
+            hits.append({
+                "artifact_id": entry["artifact_id"],
+                "shared": shared,
+                "ratio": shared / len(incoming),
+                "exact": exact,
+            })
+    if not hits:
+        return None
+    worst = max(hits, key=lambda h: (h["shared"], h["ratio"]))
+    return {
+        "overlapping_entries": len(hits),
+        "total_prior_entries": len(prior),
+        "max_overlap_tasks": worst["shared"],
+        "max_overlap_ratio": round(worst["ratio"], 4),
+        "exact_reuse": any(h["exact"] for h in hits),
+        "overlapping_artifacts": [h["artifact_id"] for h in hits[:10]],
+    }
+
+
+def _new_fdr_pool(algorithm: str, target_alpha: float) -> Any:
+    from .multiplicity import ADDIS, ELOND, SAFFRON
+
+    if algorithm == "e_lond":
+        return ELOND(alpha=target_alpha)
+    if algorithm == "addis":
+        return ADDIS(alpha=target_alpha)
+    return SAFFRON(alpha=target_alpha)
+
+
+def _observe_fdr_event(pool: Any, ev: dict[str, Any]) -> tuple[float, bool]:
+    algo = str(ev.get("algorithm", getattr(pool, "algorithm", "saffron")))
+    disc = bool(ev.get("discovered", False))
+    if algo == "e_lond":
+        return pool.observe(float(ev.get("e", 0.0)), discovered=disc)
+    return pool.observe(float(ev.get("p", 1.0)), discovered=disc)
+
+
 def rebuild_fdr_pool(
     events: Sequence[dict[str, Any]],
     family: str,
@@ -169,8 +297,6 @@ def rebuild_fdr_pool(
     different `target_alpha` (changing `--alpha` mid-stream would rewrite
     past discovery thresholds).
     """
-    from .multiplicity import ADDIS, SAFFRON
-
     fam_steps = [
         ev
         for ev in events
@@ -188,7 +314,7 @@ def rebuild_fdr_pool(
                 "(keep --alpha fixed for this family or start a new --family)"
             )
     eff_target = recorded_target if recorded_target is not None else float(target_alpha)
-    pool = ADDIS(alpha=eff_target) if algorithm == "addis" else SAFFRON(alpha=eff_target)
+    pool = _new_fdr_pool(algorithm, eff_target)
     for ev in fam_steps:
         ev_target = float(ev.get("target_alpha", eff_target))
         if abs(ev_target - eff_target) > 1e-12:
@@ -196,7 +322,7 @@ def rebuild_fdr_pool(
                 f"ledger has inconsistent target_alpha values for family {family!r} "
                 f"({eff_target:g} vs {ev_target:g})"
             )
-        pool.observe(float(ev.get("p", 1.0)), discovered=bool(ev.get("discovered", False)))
+        _observe_fdr_event(pool, ev)
     return pool, recorded_target
 
 
@@ -208,15 +334,22 @@ def validate_and_apply_fdr_steps(
     """Replay pending `fdr_step` events against `pool` atomically.
 
     Shared by both writable-ledger publication (`Gate._record`) and cross-PR
-    `merge_fragments`. Refuses if:
+    `merge_fragments`. Re-decides every `discovered=True` step against the
+    authoritative merge-order `alpha_now` and returns updated step records
+    carrying the true merge-order `alpha`, `step`, `fdr_hat`, and `discoveries`
+    so `ledger.jsonl` never persists stale fragment alpha levels.
+
+    Refuses if:
     - a step's `target_alpha` disagrees with the family's recorded target;
     - a `scope_corrected` step's authoritative `alpha_now` dropped below the
       threshold `alpha` it was evaluated at (subgroup + gap tests need fresh
       re-evaluation); or
-    - a `discovered=True` step's `p` no longer clears `alpha_now`.
+    - a `discovered=True` step no longer clears `alpha_now` (`p > alpha_now`
+      for SAFFRON/ADDIS, or `e < 1 / alpha_now` for e-LOND).
     """
     snap = pool.snapshot()
     eff_target = recorded_target if recorded_target is not None else float(pool.alpha)
+    updated_steps: list[dict[str, Any]] = []
     for ev in fdr_events:
         algo = str(ev.get("algorithm", "saffron"))
         ev_target = float(ev.get("target_alpha", eff_target))
@@ -230,30 +363,67 @@ def validate_and_apply_fdr_steps(
             }
         alpha_now = pool.peek_alpha()
         alpha_ev = float(ev.get("alpha", 0.0))
-        p_ev = float(ev.get("p", 1.0))
         disc_ev = bool(ev.get("discovered", False))
         scope_corr = bool(ev.get("scope_corrected", False))
-        if scope_corr and alpha_now < alpha_ev - 1e-12:
-            pool.restore(snap)
-            return False, {
-                "reason": "fdr_level_changed",
-                "algorithm": algo,
-                "p": round(p_ev, 6),
-                "alpha_fragment": round(alpha_ev, 6),
-                "alpha_now": round(alpha_now, 6),
-                "scope_corrected": True,
-            }
-        if disc_ev and p_ev > alpha_now + 1e-12:
-            pool.restore(snap)
-            return False, {
-                "reason": "fdr_level_changed",
-                "algorithm": algo,
-                "p": round(p_ev, 6),
-                "alpha_fragment": round(alpha_ev, 6),
-                "alpha_now": round(alpha_now, 6),
-            }
-        pool.observe(p_ev, discovered=disc_ev)
-    return True, {}
+        if algo == "e_lond":
+            e_ev = float(ev.get("e", 0.0))
+            if scope_corr and alpha_now < alpha_ev - 1e-12:
+                pool.restore(snap)
+                return False, {
+                    "reason": "fdr_level_changed",
+                    "algorithm": algo,
+                    "e": round(e_ev, 6) if e_ev != float("inf") else "inf",
+                    "alpha_fragment": round(alpha_ev, 6),
+                    "alpha_now": round(alpha_now, 6),
+                    "scope_corrected": True,
+                }
+            passes_now = (
+                (alpha_now > 0.0)
+                if e_ev == float("inf")
+                else (e_ev * alpha_now >= 1.0 - 1e-12)
+            )
+            if disc_ev and not passes_now:
+                pool.restore(snap)
+                return False, {
+                    "reason": "fdr_level_changed",
+                    "algorithm": algo,
+                    "e": round(e_ev, 6),
+                    "e_threshold_now": round(1.0 / alpha_now, 6) if alpha_now > 0 else "inf",
+                    "alpha_fragment": round(alpha_ev, 6),
+                    "alpha_now": round(alpha_now, 6),
+                }
+            pool.observe(e_ev, discovered=disc_ev)
+        else:
+            p_ev = float(ev.get("p", 1.0))
+            if scope_corr and alpha_now < alpha_ev - 1e-12:
+                pool.restore(snap)
+                return False, {
+                    "reason": "fdr_level_changed",
+                    "algorithm": algo,
+                    "p": round(p_ev, 6),
+                    "alpha_fragment": round(alpha_ev, 6),
+                    "alpha_now": round(alpha_now, 6),
+                    "scope_corrected": True,
+                }
+            if disc_ev and p_ev > alpha_now + 1e-12:
+                pool.restore(snap)
+                return False, {
+                    "reason": "fdr_level_changed",
+                    "algorithm": algo,
+                    "p": round(p_ev, 6),
+                    "alpha_fragment": round(alpha_ev, 6),
+                    "alpha_now": round(alpha_now, 6),
+                }
+            pool.observe(p_ev, discovered=disc_ev)
+        upd = dict(ev)
+        upd["alpha"] = alpha_now
+        upd["step"] = pool.steps
+        upd["fdr_hat"] = round(pool.fdp_hat, 6)
+        upd["discoveries"] = pool.discoveries
+        if abs(alpha_now - alpha_ev) > 1e-12:
+            upd["alpha_fragment"] = alpha_ev
+        updated_steps.append(upd)
+    return True, {"updated_steps": updated_steps}
 
 
 def policies_from_ledger(path: str | Path) -> dict[str, dict[str, Any]]:
@@ -502,14 +672,23 @@ def merge_fragments(
     *,
     wealth: float | None = None,
     delete_merged: bool = False,
+    strict_panel_disjoint: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Replay PR ledger fragments into `ledger_path` in merge order under
     `ledger_lock`.
 
     Two PRs evaluated in read-only mode against the same main ledger can both
-    see the same remaining alpha. Replaying fragments in merge order catches
-    that race: if a fragment's spend/refund trace no longer fits the remaining
-    family budget, it is REFUSED without writing any of its events.
+    see the same remaining alpha or online-FDR step level. Replaying fragments
+    in merge order catches that race:
+    - AlphaPool fragments that no longer fit the remaining family budget are
+      REFUSED without writing any events.
+    - SAFFRON / e-LOND fragments are re-decided against the authoritative
+      merge-order `alpha_now` (`p <= alpha_now` or `e >= 1 / alpha_now`),
+      refusing stale commits (`fdr_level_changed`) and writing true merge-order
+      `alpha`, `step`, `fdr_hat`, and `discoveries` into `ledger.jsonl`.
+    - Under SAFFRON, task-ID overlap is checked against **every** earlier entry
+      in the same family (warning by default; refusing when
+      `strict_panel_disjoint=True`).
     """
     frag_paths = _expand_fragment_paths(sources)
     loaded = [(fp, read_fragment(fp)) for fp in frag_paths]
@@ -520,6 +699,7 @@ def merge_fragments(
 
     with ledger_lock(ledger_path):
         existing_events = read_ledger(ledger_path)
+        all_events = list(existing_events)
         already_keys: set[str] = {
             str(ev["fragment_key"])
             for ev in existing_events
@@ -531,10 +711,7 @@ def merge_fragments(
         def _get_fdr_pool(family: str, algo: str, target_alpha: float) -> tuple[Any, float | None]:
             key = (family, algo)
             if key not in fdr_pools:
-                from .multiplicity import ADDIS, SAFFRON
-
-                p_obj = ADDIS(alpha=target_alpha) if algo == "addis" else SAFFRON(alpha=target_alpha)
-                fdr_pools[key] = (p_obj, None)
+                fdr_pools[key] = (_new_fdr_pool(algo, target_alpha), None)
             return fdr_pools[key]
 
         for ev in existing_events:
@@ -553,7 +730,7 @@ def merge_fragments(
                 fp_obj, rec_t = _get_fdr_pool(fam_ev, algo, t_alpha)
                 if rec_t is None:
                     fdr_pools[(fam_ev, algo)] = (fp_obj, t_alpha)
-                fp_obj.observe(float(ev.get("p", 1.0)), discovered=bool(ev.get("discovered", False)))
+                _observe_fdr_event(fp_obj, ev)
 
         for fp, frag in loaded:
             fam = frag["family"]
@@ -579,6 +756,7 @@ def merge_fragments(
             fits = True
             refuse_info: dict[str, Any] = {}
             fdr_snaps: dict[tuple[str, str], tuple[dict[str, Any], float | None]] = {}
+            updated_fdr_by_index: dict[int, dict[str, Any]] = {}
 
             for ev in frag["events"]:
                 kind = ev.get("event")
@@ -599,13 +777,33 @@ def merge_fragments(
                 elif kind == "look_refund":
                     sim_spent = max(0.0, sim_spent - float(ev["alpha"]))
 
-            if fits:
-                fdr_by_algo: dict[str, list[dict[str, Any]]] = {}
+            panel_overlap_info: dict[str, Any] | None = None
+            has_saffron = any(
+                ev.get("event") == "fdr_step" and str(ev.get("algorithm", "saffron")) == "saffron"
+                for ev in frag["events"]
+            )
+            if fits and has_saffron:
                 for ev in frag["events"]:
+                    p_rec = _extract_panel_from_event(ev)
+                    if p_rec and isinstance(p_rec.get("task_ids"), list):
+                        panel_overlap_info = check_panel_overlap(all_events, fam, p_rec["task_ids"])
+                        if panel_overlap_info is not None:
+                            break
+                if panel_overlap_info is not None and strict_panel_disjoint:
+                    fits = False
+                    refuse_info = {
+                        "reason": "panel_overlap",
+                        "panel_overlap": panel_overlap_info,
+                    }
+
+            if fits:
+                fdr_by_algo: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+                for idx, ev in enumerate(frag["events"]):
                     if ev.get("event") == "fdr_step":
                         algo = str(ev.get("algorithm", "saffron"))
-                        fdr_by_algo.setdefault(algo, []).append(ev)
-                for algo, fevs in fdr_by_algo.items():
+                        fdr_by_algo.setdefault(algo, []).append((idx, ev))
+                for algo, indexed_evs in fdr_by_algo.items():
+                    fevs = [ev for _, ev in indexed_evs]
                     t_alpha = float(fevs[0].get("target_alpha", 0.05))
                     key = (fam, algo)
                     fp_obj, rec_t = _get_fdr_pool(fam, algo, t_alpha)
@@ -616,6 +814,9 @@ def merge_fragments(
                         fits = False
                         refuse_info = info
                         break
+                    upd_list = info.get("updated_steps") or fevs
+                    for (idx, _), upd in zip(indexed_evs, upd_list, strict=True):
+                        updated_fdr_by_index[idx] = upd
                     if rec_t is None:
                         fdr_pools[key] = (fp_obj, t_alpha)
 
@@ -633,32 +834,79 @@ def merge_fragments(
                 })
                 continue
 
+            last_fdr_step: dict[str, Any] | None = (
+                updated_fdr_by_index[max(updated_fdr_by_index)]
+                if updated_fdr_by_index
+                else None
+            )
             verdict_val = ""
-            for ev in frag["events"]:
-                ev_copy = dict(ev)
+            for idx, ev in enumerate(frag["events"]):
+                if idx in updated_fdr_by_index:
+                    ev_copy = dict(updated_fdr_by_index[idx])
+                else:
+                    ev_copy = dict(ev)
                 if ev_copy.get("event") == "verdict":
                     verdict_val = str(ev_copy.get("verdict", ""))
                     if isinstance(ev_copy.get("detail"), dict):
                         det = dict(ev_copy["detail"])
                         det.pop("provisional", None)
+                        if last_fdr_step is not None:
+                            merged_alpha = float(last_fdr_step["alpha"])
+                            frag_alpha = float(
+                                last_fdr_step.get("alpha_fragment", det.get("alpha", merged_alpha))
+                            )
+                            det["alpha"] = round(merged_alpha, 6)
+                            if abs(merged_alpha - frag_alpha) > 1e-12:
+                                det["alpha_fragment"] = round(frag_alpha, 6)
+                                det["alpha_recomputed_on_merge"] = True
+                                if "ci" in det:
+                                    det["ci_fragment"] = det.pop("ci")
+                                if "ci_level" in det:
+                                    det["ci_level_fragment"] = det.pop("ci_level")
+                                det.pop("ci95", None)
+                            fstep_det = dict(det.get("fdr_step") or {})
+                            fstep_det.update({
+                                "algorithm": last_fdr_step.get("algorithm", "saffron"),
+                                "target_alpha": last_fdr_step.get("target_alpha"),
+                                "alpha": round(merged_alpha, 6),
+                                "step": last_fdr_step.get("step"),
+                                "fdr_hat": last_fdr_step.get("fdr_hat"),
+                                "discoveries": last_fdr_step.get("discoveries"),
+                                "discovered": last_fdr_step.get("discovered"),
+                            })
+                            if "alpha_fragment" in last_fdr_step:
+                                fstep_det["alpha_fragment"] = round(frag_alpha, 6)
+                            det["fdr_step"] = fstep_det
+                            det["fdr_hat"] = last_fdr_step.get("fdr_hat")
+                            det["fdr_step_index"] = last_fdr_step.get("step")
+                        if panel_overlap_info is not None:
+                            det["panel_overlap"] = panel_overlap_info
                         ev_copy["detail"] = det
                     if pr_num is not None:
                         ev_copy["pr_number"] = pr_num
                     if fkey:
                         ev_copy["fragment_key"] = fkey
                 _append(ledger_path, ev_copy)
+                all_events.append(ev_copy)
 
             st["spent"] = sim_spent
             st["looks"] = sim_looks
             if fkey:
                 already_keys.add(fkey)
-            merged.append({
+            merged_rec: dict[str, Any] = {
                 "path": str(fp),
                 "pr_number": pr_num,
                 "mutation_id": mid,
                 "family": fam,
                 "verdict": verdict_val,
-            })
+            }
+            if last_fdr_step is not None:
+                merged_rec["alpha_merged"] = round(float(last_fdr_step["alpha"]), 6)
+                merged_rec["fdr_hat"] = last_fdr_step.get("fdr_hat")
+                merged_rec["step"] = last_fdr_step.get("step")
+            if panel_overlap_info is not None:
+                merged_rec["panel_overlap"] = panel_overlap_info
+            merged.append(merged_rec)
 
     if delete_merged:
         for item in merged:

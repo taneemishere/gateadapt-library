@@ -43,7 +43,72 @@ def _verdict_label(d: Decision) -> str:
     status = d.detail.get("status")
     if status in ("kept", "revoked", "starved"):
         return str(status).upper()
+    if status == "unaudited_multi_metric":
+        return "UNAUDITED (MULTI-METRIC)"
     return _VERDICT_LABELS.get(d.verdict, d.verdict.value.upper())
+
+
+def _fmt_flipped_inline(flipped: dict[str, Any], wins: int = 0, losses: int = 0) -> str:
+    fparts: list[str] = []
+    if flipped.get("wins"):
+        shown = ", ".join(f"`{tid}`" for tid in flipped["wins"])
+        more = (
+            f" (+{wins - len(flipped['wins'])} more)"
+            if wins > len(flipped["wins"])
+            else ""
+        )
+        fparts.append(f"wins: {shown}{more}")
+    if flipped.get("losses"):
+        shown = ", ".join(f"`{tid}`" for tid in flipped["losses"])
+        more = (
+            f" (+{losses - len(flipped['losses'])} more)"
+            if losses > len(flipped["losses"])
+            else ""
+        )
+        fparts.append(f"losses: {shown}{more}")
+    return "; ".join(fparts)
+
+
+def _fmt_flipped_plain(flipped: dict[str, Any], wins: int = 0, losses: int = 0) -> str:
+    fparts: list[str] = []
+    if flipped.get("wins"):
+        shown = ", ".join(str(tid) for tid in flipped["wins"])
+        more = f" (+{wins - len(flipped['wins'])} more)" if wins > len(flipped["wins"]) else ""
+        fparts.append(f"wins=[{shown}{more}]")
+    if flipped.get("losses"):
+        shown = ", ".join(str(tid) for tid in flipped["losses"])
+        more = f" (+{losses - len(flipped['losses'])} more)" if losses > len(flipped["losses"]) else ""
+        fparts.append(f"losses=[{shown}{more}]")
+    return "; ".join(fparts)
+
+
+def _fdr_badge_text(det: dict[str, Any]) -> str | None:
+    mult = det.get("multiplicity")
+    if mult not in ("saffron", "e_lond"):
+        return None
+    fdr_info = det.get("fdr") or {}
+    alg = "e-LOND" if mult == "e_lond" else "SAFFRON"
+    alpha_t = det.get("alpha", fdr_info.get("alpha_t"))
+    target = det.get("fdr_target", fdr_info.get("target_alpha"))
+    fdr_hat = det.get("fdr_hat", fdr_info.get("fdr_hat"))
+    step = det.get("fdr_step_index", fdr_info.get("step"))
+    parts = [alg]
+    if step is not None:
+        parts.append(f"step #{step}")
+    if isinstance(alpha_t, int | float):
+        parts.append(f"α_t={alpha_t:.4f}")
+    if mult == "e_lond":
+        ev = det.get("e")
+        eth = det.get("e_threshold")
+        if ev is not None:
+            ev_s = "∞" if ev == "inf" else f"{float(ev):.3f}"
+            eth_s = "∞" if eth == "inf" else (f"{float(eth):.2f}" if isinstance(eth, int | float) else "?")
+            parts.append(f"E={ev_s} (thresh {eth_s})")
+    if isinstance(target, int | float):
+        parts.append(f"target FDR {target:g}")
+    if isinstance(fdr_hat, int | float):
+        parts.append(f"fdr_hat={fdr_hat:.4f}")
+    return " · ".join(parts)
 
 
 def _summary_line(d: Decision) -> str:
@@ -54,13 +119,23 @@ def _summary_line(d: Decision) -> str:
     probe_breaches = (det.get("probe") or {}).get("breaches")
     if probe_breaches:
         return "probe guardrail breach: " + "; ".join(b["message"] for b in probe_breaches)
+    if det.get("status") == "unaudited_multi_metric":
+        return str(det.get("warning") or "multi-metric artifact not audited by Gate.audit()")
+    if det.get("mode") == "multi_metric" and "status" in det and "metrics" in det:
+        rev = det.get("revoked_metrics") or []
+        tail = f", revoked: {', '.join(rev)}" if rev else ""
+        return f"multi-metric audit {det['status']} (n={det.get('n', 0)}{tail})"
     if det.get("mode") == "multi_metric" and "metrics" in det:
         pol = det.get("metric_policy", "iut")
         n_m = len(det["metrics"])
         wins = det.get("winning_metrics") or []
         blocks = det.get("blocking_metrics") or []
         rejs = det.get("rejected_metrics") or []
-        parts = [f"multi-metric ({pol}, {n_m} metrics)", f"composite p={det['p']:.4f}"]
+        if det.get("multiplicity") == "e_lond" and "e" in det:
+            ev_s = "inf" if det["e"] == "inf" else f"{float(det['e']):.3f}"
+            parts = [f"multi-metric ({pol}, {n_m} metrics, e-LOND)", f"composite E={ev_s}"]
+        else:
+            parts = [f"multi-metric ({pol}, {n_m} metrics)", f"composite p={det['p']:.4f}"]
         if rejs:
             parts.append("harm: " + ", ".join(rejs))
         elif blocks:
@@ -69,7 +144,12 @@ def _summary_line(d: Decision) -> str:
             parts.append("passed: " + ", ".join(wins))
         return ", ".join(parts)
     if "region_n" in det:
-        parts = [f"diff {det['diff']:+.3f}", f"p={det['p']:.4f}"]
+        p_label = (
+            f"p_NI={det['p']:.4f} (1-sided vs α/2={det['alpha']/2:.4f})"
+            if det.get("mode") == "non_inferior" and "alpha" in det and det.get("multiplicity") != "e_lond"
+            else f"p={det['p']:.4f}"
+        )
+        parts = [f"diff {det['diff']:+.3f}", p_label]
         if "ci" in det:
             lo, hi = det["ci"]
             lvl = det.get("ci_level", 0.95) * 100
@@ -138,7 +218,15 @@ def format_markdown(
         if det.get("provisional"):
             label = f"{label} (PROVISIONAL)"
         verdict = f"**{label}**"
-        if det.get("mode") == "multi_metric" and "metrics" in det:
+        if det.get("mode") == "multi_metric" and "status" in det and "metrics" in det:
+            region = f"n={det.get('n', 0)}"
+            n_ok = sum(1 for m in det["metrics"] if isinstance(m, dict) and not m.get("harm"))
+            diff_s = f"`{det.get('metric_policy', 'iut')}` ({n_ok}/{len(det['metrics'])} ok)"
+            ci_s = "-"
+            p_s = "-"
+            wl_s = "-"
+            probe_s = "re-audit"
+        elif det.get("mode") == "multi_metric" and "metrics" in det:
             dev_n = det.get("dev_n", det.get("region_n", 0))
             region = f"{det['region_n']}/{dev_n}"
             pol = det.get("metric_policy", "iut")
@@ -204,17 +292,43 @@ def format_markdown(
         lines.append("")
         lines.append(
             "> **Provisional PR verdict** — evaluated read-only against `ledger.jsonl`. "
-            "Final alpha budget check runs on merge to `main`."
+            "Final alpha budget and merge-order FDR replay run on merge to `main`."
         )
 
     for d in items:
         det = d.detail
-        if det.get("mode") == "multi_metric" and det.get("metrics"):
+        badge = _fdr_badge_text(det)
+        if badge:
+            lines.append("")
+            lines.append(f"> **{badge}** (`{d.artifact_id}`)")
+        ov = det.get("panel_overlap")
+        if isinstance(ov, dict):
+            arts = ", ".join(f"`{a}`" for a in (ov.get("overlapping_artifacts") or ())[:5])
+            lines.append("")
+            lines.append(
+                f"> **Warning — shared panel overlap under SAFFRON (`{d.artifact_id}`):** "
+                f"{ov.get('max_overlap_tasks', 0)} shared tasks "
+                f"({ov.get('max_overlap_ratio', 0.0) * 100:.1f}%) across "
+                f"{ov.get('overlapping_entries', 0)} prior family entries ({arts}). "
+                "Reusing one panel across PRs creates long-range dependence; use disjoint panels "
+                "or switch to `--multiplicity e-lond` / `--multiplicity alpha-pool`."
+            )
+
+    for d in items:
+        det = d.detail
+        if det.get("mode") == "multi_metric" and det.get("metrics") and "status" not in det:
             pol = det.get("metric_policy", "iut")
+            is_elond = det.get("multiplicity") == "e_lond"
             lines.append("")
-            lines.append(f"#### Metrics for `{d.artifact_id}` (`{pol}`, α={det.get('alpha', 0.05):g})")
+            alg_tag = ", e-LOND" if is_elond else (", SAFFRON" if det.get("multiplicity") == "saffron" else "")
+            lines.append(
+                f"#### Metrics for `{d.artifact_id}` (`{pol}`{alg_tag}, α={det.get('alpha', 0.05):.4g})"
+            )
             lines.append("")
-            lines.append("| Metric | Mode | Paired Diff | CI | p-value | Threshold | Status |")
+            if is_elond:
+                lines.append("| Metric | Mode | Paired Diff | CI | Evidence | Threshold | Status |")
+            else:
+                lines.append("| Metric | Mode | Paired Diff | CI | p-value | Threshold | Status |")
             lines.append("|---|---|---|---|---|---|---|")
             for m in det["metrics"]:
                 mode_s = (
@@ -225,12 +339,23 @@ def format_markdown(
                 lo, hi = m["ci"]
                 lvl = m.get("ci_level", 0.95) * 100
                 ci_cell = f"{lvl:g}% `[{lo:+.3f}, {hi:+.3f}]`"
-                p_cell = (
-                    f"`{m['p']:.4f}` (Holm `{m['p_adjusted']:.4f}`)"
-                    if "p_adjusted" in m
-                    else f"`{m['p']:.4f}`"
-                )
-                th_cell = f"`{m['alpha_threshold']:.4f}`"
+                if is_elond:
+                    ev = m.get("e", 0.0)
+                    ev_s = "∞" if ev == "inf" else f"{float(ev):.3f}"
+                    p_cell = f"E=`{ev_s}` (p=`{m['p']:.4f}`)"
+                    eth = m.get("e_threshold")
+                    eth_s = "∞" if eth == "inf" else (f"{float(eth):.2f}" if isinstance(eth, int | float) else "-")
+                    th_cell = f"E≥`{eth_s}`"
+                else:
+                    p_cell = (
+                        f"`{m['p']:.4f}` (Holm `{m['p_adjusted']:.4f}`)"
+                        if "p_adjusted" in m
+                        else f"`{m['p']:.4f}`"
+                    )
+                    if m["mode"] == "non_inferior":
+                        th_cell = f"`{m['alpha_threshold']:.4f}` (α/2)"
+                    else:
+                        th_cell = f"`{m['alpha_threshold']:.4f}`"
                 st_cell = (
                     "**REJECT**"
                     if m.get("rejected")
@@ -325,7 +450,17 @@ def format_markdown(
                     f"{prefix}**probe guardrail breach** (`{b['rule']}`): {b['message']}"
                 )
         if det.get("mode") == "non_inferior":
-            details.append(f"{prefix}non-inferiority mode (margin `-{det['margin']:g}`)")
+            a_note = (
+                f", 1-sided p_NI vs α/2={det['alpha'] / 2:.4f}"
+                if "alpha" in det and det.get("multiplicity") != "e_lond"
+                else ""
+            )
+            details.append(f"{prefix}non-inferiority mode (margin `-{det['margin']:g}`{a_note})")
+        if det.get("bounds"):
+            lo_b, hi_b = det["bounds"]
+            details.append(f"{prefix}declared score bounds: `[{lo_b:g}, {hi_b:g}]`")
+        if det.get("status") == "unaudited_multi_metric":
+            details.append(f"{prefix}**warning:** {det.get('warning', 'multi-metric artifact not audited')}")
         if "guardrails" in det:
             gr = det["guardrails"]
             gm = gr.get("metrics") or {}
@@ -358,6 +493,8 @@ def format_markdown(
             if "pass_power_k" in tr:
                 pp = tr["pass_power_k"]
                 tparts.append(f"pass^{pp['k']} `{pp['cand']:.3f}` vs `{pp['base']:.3f}`")
+            if tr.get("pass_k_skipped_reason"):
+                tparts.append(f"note: {tr['pass_k_skipped_reason']}")
             details.append(f"{prefix}trials: " + ", ".join(tparts))
         if "pairing" in det:
             pr = det["pairing"]
@@ -365,18 +502,6 @@ def format_markdown(
                 f"{prefix}paired {pr['paired']} shared tasks "
                 f"(dropped {pr['only_base']} baseline-only, {pr['only_cand']} candidate-only)"
             )
-        flipped = det.get("flipped") or {}
-        if flipped.get("wins") or flipped.get("losses"):
-            fparts = []
-            if flipped.get("wins"):
-                shown = ", ".join(f"`{tid}`" for tid in flipped["wins"])
-                more = f" (+{det.get('wins', len(flipped['wins'])) - len(flipped['wins'])} more)" if det.get("wins", 0) > len(flipped["wins"]) else ""
-                fparts.append(f"wins: {shown}{more}")
-            if flipped.get("losses"):
-                shown = ", ".join(f"`{tid}`" for tid in flipped["losses"])
-                more = f" (+{det.get('losses', len(flipped['losses'])) - len(flipped['losses'])} more)" if det.get("losses", 0) > len(flipped["losses"]) else ""
-                fparts.append(f"losses: {shown}{more}")
-            details.append(f"{prefix}flipped tasks: " + "; ".join(fparts))
         for ev in det.get("lifecycle", []):
             if ev["event"] == "promote":
                 details.append(
@@ -395,6 +520,33 @@ def format_markdown(
     if details:
         lines.append("")
         lines.extend(details)
+
+    # Collapsible per-metric & single-metric flipped tasks and power-gap hints
+    collapsible_blocks: list[str] = []
+    for d in items:
+        det = d.detail
+        flip_lines: list[str] = []
+        if det.get("mode") == "multi_metric" and det.get("metrics"):
+            for m in det["metrics"]:
+                m_fl = m.get("flipped") or {}
+                if m_fl.get("wins") or m_fl.get("losses"):
+                    txt = _fmt_flipped_inline(m_fl, m.get("wins", 0), m.get("losses", 0))
+                    flip_lines.append(f"- **`{m['name']}`**: {txt}")
+        else:
+            flipped = det.get("flipped") or {}
+            if flipped.get("wins") or flipped.get("losses"):
+                txt = _fmt_flipped_inline(flipped, det.get("wins", 0), det.get("losses", 0))
+                flip_lines.append(f"- {txt}")
+        if flip_lines:
+            collapsible_blocks.append(
+                f"<details>\n<summary>Flipped tasks for <code>{d.artifact_id}</code></summary>\n\n"
+                + "\n".join(flip_lines)
+                + "\n\n</details>"
+            )
+    if collapsible_blocks:
+        lines.append("")
+        lines.extend(collapsible_blocks)
+
     if extra_lines:
         lines.append("")
         lines.extend(extra_lines)
@@ -408,47 +560,126 @@ def format_junit(
 ) -> str:
     """Render decisions as standard JUnit XML for CI test dashboards.
 
-    COMMIT / SCOPE_CORRECT / kept -> passed testcase
-    REJECT / revoked              -> <failure>
-    ABSTAIN / starved             -> <skipped> (inconclusive, not a pass)
+    - COMMIT / SCOPE_CORRECT / kept -> passed testcase
+    - REJECT / revoked              -> <failure>
+    - ABSTAIN / starved             -> <skipped> (inconclusive, not a pass)
+    - Multi-metric verdicts emit additional per-metric <testcase> entries so
+      CI test trees show which metric passed, blocked, or harmed.
+    - Guardrail breaches emit dedicated guardrail <testcase> failure entries.
     """
     items = _as_list(decisions)
     root = ET.Element("testsuites")
+    total_tests = 0
     failures = 0
     skipped = 0
     safe_suite = _xml_safe(suite_name)
     suite = ET.SubElement(
         root,
         "testsuite",
-        {"name": safe_suite, "tests": str(len(items)), "failures": "0", "errors": "0", "skipped": "0"},
+        {"name": safe_suite, "tests": "0", "failures": "0", "errors": "0", "skipped": "0"},
     )
 
     for d in items:
         det = d.detail
         status = det.get("status")
+        total_tests += 1
         tc = ET.SubElement(
             suite, "testcase", {"classname": safe_suite, "name": _xml_safe(d.artifact_id)}
         )
         summary = _xml_safe(_summary_line(d))
+        flipped_note = _fmt_flipped_plain(
+            det.get("flipped") or {}, det.get("wins", 0), det.get("losses", 0)
+        )
+        body_text = f"{summary}\nflipped: {flipped_note}" if flipped_note else summary
 
         is_fail = status == "revoked" or (status is None and d.verdict == Verdict.REJECT)
-        is_skip = status == "starved" or (
+        is_skip = status in ("starved", "unaudited_multi_metric") or (
             status is None and d.verdict == Verdict.ABSTAIN_WITH_RECORD
         )
 
         if is_fail:
             failures += 1
-            ftype = "revoked" if status == "revoked" else "reject"
+            ftype = "gateadapt.revoked" if status == "revoked" else "gateadapt.reject"
             el = ET.SubElement(tc, "failure", {"type": ftype, "message": summary})
-            el.text = summary
+            el.text = _xml_safe(body_text)
         elif is_skip:
             skipped += 1
-            stype = "starved" if status == "starved" else "abstain"
+            stype = (
+                "gateadapt.starved"
+                if status == "starved"
+                else ("gateadapt.unaudited" if status == "unaudited_multi_metric" else "gateadapt.abstain")
+            )
             ET.SubElement(tc, "skipped", {"type": stype, "message": summary})
 
         sysout = ET.SubElement(tc, "system-out")
-        sysout.text = _xml_safe(f"verdict={_verdict_label(d)} | {summary}")
+        sysout.text = _xml_safe(f"verdict={_verdict_label(d)} | {body_text}")
 
+        # Per-metric <testcase> entries for multi-metric verdicts
+        if det.get("mode") == "multi_metric" and isinstance(det.get("metrics"), list):
+            for m in det["metrics"]:
+                if not isinstance(m, dict) or "name" not in m:
+                    continue
+                total_tests += 1
+                m_name = str(m["name"])
+                mtc = ET.SubElement(
+                    suite,
+                    "testcase",
+                    {
+                        "classname": f"{safe_suite}.metric",
+                        "name": _xml_safe(f"{d.artifact_id}::{m_name}"),
+                    },
+                )
+                lo, hi = m.get("ci", [0.0, 0.0])
+                m_parts = [f"mode={m.get('mode')}", f"diff={m.get('diff', 0.0):+.4f}"]
+                if "p" in m:
+                    m_parts.append(f"p={m['p']:.4f}")
+                if "e" in m:
+                    m_parts.append(f"e={m['e']}")
+                m_parts.append(f"ci=[{lo:+.4f}, {hi:+.4f}]")
+                m_fl = _fmt_flipped_plain(m.get("flipped") or {}, m.get("wins", 0), m.get("losses", 0))
+                if m_fl:
+                    m_parts.append(f"flipped: {m_fl}")
+                m_msg = _xml_safe(", ".join(m_parts))
+
+                if m.get("rejected") or m.get("harm"):
+                    failures += 1
+                    fel = ET.SubElement(
+                        mtc, "failure", {"type": "gateadapt.metric_harm", "message": m_msg}
+                    )
+                    fel.text = m_msg
+                elif not m.get("passed", True):
+                    skipped += 1
+                    ET.SubElement(
+                        mtc, "skipped", {"type": "gateadapt.metric_blocked", "message": m_msg}
+                    )
+                msys = ET.SubElement(mtc, "system-out")
+                msys.text = m_msg
+
+        # Dedicated guardrail <testcase> entries for guardrail breaches
+        all_breaches: list[tuple[str, dict[str, Any]]] = []
+        for b in (det.get("guardrails") or {}).get("breaches") or ():
+            all_breaches.append(("dev", b))
+        for b in (det.get("probe") or {}).get("breaches") or ():
+            all_breaches.append(("probe", b))
+        for stage, b in all_breaches:
+            total_tests += 1
+            failures += 1
+            rule = str(b.get("rule", "guardrail"))
+            b_msg = _xml_safe(str(b.get("message", rule)))
+            gtc = ET.SubElement(
+                suite,
+                "testcase",
+                {
+                    "classname": f"{safe_suite}.guardrail",
+                    "name": _xml_safe(f"{d.artifact_id}::{stage}:{rule}"),
+                },
+            )
+            gel = ET.SubElement(
+                gtc, "failure", {"type": f"gateadapt.guardrail.{rule}", "message": b_msg}
+            )
+            gel.text = b_msg
+
+    suite.set("tests", str(total_tests))
     suite.set("failures", str(failures))
     suite.set("skipped", str(skipped))
     ET.indent(root, space="  ")
